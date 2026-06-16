@@ -1271,6 +1271,36 @@ bool VxlanTunnel::createDynamicDIPTunnel(const std::string dip, tunnel_user_t us
     return true;
 }
 
+void VxlanTunnel::updateStateDbForP2MP(const string vtep, bool add)
+{
+    VxlanTunnelOrch* tunnel_orch = gDirectory.get<VxlanTunnelOrch*>();
+    string tunnel_name;
+    string port_tunnel_name;
+    auto dst_addr = IpAddress(vtep);
+
+    tunnel_orch->getTunnelNameFromDIP(vtep, tunnel_name);
+
+    if (add)
+    {
+        tunnel_orch->addRemoveStateTableEntry(tunnel_name, src_ip_, dst_addr,
+            TNL_CREATION_SRC_EVPN, true);
+        // Always set the tunnel oper status to up for P2MP tunnels
+        // as they are not created in HW and are used for state tracking of remote VTEPs
+        port_tunnel_name = tunnel_orch->getTunnelPortName(dst_addr.to_string(), false);
+        tunnel_orch->updateDbTunnelOperStatus(port_tunnel_name,
+            SAI_PORT_OPER_STATUS_UP);
+    }
+    else
+    {
+        tunnel_orch->addRemoveStateTableEntry(tunnel_name, src_ip_, dst_addr,
+            TNL_CREATION_SRC_EVPN, false);
+    }
+
+    SWSS_LOG_DEBUG("P2MP Tunnel state db updated for remote VTEP %s, add %d", vtep.c_str(), add);
+
+    return;
+}
+
 bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t usr, 
                                                                 bool update_refcnt)
 {
@@ -1906,7 +1936,18 @@ bool  VxlanTunnelOrch::addTunnelUser(const std::string remote_vtep, uint32_t vni
 
     if (!isDipTunnelsSupported())
     {
+        if (vtep_ptr->getRemoteEndPointIPRefCnt(remote_vtep) <= 0)
+        {
+            vtep_ptr->updateStateDbForP2MP(remote_vtep, true);
+        }
+
         vtep_ptr->updateRemoteEndPointIpRef(remote_vtep, true);
+
+        SWSS_LOG_NOTICE("refcnt for remote %s = %d [imr:%d ip:%d]",
+                         remote_vtep.c_str(),
+                         vtep_ptr->getRemoteEndPointRefCnt(remote_vtep),
+                         vtep_ptr->getRemoteEndPointIMRRefCnt(remote_vtep),
+                         vtep_ptr->getRemoteEndPointIPRefCnt(remote_vtep));
         return true;
     }
 
@@ -1967,9 +2008,17 @@ bool  VxlanTunnelOrch::delTunnelUser(const std::string remote_vtep, uint32_t vni
         port_tunnel_name = getTunnelPortName(vtep_ptr->getSrcIP().to_string(), true);
         gPortsOrch->getPort(port_tunnel_name,tunnelPort);
         vtep_ptr->updateRemoteEndPointIpRef(remote_vtep, false);
+
+        SWSS_LOG_NOTICE("refcnt for remote %s = %d [imr:%d ip:%d]",
+                         remote_vtep.c_str(),
+                         vtep_ptr->getRemoteEndPointRefCnt(remote_vtep),
+                         vtep_ptr->getRemoteEndPointIMRRefCnt(remote_vtep),
+                         vtep_ptr->getRemoteEndPointIPRefCnt(remote_vtep));
+
         // Clean up tnl_users_ entry if refcount reaches zero
-        if (vtep_ptr->getRemoteEndPointRefCnt(remote_vtep) == 0)
+        if (vtep_ptr->getRemoteEndPointIPRefCnt(remote_vtep) <= 0)
         {
+            vtep_ptr->updateStateDbForP2MP(remote_vtep, false);
             vtep_ptr->eraseRemoteEndPoint(remote_vtep);
         }
         if (vtep_ptr->del_tnl_hw_pending && !vtep_ptr->isTunnelReferenced())
@@ -2968,6 +3017,11 @@ bool EvpnRemoteVnip2mpOrch::addOperation(const Request& request)
         return true;
     }
 
+    if (!vtep_ptr->isActive())
+    {
+        return false;
+    }
+
     if (!gPortsOrch->getVlanByVlanId(vlan_id, vlanPort))
     {
         SWSS_LOG_WARN("Vxlan tunnel map vlan id doesn't exist: %d", vlan_id);
@@ -3027,6 +3081,12 @@ bool EvpnRemoteVnip2mpOrch::addOperation(const Request& request)
         return false;
     }
     m_vlanMemberFailureLogged.erase(entry_key);
+
+    // Take the reference only once the flood member is installed.
+    if (gPortsOrch->isVlanMember(vlanPort, tunnelPort, end_point_ip))
+    {
+        tunnel_orch->addTunnelUser(end_point_ip, vni_id, vlan_id, TUNNEL_USER_IMR);
+    }
 
     SWSS_LOG_INFO("end_point_ip=%s vni=%d vlanid=%d ",
                    end_point_ip.c_str(), vni_id, vlan_id);
@@ -3091,21 +3151,7 @@ bool EvpnRemoteVnip2mpOrch::delOperation(const Request& request)
         return false;
     }
 
-    if (vtep_ptr->del_tnl_hw_pending &&
-        !vtep_ptr->isTunnelReferenced())
-    {
-        bool ret = gPortsOrch->removeBridgePort(tunnelPort);
-        if (!ret)
-        {
-            SWSS_LOG_ERROR("Remove Bridge port failed for source vtep = %s fdbcount = %d",
-                           src_vtep.c_str(), tunnelPort.m_fdb_count);
-            return true;
-        }
-        gPortsOrch->removeTunnel(tunnelPort);
-        vtep_ptr->deletePendingSIPTunnel();
-    }
-
-    return true;
+    return tunnel_orch->delTunnelUser(end_point_ip, 0, vlan_id, TUNNEL_USER_IMR);
 }
 
 //------------------- EVPN_NVO Table --------------------------//
