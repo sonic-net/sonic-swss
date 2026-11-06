@@ -175,6 +175,7 @@ private:
     std::set<std::pair<sai_object_id_t, IpAddress>> m_tunnelHostRoutes;
     /* Neighbors the SAI refused to take back once their host route over a tunnel went away */
     std::set<NeighborEntry> m_tunnelHostRouteRestores;
+    swss::SelectableTimer *m_tunnelHostRouteRestoreTimer = nullptr;
 
     void setNeighbor(const NeighborEntry &neighborEntry, const NeighborData &data);
     void eraseNeighbor(const NeighborEntry &neighborEntry);
@@ -203,8 +204,8 @@ private:
     bool removePrefixRouteForNeighbor(const IpAddress& ip_address, sai_object_id_t vrf_id);
     void processFDBFlushUpdate(const FdbFlushUpdate &);
 
-    void doTask() override;
     void doTask(Consumer &consumer);
+    void doTask(swss::SelectableTimer &timer) override;
     void retryTunnelHostRouteRestores();
     void doVoqSystemNeighTask(Consumer &consumer);
 
