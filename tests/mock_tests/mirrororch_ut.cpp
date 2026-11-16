@@ -25,6 +25,12 @@ extern sai_port_api_t *sai_port_api;
 extern sai_mirror_api_t *sai_mirror_api;
 extern sai_acl_api_t *sai_acl_api;
 
+namespace mirror_sample_port_wrap_ut
+{
+    extern sai_object_id_t g_fail_ingress_mirror_session_port_id;
+    extern sai_object_id_t g_fail_egress_mirror_session_port_id;
+}
+
 namespace mirrororch_test
 {
 using namespace mock_orch_test;
@@ -193,6 +199,176 @@ protected:
         EXPECT_TRUE(consumer->m_toSync.empty());
     }
 };
+
+class MirrorOrchPortRollbackTest : public SampleBindingTest
+{
+protected:
+    static constexpr sai_object_id_t SESSION_ID = 0x4321;
+
+    void PostSetUp() override
+    {
+        SampleBindingTest::PostSetUp();
+        gSwitchOrch->m_portIngressMirrorSupported = true;
+        gSwitchOrch->m_portEgressMirrorSupported = true;
+    }
+
+    void PreTearDown() override
+    {
+        g_fail_ingress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+        g_fail_egress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+        SampleBindingTest::PreTearDown();
+    }
+
+    MirrorEntry fullSession(const string& sources, const string& direction)
+    {
+        MirrorEntry entry("");
+        entry.sessionId = SESSION_ID;
+        entry.src_port = sources;
+        entry.direction = direction;
+        return entry;
+    }
+
+    sai_object_id_t fullMirrorOn(const string& port, bool ingress)
+    {
+        sai_object_id_t mirror = SAI_NULL_OBJECT_ID;
+        sai_attribute_t attr{};
+        attr.id = ingress ? SAI_PORT_ATTR_INGRESS_MIRROR_SESSION
+                          : SAI_PORT_ATTR_EGRESS_MIRROR_SESSION;
+        attr.value.objlist = {1, &mirror};
+        EXPECT_EQ(sai_port_api->get_port_attribute(portOid(port), 1, &attr),
+                  SAI_STATUS_SUCCESS);
+        return attr.value.objlist.count == 0 ? SAI_NULL_OBJECT_ID : mirror;
+    }
+
+    Port lagWithTwoMembers(const string& alias)
+    {
+        Port lag;
+        lag.m_alias = alias;
+        lag.m_type = Port::LAG;
+        lag.m_members.insert("Ethernet0");
+        lag.m_members.insert("Ethernet4");
+        gPortsOrch->setPort(lag.m_alias, lag);
+        return lag;
+    }
+};
+
+constexpr sai_object_id_t MirrorOrchPortRollbackTest::SESSION_ID;
+
+TEST_F(MirrorOrchPortRollbackTest, ConfigureBothTxBindFailureRollsBackRx)
+{
+    auto session = fullSession("Ethernet0", MIRROR_BOTH_DIRECTION);
+    g_fail_egress_mirror_session_port_id = portOid("Ethernet0");
+
+    EXPECT_FALSE(gMirrorOrch->configurePortMirrorSession("both_bind_fail", session, true));
+    g_fail_egress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+
+    EXPECT_EQ(fullMirrorOn("Ethernet0", true), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+}
+
+TEST_F(MirrorOrchPortRollbackTest, ConfigureBothTxUnbindFailureRestoresRx)
+{
+    auto session = fullSession("Ethernet0", MIRROR_BOTH_DIRECTION);
+    ASSERT_TRUE(gMirrorOrch->configurePortMirrorSession("both_unbind_fail", session, true));
+    g_fail_egress_mirror_session_port_id = portOid("Ethernet0");
+
+    EXPECT_FALSE(gMirrorOrch->configurePortMirrorSession("both_unbind_fail", session, false));
+    g_fail_egress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+
+    EXPECT_EQ(fullMirrorOn("Ethernet0", true), SESSION_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet0", false), SESSION_ID);
+    EXPECT_TRUE(gMirrorOrch->configurePortMirrorSession("both_unbind_fail", session, false));
+}
+
+TEST_F(MirrorOrchPortRollbackTest, MultiPortRxBindFailureRollsBackEarlierPorts)
+{
+    auto session = fullSession("Ethernet0,Ethernet4", MIRROR_RX_DIRECTION);
+    g_fail_ingress_mirror_session_port_id = portOid("Ethernet4");
+
+    EXPECT_FALSE(gMirrorOrch->configurePortMirrorSession("rx_bind_fail", session, true));
+    g_fail_ingress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+
+    EXPECT_EQ(fullMirrorOn("Ethernet0", true), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet4", true), SAI_NULL_OBJECT_ID);
+}
+
+TEST_F(MirrorOrchPortRollbackTest, MultiPortTxBindFailureRollsBackEarlierPorts)
+{
+    auto session = fullSession("Ethernet0,Ethernet4", MIRROR_BOTH_DIRECTION);
+    g_fail_egress_mirror_session_port_id = portOid("Ethernet4");
+
+    EXPECT_FALSE(gMirrorOrch->configurePortMirrorSession("tx_bind_fail", session, true));
+    g_fail_egress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+
+    EXPECT_EQ(fullMirrorOn("Ethernet0", true), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet4", true), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet4", false), SAI_NULL_OBJECT_ID);
+}
+
+TEST_F(MirrorOrchPortRollbackTest, MultiPortTxOnlyBindFailureRollsBackEarlierPorts)
+{
+    auto session = fullSession("Ethernet0,Ethernet4", MIRROR_TX_DIRECTION);
+    g_fail_egress_mirror_session_port_id = portOid("Ethernet4");
+
+    EXPECT_FALSE(gMirrorOrch->configurePortMirrorSession("tx_only_bind_fail", session, true));
+    g_fail_egress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+
+    EXPECT_EQ(fullMirrorOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet4", false), SAI_NULL_OBJECT_ID);
+}
+
+TEST_F(MirrorOrchPortRollbackTest, MissingPortRollsBackEarlierPorts)
+{
+    auto session = fullSession("Ethernet0,Ethernet999", MIRROR_BOTH_DIRECTION);
+
+    EXPECT_FALSE(gMirrorOrch->configurePortMirrorSession("missing_port", session, true));
+
+    EXPECT_EQ(fullMirrorOn("Ethernet0", true), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+}
+
+TEST_F(MirrorOrchPortRollbackTest, MultiPortTxUnbindFailureRestoresEarlierPorts)
+{
+    auto session = fullSession("Ethernet0,Ethernet4", MIRROR_BOTH_DIRECTION);
+    ASSERT_TRUE(gMirrorOrch->configurePortMirrorSession("tx_unbind_fail", session, true));
+    g_fail_egress_mirror_session_port_id = portOid("Ethernet4");
+
+    EXPECT_FALSE(gMirrorOrch->configurePortMirrorSession("tx_unbind_fail", session, false));
+    g_fail_egress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+
+    EXPECT_EQ(fullMirrorOn("Ethernet0", true), SESSION_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet0", false), SESSION_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet4", true), SESSION_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet4", false), SESSION_ID);
+    EXPECT_TRUE(gMirrorOrch->configurePortMirrorSession("tx_unbind_fail", session, false));
+}
+
+TEST_F(MirrorOrchPortRollbackTest, FullLagMemberBindFailureRollsBackEarlierMembers)
+{
+    const auto lag = lagWithTwoMembers("PortChannel100");
+    g_fail_ingress_mirror_session_port_id = portOid("Ethernet4");
+
+    EXPECT_FALSE(gMirrorOrch->setUnsetPortMirror(lag, true, true, SESSION_ID));
+    g_fail_ingress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+
+    EXPECT_EQ(fullMirrorOn("Ethernet0", true), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet4", true), SAI_NULL_OBJECT_ID);
+}
+
+TEST_F(MirrorOrchPortRollbackTest, FullLagMemberUnbindFailureRestoresEarlierMembers)
+{
+    const auto lag = lagWithTwoMembers("PortChannel101");
+    ASSERT_TRUE(gMirrorOrch->setUnsetPortMirror(lag, true, true, SESSION_ID));
+    g_fail_ingress_mirror_session_port_id = portOid("Ethernet4");
+
+    EXPECT_FALSE(gMirrorOrch->setUnsetPortMirror(lag, true, false, SESSION_ID));
+    g_fail_ingress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+
+    EXPECT_EQ(fullMirrorOn("Ethernet0", true), SESSION_ID);
+    EXPECT_EQ(fullMirrorOn("Ethernet4", true), SESSION_ID);
+    EXPECT_TRUE(gMirrorOrch->setUnsetPortMirror(lag, true, false, SESSION_ID));
+}
 
 TEST_F(SampleBindingTest, IndependentDirectionsAndPoliciesShareExport)
 {
