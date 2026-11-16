@@ -1089,6 +1089,409 @@ namespace mirrororch_test
         sai_mirror_api->remove_mirror_session(sessionOid);
     }
 
+    TEST_F(MirrorOrchPortTest, ConfigurePortMirrorSessionBothTxBindFailRollsBackRx)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        // Covers the rollback in configurePortMirrorSession for a BOTH session
+        // on activate: RX binds, then the TX bind fails. The RX binding made a
+        // moment ago must be undone, so the port is left fully unbound rather
+        // than half-mirrored.
+        ASSERT_NE(gMirrorOrch, nullptr);
+        ASSERT_NE(gPortsOrch, nullptr);
+        ASSERT_NE(gSwitchOrch, nullptr);
+
+        gSwitchOrch->m_portIngressMirrorSupported = true;
+        gSwitchOrch->m_portEgressMirrorSupported = true;
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+
+        sai_object_id_t sessionOid = createErspanSessionOid(port.m_port_id);
+        ASSERT_NE(sessionOid, SAI_NULL_OBJECT_ID);
+
+        MirrorEntry entry("");
+        entry.sample_rate = 50000;
+        ASSERT_TRUE(gMirrorOrch->createSamplePacket("both_tx_bind_fail", entry));
+        ASSERT_NE(entry.samplepacketId, SAI_NULL_OBJECT_ID);
+        entry.sessionId = sessionOid;
+        entry.src_port = "Ethernet0";
+        entry.direction = MIRROR_BOTH_DIRECTION;
+
+        // Only the egress bind fails; the ingress bind succeeds first.
+        mirror_sample_port_wrap_ut::g_fail_egress_mirror_session_set = true;
+        ASSERT_FALSE(gMirrorOrch->configurePortMirrorSession("both_tx_bind_fail", entry, /*set*/ true));
+
+        // The RX binding must have been rolled back (it is still bound if the
+        // rollback is missing). TX is clean because the sampled helper undoes
+        // its own partial SAMPLEPACKET_ENABLE.
+        ASSERT_EQ(readSamplePacketEnable(port.m_port_id, SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(readSamplePacketEnable(port.m_port_id, SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE), SAI_NULL_OBJECT_ID);
+
+        sai_samplepacket_api->remove_samplepacket(entry.samplepacketId);
+        sai_mirror_api->remove_mirror_session(sessionOid);
+    }
+
+    TEST_F(MirrorOrchPortTest, ConfigurePortMirrorSessionBothTxUnbindFailRestoresRx)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        // Covers the same rollback on deactivate: RX unbinds, then the TX
+        // unbind fails. deactivateSession leaves the session alive on failure,
+        // so the RX binding must be restored to match the TX binding that is
+        // still in place.
+        ASSERT_NE(gMirrorOrch, nullptr);
+        ASSERT_NE(gPortsOrch, nullptr);
+        ASSERT_NE(gSwitchOrch, nullptr);
+
+        gSwitchOrch->m_portIngressMirrorSupported = true;
+        gSwitchOrch->m_portEgressMirrorSupported = true;
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+
+        sai_object_id_t sessionOid = createErspanSessionOid(port.m_port_id);
+        ASSERT_NE(sessionOid, SAI_NULL_OBJECT_ID);
+
+        MirrorEntry entry("");
+        entry.sample_rate = 50000;
+        ASSERT_TRUE(gMirrorOrch->createSamplePacket("both_tx_unbind_fail", entry));
+        ASSERT_NE(entry.samplepacketId, SAI_NULL_OBJECT_ID);
+        entry.sessionId = sessionOid;
+        entry.src_port = "Ethernet0";
+        entry.direction = MIRROR_BOTH_DIRECTION;
+
+        // Bind both directions first so the unbind operates on real state.
+        ASSERT_TRUE(gMirrorOrch->configurePortMirrorSession("both_tx_unbind_fail", entry, /*set*/ true));
+        ASSERT_EQ(readSamplePacketEnable(port.m_port_id, SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE), entry.samplepacketId);
+        ASSERT_EQ(readSamplePacketEnable(port.m_port_id, SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE), entry.samplepacketId);
+
+        // RX unbinds, then the egress unbind fails.
+        mirror_sample_port_wrap_ut::g_fail_egress_mirror_session_set = true;
+        ASSERT_FALSE(gMirrorOrch->configurePortMirrorSession("both_tx_unbind_fail", entry, /*set*/ false));
+
+        // RX is restored (it stays unbound if the rollback is missing), and TX
+        // is untouched because its unbind failed before clearing anything.
+        ASSERT_EQ(readSamplePacketEnable(port.m_port_id, SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE), entry.samplepacketId);
+        ASSERT_EQ(readSamplePacketEnable(port.m_port_id, SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE), entry.samplepacketId);
+
+        // Cleanup: clear both bindings now that fault injection is off.
+        mirror_sample_port_wrap_ut::g_fail_egress_mirror_session_set = false;
+        ASSERT_TRUE(gMirrorOrch->configurePortMirrorSession("both_tx_unbind_fail", entry, /*set*/ false));
+
+        sai_samplepacket_api->remove_samplepacket(entry.samplepacketId);
+        sai_mirror_api->remove_mirror_session(sessionOid);
+    }
+
+    // Multi-port rollback helpers: a sampled session over the first two PHY
+    // ports of the fixture.
+    static void setupTwoPortSampledSession(const string& name, const string& direction,
+                                           Port& port1, Port& port2,
+                                           sai_object_id_t& sessionOid, MirrorEntry& entry)
+    {
+        auto initial = ut_helper::getInitialSaiPorts();
+        ASSERT_GE(initial.size(), 2u);
+        auto it = initial.begin();
+        ASSERT_TRUE(gPortsOrch->getPort(it->first, port1));
+        ++it;
+        ASSERT_TRUE(gPortsOrch->getPort(it->first, port2));
+
+        gSwitchOrch->m_portIngressMirrorSupported = true;
+        gSwitchOrch->m_portEgressMirrorSupported = true;
+
+        sessionOid = createErspanSessionOid(port1.m_port_id);
+        ASSERT_NE(sessionOid, SAI_NULL_OBJECT_ID);
+
+        entry.sample_rate = 50000;
+        ASSERT_TRUE(gMirrorOrch->createSamplePacket(name, entry));
+        ASSERT_NE(entry.samplepacketId, SAI_NULL_OBJECT_ID);
+        entry.sessionId = sessionOid;
+        entry.src_port = port1.m_alias + "," + port2.m_alias;
+        entry.direction = direction;
+    }
+
+    static void cleanupSampledSession(sai_object_id_t sessionOid, MirrorEntry& entry)
+    {
+        sai_samplepacket_api->remove_samplepacket(entry.samplepacketId);
+        sai_mirror_api->remove_mirror_session(sessionOid);
+    }
+
+    static sai_object_id_t ingressBinding(const Port& port)
+    {
+        return readSamplePacketEnable(port.m_port_id, SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE);
+    }
+
+    static sai_object_id_t egressBinding(const Port& port)
+    {
+        return readSamplePacketEnable(port.m_port_id, SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE);
+    }
+
+    TEST_F(MirrorOrchPortTest, ConfigurePortMirrorSessionMultiPortRxBindFailRollsBackEarlierPorts)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        // BOTH over two ports; the RX bind of the second port fails. The first
+        // port is already fully bound (RX and TX) and must be unbound in both
+        // directions, not only RX.
+        Port port1, port2;
+        sai_object_id_t sessionOid = SAI_NULL_OBJECT_ID;
+        MirrorEntry entry("");
+        ASSERT_NO_FATAL_FAILURE(setupTwoPortSampledSession("mp_rx_fail", MIRROR_BOTH_DIRECTION,
+                                                           port1, port2, sessionOid, entry));
+
+        mirror_sample_port_wrap_ut::g_fail_ingress_mirror_session_port_id = port2.m_port_id;
+        ASSERT_FALSE(gMirrorOrch->configurePortMirrorSession("mp_rx_fail", entry, /*set*/ true));
+
+        ASSERT_EQ(ingressBinding(port1), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(egressBinding(port1), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(ingressBinding(port2), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(egressBinding(port2), SAI_NULL_OBJECT_ID);
+
+        cleanupSampledSession(sessionOid, entry);
+    }
+
+    TEST_F(MirrorOrchPortTest, ConfigurePortMirrorSessionMultiPortTxBindFailRollsBackEarlierPorts)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        // BOTH over two ports; the TX bind of the second port fails after its
+        // RX bind succeeded. The second port's RX and both directions of the
+        // first port must be unbound.
+        Port port1, port2;
+        sai_object_id_t sessionOid = SAI_NULL_OBJECT_ID;
+        MirrorEntry entry("");
+        ASSERT_NO_FATAL_FAILURE(setupTwoPortSampledSession("mp_tx_fail", MIRROR_BOTH_DIRECTION,
+                                                           port1, port2, sessionOid, entry));
+
+        mirror_sample_port_wrap_ut::g_fail_egress_mirror_session_port_id = port2.m_port_id;
+        ASSERT_FALSE(gMirrorOrch->configurePortMirrorSession("mp_tx_fail", entry, /*set*/ true));
+
+        ASSERT_EQ(ingressBinding(port1), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(egressBinding(port1), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(ingressBinding(port2), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(egressBinding(port2), SAI_NULL_OBJECT_ID);
+
+        cleanupSampledSession(sessionOid, entry);
+    }
+
+    TEST_F(MirrorOrchPortTest, ConfigurePortMirrorSessionMultiPortTxOnlyBindFailRollsBackEarlierPorts)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        // TX-only session: the rollback must undo TX on the earlier port and
+        // must not touch RX, which this session never programmed.
+        Port port1, port2;
+        sai_object_id_t sessionOid = SAI_NULL_OBJECT_ID;
+        MirrorEntry entry("");
+        ASSERT_NO_FATAL_FAILURE(setupTwoPortSampledSession("mp_tx_only_fail", MIRROR_TX_DIRECTION,
+                                                           port1, port2, sessionOid, entry));
+
+        // A binding the session did not create must survive the rollback.
+        sai_attribute_t foreign;
+        foreign.id = SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE;
+        foreign.value.oid = entry.samplepacketId;
+        ASSERT_EQ(sai_port_api->set_port_attribute(port1.m_port_id, &foreign), SAI_STATUS_SUCCESS);
+
+        mirror_sample_port_wrap_ut::g_fail_egress_mirror_session_port_id = port2.m_port_id;
+        ASSERT_FALSE(gMirrorOrch->configurePortMirrorSession("mp_tx_only_fail", entry, /*set*/ true));
+
+        ASSERT_EQ(egressBinding(port1), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(egressBinding(port2), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(ingressBinding(port1), entry.samplepacketId);
+        ASSERT_EQ(ingressBinding(port2), SAI_NULL_OBJECT_ID);
+
+        foreign.value.oid = SAI_NULL_OBJECT_ID;
+        sai_port_api->set_port_attribute(port1.m_port_id, &foreign);
+        cleanupSampledSession(sessionOid, entry);
+    }
+
+    TEST_F(MirrorOrchPortTest, ConfigurePortMirrorSessionUnresolvablePortRollsBackEarlierPorts)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        // The second source port cannot be resolved. The first port, already
+        // bound, must be unbound before the failure is reported.
+        Port port1, port2;
+        sai_object_id_t sessionOid = SAI_NULL_OBJECT_ID;
+        MirrorEntry entry("");
+        ASSERT_NO_FATAL_FAILURE(setupTwoPortSampledSession("mp_missing_port", MIRROR_BOTH_DIRECTION,
+                                                           port1, port2, sessionOid, entry));
+        entry.src_port = port1.m_alias + ",NoSuchPort";
+
+        ASSERT_FALSE(gMirrorOrch->configurePortMirrorSession("mp_missing_port", entry, /*set*/ true));
+
+        ASSERT_EQ(ingressBinding(port1), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(egressBinding(port1), SAI_NULL_OBJECT_ID);
+
+        cleanupSampledSession(sessionOid, entry);
+    }
+
+    TEST_F(MirrorOrchPortTest, ConfigurePortMirrorSessionMultiPortTxUnbindFailRestoresEarlierPorts)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        // Deactivate: both ports are bound, the TX unbind of the second port
+        // fails after its RX unbind succeeded. Everything must be bound again,
+        // matching the session that stays alive when deactivation fails.
+        Port port1, port2;
+        sai_object_id_t sessionOid = SAI_NULL_OBJECT_ID;
+        MirrorEntry entry("");
+        ASSERT_NO_FATAL_FAILURE(setupTwoPortSampledSession("mp_unbind_fail", MIRROR_BOTH_DIRECTION,
+                                                           port1, port2, sessionOid, entry));
+
+        ASSERT_TRUE(gMirrorOrch->configurePortMirrorSession("mp_unbind_fail", entry, /*set*/ true));
+        ASSERT_EQ(ingressBinding(port1), entry.samplepacketId);
+        ASSERT_EQ(egressBinding(port1), entry.samplepacketId);
+        ASSERT_EQ(ingressBinding(port2), entry.samplepacketId);
+        ASSERT_EQ(egressBinding(port2), entry.samplepacketId);
+
+        mirror_sample_port_wrap_ut::g_fail_egress_mirror_session_port_id = port2.m_port_id;
+        ASSERT_FALSE(gMirrorOrch->configurePortMirrorSession("mp_unbind_fail", entry, /*set*/ false));
+
+        ASSERT_EQ(ingressBinding(port1), entry.samplepacketId);
+        ASSERT_EQ(egressBinding(port1), entry.samplepacketId);
+        ASSERT_EQ(ingressBinding(port2), entry.samplepacketId);
+        ASSERT_EQ(egressBinding(port2), entry.samplepacketId);
+
+        // Cleanup: with the fault off, a clean unbind must succeed.
+        mirror_sample_port_wrap_ut::g_fail_egress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+        ASSERT_TRUE(gMirrorOrch->configurePortMirrorSession("mp_unbind_fail", entry, /*set*/ false));
+        ASSERT_EQ(ingressBinding(port1), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(egressBinding(port2), SAI_NULL_OBJECT_ID);
+
+        cleanupSampledSession(sessionOid, entry);
+    }
+
+    // LAG helpers. setUnsetPortMirror only needs the member aliases (getLagMember
+    // resolves them through PortsOrch), so a LAG Port over two real PHY ports is
+    // enough; no LAG has to be created in PortsOrch. Members are visited in
+    // alias order, and the ports from setupTwoPortSampledSession are in that
+    // order too, so port2 is always the second member.
+    static Port makeTwoMemberLag(const Port& member1, const Port& member2)
+    {
+        Port lag("PortChannelRollback", Port::LAG);
+        lag.m_members.insert(member1.m_alias);
+        lag.m_members.insert(member2.m_alias);
+        return lag;
+    }
+
+    // Read the emulated SAI_PORT_ATTR_{INGRESS,EGRESS}_MIRROR_SESSION of a port.
+    static sai_object_id_t readPortMirrorSession(const Port& port, sai_attr_id_t attr_id)
+    {
+        sai_object_id_t list[1] = { SAI_NULL_OBJECT_ID };
+        sai_attribute_t attr;
+        attr.id = attr_id;
+        attr.value.objlist.count = 1;
+        attr.value.objlist.list = list;
+        EXPECT_EQ(sai_port_api->get_port_attribute(port.m_port_id, 1, &attr), SAI_STATUS_SUCCESS);
+        return attr.value.objlist.count == 0 ? SAI_NULL_OBJECT_ID : list[0];
+    }
+
+    TEST_F(MirrorOrchPortTest, SetUnsetPortMirrorSampledLagMemberBindFailRollsBackEarlierMembers)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        // Sampled path: the bind of the second LAG member fails after the first
+        // succeeded. The first member must be unbound, so the LAG is not left
+        // half-programmed.
+        Port port1, port2;
+        sai_object_id_t sessionOid = SAI_NULL_OBJECT_ID;
+        MirrorEntry entry("");
+        ASSERT_NO_FATAL_FAILURE(setupTwoPortSampledSession("lag_sampled_bind_fail", MIRROR_RX_DIRECTION,
+                                                           port1, port2, sessionOid, entry));
+        Port lag = makeTwoMemberLag(port1, port2);
+
+        mirror_sample_port_wrap_ut::g_fail_ingress_mirror_session_port_id = port2.m_port_id;
+        ASSERT_FALSE(gMirrorOrch->setUnsetPortMirror(lag, /*ingress*/ true, /*set*/ true,
+                                                     sessionOid, entry.samplepacketId, entry.sample_rate));
+
+        ASSERT_EQ(ingressBinding(port1), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(ingressBinding(port2), SAI_NULL_OBJECT_ID);
+
+        cleanupSampledSession(sessionOid, entry);
+    }
+
+    TEST_F(MirrorOrchPortTest, SetUnsetPortMirrorSampledLagMemberUnbindFailRestoresEarlierMembers)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        // Sampled path, unbind: the second member fails to unbind after the
+        // first one did. The first member is re-bound so both members still
+        // match the session that stays alive when the unbind fails.
+        Port port1, port2;
+        sai_object_id_t sessionOid = SAI_NULL_OBJECT_ID;
+        MirrorEntry entry("");
+        ASSERT_NO_FATAL_FAILURE(setupTwoPortSampledSession("lag_sampled_unbind_fail", MIRROR_RX_DIRECTION,
+                                                           port1, port2, sessionOid, entry));
+        Port lag = makeTwoMemberLag(port1, port2);
+
+        ASSERT_TRUE(gMirrorOrch->setUnsetPortMirror(lag, true, true, sessionOid,
+                                                    entry.samplepacketId, entry.sample_rate));
+        ASSERT_EQ(ingressBinding(port1), entry.samplepacketId);
+        ASSERT_EQ(ingressBinding(port2), entry.samplepacketId);
+
+        mirror_sample_port_wrap_ut::g_fail_ingress_mirror_session_port_id = port2.m_port_id;
+        ASSERT_FALSE(gMirrorOrch->setUnsetPortMirror(lag, true, false, sessionOid,
+                                                     entry.samplepacketId, entry.sample_rate));
+
+        ASSERT_EQ(ingressBinding(port1), entry.samplepacketId);
+        ASSERT_EQ(ingressBinding(port2), entry.samplepacketId);
+
+        // Cleanup: with the fault off, a clean unbind must succeed.
+        mirror_sample_port_wrap_ut::g_fail_ingress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+        ASSERT_TRUE(gMirrorOrch->setUnsetPortMirror(lag, true, false, sessionOid,
+                                                    entry.samplepacketId, entry.sample_rate));
+        ASSERT_EQ(ingressBinding(port1), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(ingressBinding(port2), SAI_NULL_OBJECT_ID);
+
+        cleanupSampledSession(sessionOid, entry);
+    }
+
+    TEST_F(MirrorOrchPortTest, SetUnsetPortMirrorFullLagMemberBindFailRollsBackEarlierMembers)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        // Full (non-sampled) path: the second member's bind fails with a
+        // retryable status, which setUnsetPortMirror reports as failure. The
+        // first member must be unbound again.
+        Port port1, port2;
+        sai_object_id_t sessionOid = SAI_NULL_OBJECT_ID;
+        MirrorEntry entry("");
+        ASSERT_NO_FATAL_FAILURE(setupTwoPortSampledSession("lag_full_bind_fail", MIRROR_RX_DIRECTION,
+                                                           port1, port2, sessionOid, entry));
+        Port lag = makeTwoMemberLag(port1, port2);
+
+        mirror_sample_port_wrap_ut::g_fail_ingress_mirror_session_port_id = port2.m_port_id;
+        // sample_rate defaults to 0, which selects the full-mirror path.
+        ASSERT_FALSE(gMirrorOrch->setUnsetPortMirror(lag, /*ingress*/ true, /*set*/ true, sessionOid));
+
+        ASSERT_EQ(readPortMirrorSession(port1, SAI_PORT_ATTR_INGRESS_MIRROR_SESSION), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(readPortMirrorSession(port2, SAI_PORT_ATTR_INGRESS_MIRROR_SESSION), SAI_NULL_OBJECT_ID);
+
+        cleanupSampledSession(sessionOid, entry);
+    }
+
+    TEST_F(MirrorOrchPortTest, SetUnsetPortMirrorFullLagMemberUnbindFailRestoresEarlierMembers)
+    {
+        mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
+        // Full path, unbind: the second member fails to unbind after the first
+        // one did. The first member is re-bound.
+        Port port1, port2;
+        sai_object_id_t sessionOid = SAI_NULL_OBJECT_ID;
+        MirrorEntry entry("");
+        ASSERT_NO_FATAL_FAILURE(setupTwoPortSampledSession("lag_full_unbind_fail", MIRROR_RX_DIRECTION,
+                                                           port1, port2, sessionOid, entry));
+        Port lag = makeTwoMemberLag(port1, port2);
+
+        ASSERT_TRUE(gMirrorOrch->setUnsetPortMirror(lag, true, true, sessionOid));
+        ASSERT_EQ(readPortMirrorSession(port1, SAI_PORT_ATTR_INGRESS_MIRROR_SESSION), sessionOid);
+        ASSERT_EQ(readPortMirrorSession(port2, SAI_PORT_ATTR_INGRESS_MIRROR_SESSION), sessionOid);
+
+        mirror_sample_port_wrap_ut::g_fail_ingress_mirror_session_port_id = port2.m_port_id;
+        ASSERT_FALSE(gMirrorOrch->setUnsetPortMirror(lag, true, false, sessionOid));
+
+        ASSERT_EQ(readPortMirrorSession(port1, SAI_PORT_ATTR_INGRESS_MIRROR_SESSION), sessionOid);
+        ASSERT_EQ(readPortMirrorSession(port2, SAI_PORT_ATTR_INGRESS_MIRROR_SESSION), sessionOid);
+
+        // Cleanup: with the fault off, a clean unbind must succeed.
+        mirror_sample_port_wrap_ut::g_fail_ingress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+        ASSERT_TRUE(gMirrorOrch->setUnsetPortMirror(lag, true, false, sessionOid));
+        ASSERT_EQ(readPortMirrorSession(port1, SAI_PORT_ATTR_INGRESS_MIRROR_SESSION), SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(readPortMirrorSession(port2, SAI_PORT_ATTR_INGRESS_MIRROR_SESSION), SAI_NULL_OBJECT_ID);
+
+        cleanupSampledSession(sessionOid, entry);
+    }
+
     TEST_F(MirrorOrchPortTest, ActivateSessionPortBindFailRollsBack)
     {
         mirror_sample_port_wrap_ut::PortSampleSaiGuard saiPortSampleGuard;
