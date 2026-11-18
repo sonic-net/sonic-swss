@@ -95,6 +95,7 @@ public:
 
     bool hasNextHop(const NextHopKey&);
     bool isNeighborResolved(const NextHopKey&);
+    bool isDelayedNextHopCreation() const;
     bool addNextHop(NeighborContext& ctx);
     bool removeMplsNextHop(const NextHopKey&);
 
@@ -165,6 +166,10 @@ private:
 
     /* Registrant count per IPinIP tunnel NextHopKey (e.g. MuxOrch, TunnelDecapOrch) */
     std::map<NextHopKey, uint32_t> m_ipinipTunnelNextHopRegRefs;
+
+    // Boot-time gate: defer a resolved neighbor's next-hop creation until a
+    // route or group references it. Default false, read once at construction.
+    bool m_delayedNextHopCreation = false;
 
     std::set<NextHopKey> m_neighborToResolve;
     /* Existing neighbors re-resolved by processFDBResolve(), awaiting a kernel update */
