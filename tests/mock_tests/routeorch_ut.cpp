@@ -2857,4 +2857,22 @@ namespace routeorch_test
         feed(nhg_consumer, gNhgOrch, {index, "DEL", {}});
         ASSERT_FALSE(gNhgOrch->hasNhg(index));
     }
+
+    TEST_F(RouteOrchTest, RouteOrchDefersNewNextHopOnRemovingInterface)
+    {
+        auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"Ethernet0", "DEL", {}});
+        intfConsumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        ASSERT_TRUE(gIntfsOrch->isIntfChangeInProgress("Ethernet0"));
+
+        auto routeConsumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        entries.clear();
+        entries.push_back({"2.2.2.0/24", "SET", { {"ifname", "Ethernet0"}, {"nexthop", "10.0.0.2"} }});
+        routeConsumer->addToSync(entries);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        ASSERT_EQ(routeConsumer->m_toSync.size(), static_cast<size_t>(1));
+        ASSERT_EQ(gRouteOrch->getSyncdRouteNhgKey(gVirtualRouterId, IpPrefix("2.2.2.0/24")), NextHopGroupKey());
+    }
 }
