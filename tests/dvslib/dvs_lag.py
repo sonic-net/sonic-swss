@@ -7,13 +7,15 @@ class DVSLag(object):
         self.dvs = dvs
 
     def create_port_channel(self, lag_id, admin_status="up", mtu="1500", fast_rate=False,
-                            fallback=None, fallback_timeout=None):
+                            fallback=None, fallback_timeout=None, active=None):
         lag = "PortChannel{}".format(lag_id)
         lag_entry = {"admin_status": admin_status, "mtu": mtu, "fast_rate": str(fast_rate).lower()}
         if fallback is not None:
             lag_entry["fallback"] = str(fallback).lower()
         if fallback_timeout is not None:
             lag_entry["fallback_timeout"] = str(fallback_timeout)
+        if active is not None:
+            lag_entry["active"] = str(active).lower()
         self.config_db.create_entry("PORTCHANNEL", lag, lag_entry)
 
     def remove_port_channel(self, lag_id):
@@ -49,4 +51,7 @@ class DVSLag(object):
 
     def get_and_verify_port_channel_fallback_timeout(self, lag_id, fallback_timeout):
         assert self.dump_portchannel(lag_id)["runner"]["fallback_timeout"] == fallback_timeout
+
+    def get_and_verify_port_channel_active(self, lag_id, active):
+        assert self.dump_portchannel(lag_id)["runner"]["active"] == active
 
