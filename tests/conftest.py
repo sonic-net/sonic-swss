@@ -1929,6 +1929,7 @@ def manage_dvs(request) -> str:
     switch_mode = request.config.getoption("--switch-mode")
 
     dvs = None
+    # CodeQL [SM01373] The nested update_dvs() reads this nonlocal value to decide whether to recreate the DVS.
     curr_dvs_env = [] # lgtm[py/unused-local-variable]
 
     if using_persistent_dvs and force_recreate:
