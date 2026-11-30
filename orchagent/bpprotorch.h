@@ -16,6 +16,7 @@ class PortsOrch;
 #endif
 constexpr const char *APP_BP_PROTECTION_BINDING_TABLE_NAME = "EVPN_ES_BACKUP_NHG_TABLE";
 constexpr const char *STATE_BRIDGE_PORT_PROTECTION_TABLE_NAME = "BRIDGE_PORT_PROTECTION_STATE";
+constexpr uint32_t DEFAULT_BP_PROTECTION_BINDING_HOLD_MS = 5000;
 
 // Independent filtering/output: Logger::write uses an orchagent-wide threshold.
 // Static callbacks remain valid for the lifetime of the DB logging observer.
@@ -51,6 +52,7 @@ struct BpProtEntry
     BpProtAdminMode adminMode = BpProtAdminMode::AUTO;
     bool revertive = true;
     uint32_t waitToRestoreTimeMs = 0;
+    uint32_t bindingHoldTimeMs = DEFAULT_BP_PROTECTION_BINDING_HOLD_MS;
 };
 
 class BpProtOrch : public Orch, public Observer
@@ -66,6 +68,7 @@ public:
     void doTask(swss::SelectableTimer &timer) override;
     const BpProtEntry *getEntry(const std::string &ifname) const;
     BpProtectionStatus isProtectedBridgePort(const std::string &ifname);
+    void onFdbFlushDispatch(const std::string &ifname);
 
 private:
     struct Attachment
@@ -127,6 +130,8 @@ private:
     std::map<std::string, uint32_t> m_bindings;
     std::map<std::string, Attachment> m_attachments;
     std::set<std::string> m_fdbProtectionIntent;
+    std::map<std::string, uint64_t> m_fdbPendingSince;
+    BpProtectionStatus pendingProtectionStatus(const std::string &ifname);
     bool hasProtectionIntent(const std::string &ifname);
     void updateProtectionIntent(const std::string &ifname);
     void consumeBinding(Consumer &consumer);

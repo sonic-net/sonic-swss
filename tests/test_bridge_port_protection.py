@@ -21,6 +21,7 @@ DEFAULTS = {
     "admin_mode": "AUTO",
     "revertive": "true",
     "wait_to_restore_time_ms": "0",
+    "t_binding_hold_ms": "5000",
 }
 
 
@@ -89,6 +90,7 @@ def test_cli_policy_to_swss_state_and_show(protection_portchannel):
     ("admin_mode", "primary", "PRIMARY"),
     ("revertive", "true", "true"),
     ("wait_to_restore_time_ms", "5000", "5000"),
+    ("t_binding_hold_ms", "2000", "2000"),
 ])
 def test_cli_sparse_policy_preserves_implicit_runtime_defaults(protection_portchannel, field, value, normalized):
     dvs = protection_portchannel

@@ -1949,6 +1949,8 @@ void FdbOrch::updatePortOperState(const PortOperStateUpdate& update)
             return;
         }
 
+        if (gBpProtOrch) gBpProtOrch->onFdbFlushDispatch(p.m_alias);
+
         if (p.m_bridge_port_id != SAI_NULL_OBJECT_ID)
         {
             flushFDBEntries(p.m_bridge_port_id, SAI_NULL_OBJECT_ID);

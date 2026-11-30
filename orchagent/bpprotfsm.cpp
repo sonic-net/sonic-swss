@@ -67,6 +67,19 @@ void BpProtOrch::doTask(swss::SelectableTimer &timer)
             work.push_back(entry.first);
     }
     for (const auto &name : work) reconcile(name);
+    // Pending FDB retention also has a deadline when no programming retry or
+    // WTR is active. Expired holds stay recorded until attachment/withdrawal,
+    // so duplicate config/binding events cannot renew suppression forever.
+    work.clear();
+    const auto holdNow = m_now();
+    for (const auto &entry : m_fdbPendingSince)
+    {
+        const auto policy = getEntry(entry.first);
+        const uint64_t hold = policy ? policy->bindingHoldTimeMs : DEFAULT_BP_PROTECTION_BINDING_HOLD_MS;
+        if (m_fdbProtectionIntent.count(entry.first) && holdNow - entry.second >= hold)
+            work.push_back(entry.first);
+    }
+    for (const auto &name : work) updateProtectionIntent(name);
 }
 
 void BpProtOrch::resetFsm(Attachment &attachment)

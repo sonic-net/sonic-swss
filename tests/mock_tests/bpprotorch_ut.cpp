@@ -65,6 +65,7 @@ protected:
         EXPECT_EQ(entry->adminMode, BpProtAdminMode::AUTO);
         EXPECT_TRUE(entry->revertive);
         EXPECT_EQ(entry->waitToRestoreTimeMs, 0u);
+        EXPECT_EQ(entry->bindingHoldTimeMs, 5000u);
     }
 
     std::map<std::string, std::string> state(const std::string &key)
@@ -188,6 +189,18 @@ TEST_F(BpProtOrchTest, TimerBoundsPreserveRevertiveDefault)
     }
 }
 
+TEST_F(BpProtOrchTest, BindingHoldBoundsAndRemovedFieldRestoreDefault)
+{
+    for (const auto &value : {"0", "5000", "4294967295"})
+    {
+        apply("PortChannel0", SET_COMMAND, {{"t_binding_hold_ms", value}});
+        ASSERT_NE(orch->getEntry("PortChannel0"), nullptr);
+        EXPECT_EQ(orch->getEntry("PortChannel0")->bindingHoldTimeMs, std::stoul(value));
+    }
+    apply("PortChannel0", SET_COMMAND, {{"admin_mode", "AUTO"}});
+    EXPECT_EQ(orch->getEntry("PortChannel0")->bindingHoldTimeMs, 5000u);
+}
+
 TEST_F(BpProtOrchTest, InvalidRowsAreAtomicAndDoNotCreateEntries)
 {
     const std::vector<FieldValueTuple> invalidFields = {
@@ -199,6 +212,8 @@ TEST_F(BpProtOrchTest, InvalidRowsAreAtomicAndDoNotCreateEntries)
         {"wait_to_restore_time_ms", " 1"}, {"wait_to_restore_time_ms", "1 "},
         {"wait_to_restore_time_ms", "4294967296"},
         {"wait_to_restore_time_ms", "18446744073709551616"},
+        {"t_binding_hold_ms", "-1"}, {"t_binding_hold_ms", "4294967296"},
+        {"t_binding_hold_ms", "invalid"},
         {"convergence_mode", "AUTO"}, {"t_failover", "100"}
     };
     apply("PortChannel0", SET_COMMAND, {{"admin_mode", "PRIMARY"}, {"revertive", "false"}});

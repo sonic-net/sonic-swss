@@ -1086,12 +1086,26 @@ class BpProtectionAttachmentTest : public L2ProtectionTest
 protected:
     unique_ptr<BpProtOrch> protection;
     sai_bridge_api_t savedBridge;
+    sai_fdb_api_t savedAttachmentFdb;
+    unique_ptr<MlagOrch> attachmentMlag;
+    MlagOrch *previousAttachmentMlag = nullptr;
     uint64_t taskNow = 1000;
     void PostSetUp() override
     {
         L2ProtectionTest::PostSetUp();
         bridgeValues.clear(); bridgeWrites.clear(); bridgeReads=0; bridgeFault.clear(); bridgeMismatch=0; bridgeDelayedState=-1; readHook={}; writeHook={}; bridgeStatus=SAI_STATUS_FAILURE;
         savedBridge=*sai_bridge_api;
+        // Explicit policy disablement can flush a DOWN port even before its
+        // Binding DEL arrives. Supply FdbOrch's dependencies in this fixture,
+        // just as the observer fixture and production OrchDaemon do.
+        savedAttachmentFdb = *sai_fdb_api;
+        sai_fdb_api->flush_fdb_entries = [](sai_object_id_t, uint32_t, const sai_attribute_t *) -> sai_status_t {
+            return SAI_STATUS_SUCCESS;
+        };
+        previousAttachmentMlag = gMlagOrch;
+        vector<string> mlagTables;
+        attachmentMlag.reset(new MlagOrch(m_config_db.get(), mlagTables));
+        gMlagOrch = attachmentMlag.get();
         sai_bridge_api->set_bridge_port_attribute=bridgeSet; sai_bridge_api->get_bridge_port_attribute=bridgeGet;
         protection.reset(new BpProtOrch(m_config_db.get(),m_state_db.get(),m_app_db.get(),gPortsOrch,builder.get()));
         protection->m_now = [&]{ return taskNow; };
@@ -1101,6 +1115,8 @@ protected:
     {
         bridgeFault.clear(); bridgeMismatch=0; bridgeDelayedState=-1; readHook={}; writeHook={};
         config(DEL_COMMAND); protection.reset(); *sai_bridge_api=savedBridge;
+        *sai_fdb_api = savedAttachmentFdb;
+        gMlagOrch = previousAttachmentMlag; attachmentMlag.reset();
         L2ProtectionTest::PreTearDown();
     }
     void po(sai_port_oper_status_t status=SAI_PORT_OPER_STATUS_UP,sai_object_id_t oid=0xabc,Port::Type type=Port::LAG)
@@ -3784,6 +3800,91 @@ protected:
         }
     }
 };
+TEST_F(BpProtectionFdbTest, BindingHoldExpiresAtDefaultDeadlineWithoutRepeatingFlush)
+{
+    config(); down(); expectPreserved();
+    tick(4999); EXPECT_EQ(status(), BpProtectionStatus::PENDING); expectPreserved();
+    tick(1); EXPECT_EQ(status(), BpProtectionStatus::NONE); expectNormal();
+    tick(5000); EXPECT_EQ(status(), BpProtectionStatus::NONE); expectNormal();
+    config(); EXPECT_EQ(status(), BpProtectionStatus::NONE); expectNormal();
+}
+
+TEST_F(BpProtectionFdbTest, BindingHoldExpiryDoesNotDiscardLateBinding)
+{
+    config(); down(); tick(5000); EXPECT_EQ(status(), BpProtectionStatus::NONE); expectNormal();
+    bind(); path("PROTECTION"); EXPECT_EQ(status(), BpProtectionStatus::PROTECTED);
+    tick(5000); EXPECT_EQ(status(), BpProtectionStatus::PROTECTED); expectNormal();
+}
+
+TEST_F(BpProtectionFdbTest, BindingHoldSuccessfulAttachmentCancelsDeadline)
+{
+    config(); down(); tick(4999); bind(); path("PROTECTION");
+    tick(60000); EXPECT_EQ(status(), BpProtectionStatus::PROTECTED); expectPreserved();
+}
+
+TEST_F(BpProtectionFdbTest, BindingHoldWithdrawalStartsFreshBoundedWindow)
+{
+    start("AUTO", false); down(); tick(60000); expectPreserved();
+    apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
+    tick(4999); EXPECT_EQ(status(), BpProtectionStatus::PENDING); expectPreserved();
+    tick(1); EXPECT_EQ(status(), BpProtectionStatus::NONE); expectNormal();
+}
+
+TEST_F(BpProtectionFdbTest, BindingHoldExpiryWhileUpDefersFlushUntilDown)
+{
+    config(); tick(5000); EXPECT_EQ(status(), BpProtectionStatus::NONE); expectPreserved();
+    down(); expectNormal();
+}
+
+TEST_F(BpProtectionFdbTest, BindingHoldExplicitPolicyDeleteDoesNotWaitForBindingDelete)
+{
+    start("AUTO", false); down(); expectPreserved();
+    config(DEL_COMMAND); EXPECT_EQ(status(), BpProtectionStatus::NONE); expectNormal();
+    apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND); expectNormal();
+}
+
+TEST_F(BpProtectionFdbTest, BindingHoldTimerExpiresUnconsumedPolicyWithoutProgrammingWork)
+{
+    Table(m_config_db.get(), CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME).set("PortChannel0", {{"NULL", "NULL"}});
+    down(); expectPreserved();
+    now += 4999; protection->doTask(*protection->m_fsmTimer);
+    EXPECT_EQ(status(), BpProtectionStatus::PENDING); expectPreserved();
+    now += 1; protection->doTask(*protection->m_fsmTimer);
+    EXPECT_EQ(status(), BpProtectionStatus::NONE); expectNormal();
+    now += 5000; protection->doTask(*protection->m_fsmTimer); expectNormal();
+}
+
+TEST_F(BpProtectionFdbTest, BindingHoldDownEventAtExpiryCannotDuplicateDeferredFlush)
+{
+    config(); down(); expectPreserved(); now += 5000;
+    gFdbOrch->updatePortOperState({port(), SAI_PORT_OPER_STATUS_DOWN}); expectNormal();
+    protection->doTask(*protection->m_fsmTimer); expectNormal();
+    EXPECT_EQ(status(), BpProtectionStatus::NONE);
+}
+
+TEST_F(BpProtectionFdbTest, BindingHoldEditsUseOriginalPendingStart)
+{
+    const auto configureHold = [&](const char *value) {
+        apply(CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME, SET_COMMAND, {{"t_binding_hold_ms", value}});
+    };
+    configureHold("100"); down(); tick(40); configureHold("100");
+    tick(10); EXPECT_EQ(status(), BpProtectionStatus::PENDING); expectPreserved();
+    configureHold("50"); EXPECT_EQ(status(), BpProtectionStatus::NONE); expectNormal();
+}
+
+TEST_F(BpProtectionFdbTest, BindingHoldZeroDisablesPendingSuppression)
+{
+    apply(CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME, SET_COMMAND, {{"t_binding_hold_ms", "0"}});
+    EXPECT_EQ(status(), BpProtectionStatus::NONE); down(); expectNormal();
+}
+
+TEST_F(BpProtectionFdbTest, BindingHoldMaximumDurationDoesNotOverflow)
+{
+    apply(CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME, SET_COMMAND, {{"t_binding_hold_ms", "4294967295"}});
+    down(); tick(uint64_t(UINT32_MAX)-1); EXPECT_EQ(status(), BpProtectionStatus::PENDING); expectPreserved();
+    tick(1); EXPECT_EQ(status(), BpProtectionStatus::NONE); expectNormal();
+}
+
 TEST_F(BpProtectionFdbTest, AttachedProtectionSuppressesSaiFdbAndRealNeighborResolveFanout)
 {
     start("AUTO",false); ASSERT_EQ(status(),BpProtectionStatus::PROTECTED); down(); path("PROTECTION"); expectPreserved();
@@ -3835,8 +3936,9 @@ TEST_F(BpProtectionFdbTest, PolicyBeforeBindingAndAllPinnedModesSuppressDown)
 }
 TEST_F(BpProtectionFdbTest, BindingBeforePolicyAndMissingGroupRemainPending)
 {
-    bind(); ASSERT_EQ(status(),BpProtectionStatus::PENDING); down(); expectPreserved();
-    config(); builder->deleteProtectionRow("2147483649"); step(); ASSERT_EQ(status(),BpProtectionStatus::PENDING); expectPreserved();
+    bind(); ASSERT_EQ(status(),BpProtectionStatus::NONE);
+    config(); down(); expectPreserved();
+    builder->deleteProtectionRow("2147483649"); step(); ASSERT_EQ(status(),BpProtectionStatus::PENDING); expectPreserved();
 }
 TEST_F(BpProtectionFdbTest, TerminalSaiFailureAndUnavailableBackupCannotLoseFdb)
 {
@@ -3852,7 +3954,8 @@ TEST_F(BpProtectionFdbTest, BothWithdrawalOrdersFlushOnlyOnConfirmedNoneAndOnlyO
         else { po(); start("AUTO",false); down(); }
         expectPreserved();
         if (configFirst) config(DEL_COMMAND); else apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND);
-        EXPECT_EQ(status(),BpProtectionStatus::PENDING); expectPreserved();
+        if (configFirst) { EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal(); }
+        else { EXPECT_EQ(status(),BpProtectionStatus::PENDING); expectPreserved(); }
         if (configFirst) apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND); else config(DEL_COMMAND);
         EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal();
         config(DEL_COMMAND); apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND); protection->doTask(); expectNormal();
@@ -3881,11 +3984,11 @@ TEST_F(BpProtectionFdbTest, RedisPolicyBeforeConsumerAndCoalescedDeleteKeepInten
     EXPECT_EQ(status(),BpProtectionStatus::PENDING); gFdbOrch->updatePortOperState({port(),SAI_PORT_OPER_STATUS_DOWN}); expectPreserved();
     config(DEL_COMMAND); EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal(); config(DEL_COMMAND); expectNormal();
 }
-TEST_F(BpProtectionFdbTest, RedisBindingBeforeConsumerRemainsConservativeUntilConfirmedDelete)
+TEST_F(BpProtectionFdbTest, OrphanRedisBindingCannotEnableProtection)
 {
     Table binding(m_app_db.get(),APP_BP_PROTECTION_BINDING_TABLE_NAME);
-    binding.set("PortChannel0",{{"nexthop_group","2147483649"}}); down(); expectPreserved();
-    binding.del("PortChannel0"); EXPECT_EQ(status(),BpProtectionStatus::PENDING); expectPreserved();
+    binding.set("PortChannel0",{{"nexthop_group","2147483649"}}); down(); expectNormal();
+    binding.del("PortChannel0"); EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal();
     apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND); EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal();
 }
 TEST_F(BpProtectionFdbTest, StaleConfigSetConfirmsMissingPolicyAndTriggersDeferredFlush)
@@ -3897,7 +4000,7 @@ TEST_F(BpProtectionFdbTest, StaleConfigSetConfirmsMissingPolicyAndTriggersDeferr
 }
 TEST_F(BpProtectionFdbTest, StaleBindingSetConfirmsMissingBindingAndTriggersDeferredFlush)
 {
-    bind(); down(); expectPreserved(); Table(m_app_db.get(),APP_BP_PROTECTION_BINDING_TABLE_NAME).del("PortChannel0");
+    bind(); down(); expectNormal(); Table(m_app_db.get(),APP_BP_PROTECTION_BINDING_TABLE_NAME).del("PortChannel0");
     auto consumer=dynamic_cast<Consumer*>(protection->getConsumerBase(APP_BP_PROTECTION_BINDING_TABLE_NAME));
     consumer->addToSync(KeyOpFieldsValuesTuple{"PortChannel0",SET_COMMAND,{{"nexthop_group","2147483649"}}}); protection->doTask(*consumer);
     EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal();
@@ -3919,7 +4022,7 @@ TEST_F(BpProtectionFdbTest, GroupReplacementAndFailedReadRetainIntent)
 }
 TEST_F(BpProtectionFdbTest, ConfirmedIntentWithdrawalFlushesEvenIfHardwareCleanupNeedsRetry)
 {
-    start("AUTO",false); down(); bridgeFault="clear"; config(DEL_COMMAND); expectPreserved();
+    start("AUTO",false); down(); bridgeFault="clear"; config(DEL_COMMAND); expectNormal();
     apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND); EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal();
     EXPECT_EQ(refs(),1u); bridgeFault.clear(); tick(5000); expectNormal(); EXPECT_EQ(refs(),0u);
 }
@@ -4028,7 +4131,7 @@ TEST_F(BpProtectionFdbTest, FinalWithdrawalDuringWtrCancelsTimerAndRestoresNorma
 {
     start("AUTO", true, 50); down(); link(true);
     ASSERT_EQ(wtrStatus(), "WAIT_TO_RESTORE"); expectPreserved();
-    config(DEL_COMMAND); EXPECT_EQ(status(), BpProtectionStatus::PENDING);
+    config(DEL_COMMAND); EXPECT_EQ(status(), BpProtectionStatus::NONE);
     apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
     EXPECT_EQ(status(), BpProtectionStatus::NONE); EXPECT_TRUE(state().empty());
     expectPreserved(); const auto writes = bridgeWrites.size();
@@ -4046,7 +4149,7 @@ TEST_F(BpProtectionFdbTest, FailedGroupRetirementAndOrderedRebuildPreservePrimar
     EXPECT_EQ(refs(), 1u); EXPECT_EQ(status(), BpProtectionStatus::PENDING);
     EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
     expectPreserved(); step(); EXPECT_EQ(refs(), 1u);
-    bridgeFault.clear(); tick(5000); step(); step();
+    bridgeFault.clear(); tick(4999); step(); step();
     ASSERT_FALSE(builder->m_protectionGroups.count("2147483649"));
     expectPreserved(); member("1073741825"); group("2147483649", "1073741825");
     step(); protection->doTask(); path("PROTECTION");

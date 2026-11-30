@@ -103,6 +103,11 @@ bool parsePolicy(const std::vector<FieldValueTuple> &fields, BpProtEntry &entry)
             if (!parseTimer(value, entry.waitToRestoreTimeMs))
                 return false;
         }
+        else if (name == "t_binding_hold_ms")
+        {
+            if (!parseTimer(value, entry.bindingHoldTimeMs))
+                return false;
+        }
         else
         {
             return false;

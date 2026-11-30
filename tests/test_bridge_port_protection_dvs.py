@@ -1055,7 +1055,7 @@ def test_policy_before_binding_preserves_primary_fdb_neighbor_route_on_down(bpp,
 
 
 def test_binding_before_policy_preserves_primary_entries_while_group_is_missing(bpp):
-    entries=primary_forwarding_entries(bpp); bpp.bind(); bpp.fault(); since=len(bpp.trace())
+    entries=primary_forwarding_entries(bpp); bpp.bind(); bpp.policy(); bpp.fault(); since=len(bpp.trace())
     bpp.link(False); stable(lambda: assert_primary_forwarding_preserved(bpp,entries))
     assert not successful_port_fdb_flushes(bpp,since)
 
@@ -1077,8 +1077,10 @@ def test_complete_intent_withdrawal_flushes_once_only_if_port_remains_down(bpp,c
     def policy_del(): bpp.config.delete_entry(CONFIG,bpp.po)
     def binding_del(): bpp.delete_app(BINDING,bpp.po)
     first,second=(policy_del,binding_del) if config_first else (binding_del,policy_del)
-    first(); stable(lambda: assert_primary_forwarding_preserved(bpp,entries))
-    assert not successful_port_fdb_flushes(bpp,since)
+    first()
+    if not (config_first and down):
+        stable(lambda: assert_primary_forwarding_preserved(bpp,entries))
+        assert not successful_port_fdb_flushes(bpp,since)
     second()
     fdb_table='ASIC_STATE:SAI_OBJECT_TYPE_FDB_ENTRY'; fdb_key=entries[fdb_table][0]
     if down:
@@ -1095,6 +1097,7 @@ def test_complete_intent_withdrawal_flushes_once_only_if_port_remains_down(bpp,c
 
 def test_fpm_row_flush_and_ordered_replay_with_policy_preserve_primary_entries(bpp):
     entries=primary_forwarding_entries(bpp); bpp.start(); bpp.link(False); bpp.path('PROTECTION'); old_group=group_oid(bpp); since=len(bpp.trace())
+    bpp.config.update_entry(CONFIG,bpp.po,{'t_binding_hold_ms':'30000'})
     # Real queued consumer retirement. Full TCP/coalesced replay remains the
     # separate recovery boundary; this case verifies the protection intent gate.
     _,old_tunnel=peer(bpp)
@@ -1107,19 +1110,39 @@ def test_fpm_row_flush_and_ordered_replay_with_policy_preserve_primary_entries(b
     stable(lambda: assert_primary_forwarding_preserved(bpp,entries)); assert not successful_port_fdb_flushes(bpp,since)
 
 
-def test_failed_clear_preserves_fdb_until_both_intents_are_removed(bpp):
+def test_disabled_policy_flushes_fdb_even_while_clear_is_retrying(bpp):
     entries=primary_forwarding_entries(bpp); bpp.start(); bpp.link(False); bpp.path('PROTECTION'); since=len(bpp.trace())
     bpp.fault(fail='clear'); bpp.config.delete_entry(CONFIG,bpp.po)
-    stable(lambda: assert_primary_forwarding_preserved(bpp,entries)); assert not successful_port_fdb_flushes(bpp,since)
-    bpp.delete_app(BINDING,bpp.po)
     bpp.asic.wait_for_deleted_entry('ASIC_STATE:SAI_OBJECT_TYPE_FDB_ENTRY',entries['ASIC_STATE:SAI_OBJECT_TYPE_FDB_ENTRY'][0])
     poll(lambda: True if len(successful_port_fdb_flushes(bpp,since))==1 else None)
+    bpp.delete_app(BINDING,bpp.po)
     bpp.fault()
     bpp.asic.wait_for_field_match(BP,bpp.bridge_oid(),{GROUP_ATTR:'oid:0x0'})
     bpp.state_db.wait_for_deleted_entry(STATE,bpp.po)
     def no_duplicate_flush():
         assert len(successful_port_fdb_flushes(bpp,since)) == 1
     stable(no_duplicate_flush,duration=0.5)
+
+
+@pytest.mark.parametrize('dependency',['missing_binding','withdrawn_binding','empty_group'])
+def test_binding_hold_expiry_flushes_down_port_without_removing_policy(bpp,dependency):
+    entries=primary_forwarding_entries(bpp)
+    if dependency=='missing_binding': bpp.policy()
+    else: bpp.start()
+    bpp.config.update_entry(CONFIG,bpp.po,{'t_binding_hold_ms':'2000'})
+    since=len(bpp.trace()); bpp.link(False)
+    if dependency=='withdrawn_binding': bpp.delete_app(BINDING,bpp.po)
+    elif dependency=='empty_group': bpp.group([])
+    table='ASIC_STATE:SAI_OBJECT_TYPE_FDB_ENTRY'; key=entries[table][0]
+    bpp.asic.wait_for_deleted_entry(table,key)
+    poll(lambda: True if len(successful_port_fdb_flushes(bpp,since))==1 else None)
+    assert bpp.config.get_entry(CONFIG,bpp.po)['t_binding_hold_ms']=='2000'
+    # Expiry changes flush classification, not the retained configuration or
+    # ability to attach a subsequently resolved non-empty backup.
+    bpp.member(); bpp.group(); bpp.bind(); bpp.path('PROTECTION')
+    def no_duplicate_flush():
+        assert len(successful_port_fdb_flushes(bpp,since))==1
+    stable(no_duplicate_flush)
 
 
 def test_unprotected_port_down_keeps_the_existing_normal_fdb_flush(bpp):

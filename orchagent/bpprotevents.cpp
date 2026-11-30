@@ -39,6 +39,7 @@ void BpProtOrch::reconcile(const std::string &ifname)
     if (!m_reconciling.insert(ifname).second) return;
     ReconcileGuard guard{m_reconciling, ifname};
     reconcileAttachment(ifname);
+    updateProtectionIntent(ifname);
 }
 
 void BpProtOrch::groupEvent(const L2NhgUpdate &event)
