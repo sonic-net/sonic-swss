@@ -141,12 +141,22 @@
 //! 128 MiB quota. The quota counts everything under the root, including the
 //! files of earlier captures and the directories. A schema or batch is written
 //! only if its encoded size, with an allowance for filesystem allocation, and
-//! room for the end-of-stream marker fit the quota, and if the filesystem keeps
-//! 512 MiB free after it. When one does not fit, capture stops until the daemon
-//! restarts: the stream is published and the records that did not fit are
-//! discarded. Storage errors also close this recipient. Backpressure and
-//! upstream receive loss remain possible. There is no automatic upload,
-//! eviction or retention management.
+//! room for the end-of-stream marker fit the quota, and if the filesystem has
+//! 512 MiB free beyond it when it is admitted. When one does not fit, capture
+//! stops until the daemon restarts: the stream is published and the records
+//! that did not fit are discarded. Storage errors also close this recipient.
+//! Backpressure and upstream receive loss remain possible. There is no
+//! automatic upload, eviction or retention management.
+//!
+//! The quota counts allocated blocks, measured after each write. It holds where
+//! a write allocates at most 64 KiB beyond its bytes, as on ext4 with 4 KiB
+//! blocks and on tmpfs without huge pages, also under overlayfs. Filesystems
+//! that allocate in larger units or ahead of the data, such as XFS
+//! preallocation, ext4 bigalloc clusters or tmpfs huge pages, can exceed it, by
+//! an amount that depends on the filesystem. When measured usage is over the
+//! quota, a warning reports it and capture stops at the next write. ZFS reports
+//! allocation only when a transaction group commits, seconds after a write, so
+//! the quota does not bound its usage.
 //!
 //! On tmpfs, free space is also limited by host MemAvailable. This does not
 //! cover cgroup limits or guarantee against concurrent OOM, and an overlay on
@@ -212,13 +222,16 @@ const SPARE_ROWS_BYTES: usize = 2 * BATCH_TARGET_BYTES;
 const MAX_RECORD_BYTES: usize = 128 * 1024 * 1024;
 // One record fits a batch. Keep reader limits independent of writer bounds.
 const _: () = assert!((codec::MAX_COUNTERS + 1) * 8 <= BATCH_TARGET_BYTES);
-/// Smallest quota: one full batch and the largest schema.
+/// Smallest quota accepted, about one full batch and the largest schema. It is
+/// a floor for the configuration, not a capacity guarantee: with their framing
+/// and allowances, those two together slightly exceed it.
 pub const MIN_MAX_BYTES: u64 = 2 * BATCH_TARGET_BYTES as u64;
 const _: () = assert!(codec::MAX_SCHEMA_BYTES as u64 <= BATCH_TARGET_BYTES as u64);
 /// Alignment of IPC messages and their buffers, as in Arrow's default options.
 const IPC_ALIGNMENT: usize = 64;
 /// Admitted with every write beyond its bytes, for filesystem allocation:
-/// block rounding and metadata.
+/// block rounding and metadata. A filesystem that allocates more for a write
+/// can exceed the quota (see the module documentation).
 const ALLOCATION_SLACK_BYTES: u64 = 64 * 1024;
 /// Kept free with every write, so the end-of-stream marker always fits.
 const EOS_RESERVE_BYTES: u64 = 64 * 1024;
@@ -250,9 +263,11 @@ pub struct LocalStorageArgs {
     #[arg(long, default_value = "/tmp/hft")]
     pub local_storage_root: PathBuf,
 
-    /// Local storage quota in bytes for everything under the root, including
-    /// files of earlier captures; at least 32 MiB. Each write must also leave
-    /// 512 MiB free on the filesystem
+    /// Local storage quota in allocated bytes for everything under the root,
+    /// including files of earlier captures; at least 32 MiB. A write is also
+    /// admitted only while the filesystem has 512 MiB free beyond it.
+    /// Filesystems that allocate more than 64 KiB beyond a write, such as XFS
+    /// or ext4 bigalloc, can exceed the quota
     #[arg(
         long,
         default_value = "134217728",
@@ -474,8 +489,9 @@ impl LocalStorageConfig {
     }
 }
 
-// Cap each schema/batch write at its admitted size before it uses more disk. The
-// BufWriter sits inside the cap so its buffered bytes are charged immediately.
+// Cap each schema/batch write at its encoded size, as admitted, before it uses
+// more disk. The BufWriter sits inside the cap so its buffered bytes are charged
+// immediately.
 struct CappedFile {
     file: BufWriter<File>,
     remaining: u64,
@@ -626,11 +642,13 @@ fn ipc_options() -> Result<IpcWriteOptions, String> {
         .map_err(|e| e.to_string())
 }
 
-/// Bytes `write_message` writes for `message`: the 8-byte length prefix and
-/// the metadata, padded to the IPC alignment, then the body, which Arrow aligns.
+/// Bytes `write_message` writes for `message`: the 8-byte prefix (continuation
+/// token and length) and the metadata, padded together to the IPC alignment,
+/// then the body, padded to the alignment too (Arrow already aligns it).
 fn message_bytes(message: &EncodedData) -> u64 {
     let header = (8 + message.ipc_message.len()).next_multiple_of(IPC_ALIGNMENT);
-    (header + message.arrow_data.len()) as u64
+    let body = message.arrow_data.len().next_multiple_of(IPC_ALIGNMENT);
+    (header + body) as u64
 }
 
 /// Transposes batches into series-major columns and encodes them as IPC
@@ -776,11 +794,13 @@ impl Writer {
 
     fn refresh_directory_blocks(&mut self) -> Result<(), String> {
         let overhead = directory_overhead(&self.config.root)?;
+        let within = self.within_quota();
         self.used_bytes = self
             .used_bytes
             .saturating_sub(self.directory_blocks)
             .saturating_add(overhead);
         self.directory_blocks = overhead;
+        self.warn_on_excess(within);
         Ok(())
     }
 
@@ -818,8 +838,30 @@ impl Writer {
                 .map(|(header, body)| debug_assert_eq!((header + body) as u64, bytes))
         })?;
         let full = active.file.bytes_written >= self.config.file_target_bytes;
-        self.used_bytes = self.used_bytes.saturating_add(allocated);
+        self.charge(allocated);
         Ok(Written::Synced { full })
+    }
+
+    /// Charge the blocks a write allocated.
+    fn charge(&mut self, allocated: u64) {
+        let within = self.within_quota();
+        self.used_bytes = self.used_bytes.saturating_add(allocated);
+        self.warn_on_excess(within);
+    }
+
+    fn within_quota(&self) -> bool {
+        self.used_bytes <= self.config.max_bytes
+    }
+
+    /// Warn when measured usage has just gone over the quota: the filesystem
+    /// allocated more than was admitted. Capture stops at the next admission.
+    fn warn_on_excess(&self, within: bool) {
+        if within && !self.within_quota() {
+            warn!(
+                "Local storage uses {} allocated bytes, over its quota of {}: the filesystem allocated more than was admitted; capture stops at the next write",
+                self.used_bytes, self.config.max_bytes
+            );
+        }
     }
 
     /// Stop capturing: publish what was written.
@@ -884,7 +926,7 @@ impl Writer {
             .context("write schema to", &path)?;
         file.sync().context("sync", &path)?;
         let allocated = file.allocated_bytes().context("inspect", &path)?;
-        self.used_bytes = self.used_bytes.saturating_add(allocated);
+        self.charge(allocated);
         self.active = Some(ActiveStream {
             file,
             path,
@@ -901,7 +943,7 @@ impl Writer {
                 file.write_all(&END_OF_STREAM).map_err(ArrowError::from)
             })?;
             publish(&self.config.root, &active.path)?;
-            self.used_bytes = self.used_bytes.saturating_add(allocated);
+            self.charge(allocated);
             self.refresh_directory_blocks()?;
         }
         Ok(())
@@ -2790,15 +2832,29 @@ mod tests {
     fn compressed_batch_fits_where_its_raw_data_does_not() {
         for threads in [1, 3] {
             let temp = private_tempdir();
-            // An earlier capture left 20 MiB under a 32 MiB quota.
-            fs::write(temp.path().join("earlier.bin"), vec![1u8; 20 << 20]).unwrap();
+            // An earlier capture left 20 MiB under a 32 MiB quota. Incompressible
+            // bytes take 20 MiB on compressing filesystems too.
+            let mut random = 0x1234_5678_9abc_def0u64;
+            let earlier: Vec<u8> = (0..(20 << 20) / 8)
+                .flat_map(|_| {
+                    random ^= random << 13;
+                    random ^= random >> 7;
+                    random ^= random << 17;
+                    random.to_le_bytes()
+                })
+                .collect();
+            let mut file = File::create(temp.path().join("earlier.bin")).unwrap();
+            file.write_all(&earlier).unwrap();
+            file.sync_all().unwrap();
             let mut store = store_with(LocalStorageConfig {
                 max_bytes: 32 << 20,
                 threads,
                 ..config(temp.path())
             });
-            // A full batch holds about 16 MiB of raw data, more than the 12 MiB
-            // left, but its constant values compress to a few kilobytes.
+            // A full batch holds about 16 MiB of raw data, more than the quota
+            // leaves, but its constant values compress to a few kilobytes.
+            let raw_batch = (MAX_ROWS * (500 + 1) * 8) as u64;
+            assert!((32 << 20) - directory_bytes(temp.path()).unwrap() < raw_batch);
             let metadata = template("c", 500);
             let values = [7u64; 500];
             for time in 0..=MAX_ROWS as u64 {
@@ -2813,14 +2869,106 @@ mod tests {
                     .unwrap();
             }
             store.finish_stream().unwrap();
+            if threads == 1 {
+                let used = store.writer().used_bytes;
+                assert_eq!(used, directory_bytes(temp.path()).unwrap());
+            }
             drop(store);
             let records: u64 = paths(temp.path(), "shards")
                 .iter()
                 .map(|path| codec::scan(path).unwrap().records)
                 .sum();
             assert_eq!(records, MAX_ROWS as u64 + 1, "threads={threads}");
+            assert!(paths(temp.path(), ".staging").is_empty());
             assert!(directory_bytes(temp.path()).unwrap() <= 32 << 20);
         }
+    }
+
+    #[test]
+    fn admission_is_the_encoded_size_and_its_allowances() {
+        let temp = private_tempdir();
+        let _lock = prepare_storage(&config(temp.path())).unwrap();
+        let mut writer = Writer::new(config(temp.path())).unwrap();
+        // A layout with one series and a layout without series.
+        let schema = codec::test_schema(&[&[SAIStat::new("a", 1, 0, 0)], &[]]);
+        let options = ipc_options().unwrap();
+        // The module documentation and --help cite this allowance.
+        assert_eq!(ALLOCATION_SLACK_BYTES, 64 * 1024);
+        let allowances = ALLOCATION_SLACK_BYTES + EOS_RESERVE_BYTES;
+        let encode = |layout: u32, times: &[u64], values: &[u64]| {
+            let batch = codec::test_batch(&schema, &[(layout, times, values)]);
+            IpcDataGenerator {}
+                .encode(
+                    &batch,
+                    &mut DictionaryTracker::new(false),
+                    &options,
+                    &mut IpcWriteContext::default(),
+                )
+                .unwrap()
+                .1
+        };
+        // The schema is rejected one byte short of its encoded size and both
+        // allowances, and admitted at exactly that.
+        let schema_bytes = message_bytes(
+            &IpcDataGenerator {}.schema_to_bytes_with_dictionary_tracker(
+                &schema,
+                &mut DictionaryTracker::new(false),
+                &options,
+            ),
+        );
+        writer.config.max_bytes = writer.used_bytes + schema_bytes + allowances - 1;
+        assert!(writer.open(1, &schema).unwrap().is_some());
+        writer.config.max_bytes += 1;
+        assert!(writer.open(1, &schema).unwrap().is_none());
+        assert_eq!(
+            writer.active.as_ref().unwrap().file.bytes_written,
+            schema_bytes
+        );
+        // Batches whose values are stored raw or compressed, and one of the
+        // layout without series, with timestamps but no values, are admitted at
+        // exactly their encoded size and both allowances, and write exactly
+        // that many bytes, also without debug assertions.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let random: Vec<u64> = (0..4096)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state
+            })
+            .collect();
+        let times: Vec<u64> = (0..4096).collect();
+        for (layout, times, values) in [
+            (0, &times[..], &random[..]),
+            (0, &times[..], &[7u64; 4096][..]),
+            (1, &times[..3], &[][..]),
+        ] {
+            let encoded = encode(layout, times, values);
+            let bytes = message_bytes(&encoded);
+            writer.config.max_bytes = writer.used_bytes + bytes + allowances;
+            let before = writer.active.as_ref().unwrap().file.bytes_written;
+            assert!(matches!(
+                writer.write(1, &schema, encoded).unwrap(),
+                Written::Synced { .. }
+            ));
+            let after = writer.active.as_ref().unwrap().file.bytes_written;
+            assert_eq!(after - before, bytes, "layout={layout}");
+            assert!(writer.used_bytes <= writer.config.max_bytes);
+        }
+        // One byte short stops capture and publishes the stream.
+        let encoded = encode(0, &times, &random);
+        writer.config.max_bytes = writer.used_bytes + message_bytes(&encoded) + allowances - 1;
+        assert!(matches!(
+            writer.write(1, &schema, encoded).unwrap(),
+            Written::Stopped(_)
+        ));
+        assert!(writer.active.is_none());
+        assert!(writer.used_bytes <= writer.config.max_bytes);
+        assert_eq!(writer.used_bytes, directory_bytes(temp.path()).unwrap());
+        // The published stream holds every admitted record.
+        let files = paths(temp.path(), "shards");
+        assert_eq!(files.len(), 1);
+        assert_eq!(codec::scan(&files[0]).unwrap().records, 2 * 4096 + 3);
     }
 
     #[test]
