@@ -108,5 +108,29 @@ class UpstreamArtifactsTest(unittest.TestCase):
             self.assertEqual(client.requests, [])
 
 
+
+
+class ArtifactStagingCliTest(unittest.TestCase):
+    def test_entrypoint_stages_the_pair_and_skips_other_build_contexts(self):
+        import runpy
+        from stage_abi_dependencies import PAIR
+        helper = Path(__file__).resolve().parents[1] / "stage_abi_dependencies.py"
+        for arch, debian, expected in (("arm64", "trixie", True), ("amd64", "bookworm", False)):
+            with self.subTest(arch=arch, debian=debian), tempfile.TemporaryDirectory() as directory:
+                destination = Path(directory) / "staged"
+                client = ArtifactClient(Context(arch, debian, "ubuntu22_04", "build", "master"))
+                args = [str(helper), "--arch", arch, "--debian-version", debian,
+                        "--staged-dir", str(destination)]
+                # Exercise the real CLI parser/entrypoint; replace artifact I/O only.
+                with patch.object(sys, "argv", args), patch("buildenv_setup.azp_client.AzpClient", return_value=client) as factory:
+                    runpy.run_path(str(helper), run_name="__main__")
+                self.assertEqual(factory.call_count, int(expected))
+                self.assertEqual(destination.exists(), expected)
+                self.assertEqual([ref.run_id for ref in client.requests],
+                                 [run_id for _, _, run_id in PAIR] if expected else [])
+                if expected:
+                    self.assertTrue(all((destination / name).is_dir() for name, _, _ in PAIR))
+
+
 if __name__ == "__main__":
     unittest.main()
