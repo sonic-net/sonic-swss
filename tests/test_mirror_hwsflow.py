@@ -9,6 +9,9 @@ class TestHwsflowMirror:
     @pytest.fixture(autouse=True)
     def setup(self, dvs):
         dvs.setup_db()
+        cap = dvs.state_db.wait_for_entry('SWITCH_CAPABILITY', 'switch')
+        if cap.get('MIRROR_SESSION_HWSFLOW_CAPABLE') != 'true':
+            pytest.skip('The virtual switch does not report the SFLOW mirror session type')
         self.dvs = dvs
         self.sessions = []
         self.bindings = []

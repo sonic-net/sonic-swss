@@ -898,7 +898,7 @@ protected:
     }
 };
 
-TEST_F(HwsflowSessionTest, SessionSamplesAndTruncatesAndSamplePacketsCarryTheSessionRate)
+TEST_F(HwsflowSessionTest, SessionSamplesAndTruncatesAndSamplePacketsCarryTheSessionValues)
 {
     auto& session = addSession();
     ASSERT_TRUE(gMirrorOrch->activateSession("hws1", session));
@@ -920,8 +920,19 @@ TEST_F(HwsflowSessionTest, SessionSamplesAndTruncatesAndSamplePacketsCarryTheSes
     for (const string port : {"Ethernet0", "Ethernet4"})
     {
         EXPECT_EQ(samplepacketRate(port), 1024u);
-        EXPECT_EQ(samplepacketTruncate(port), 0u);
+        EXPECT_EQ(samplepacketTruncate(port), 128u);
     }
+}
+
+TEST_F(HwsflowSessionTest, SamplePacketSkipsTruncationTheSaiCannotProgram)
+{
+    gSwitchOrch->m_samplepacketTruncationSupported = false;
+    auto& session = addSession();
+    ASSERT_TRUE(gMirrorOrch->activateSession("hws1", session));
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", hwsflowFields()), task_success);
+    EXPECT_EQ(samplepacketRate("Ethernet0"), 1024u);
+    EXPECT_EQ(samplepacketTruncate("Ethernet0"), 0u);
+    EXPECT_EQ(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE)->value.u16, 128);
 }
 
 // activateSession returns false to ask for a retry and true when a retry will not help.

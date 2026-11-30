@@ -1660,8 +1660,14 @@ sai_status_t MirrorOrch::createSamplePacket(const string& name, SampleBinding& b
     {
         return SAI_STATUS_SUCCESS;
     }
-    // An HWSFLOW binding carries no rate or truncation; it takes the session rate and the session truncates.
-    uint32_t rate = session.type == MIRROR_SESSION_HWSFLOW ? session.sampleRate : binding.rate;
+    // An HWSFLOW binding carries no rate or truncation; the SamplePacket takes the session values.
+    bool hwsflow = session.type == MIRROR_SESSION_HWSFLOW;
+    uint32_t rate = hwsflow ? session.sampleRate : binding.rate;
+    uint32_t truncate = binding.truncate;
+    if (hwsflow)
+    {
+        truncate = m_switchOrch->isSamplepacketTruncationSupported() ? session.truncateSize : 0;
+    }
     vector<sai_attribute_t> attrs;
     sai_attribute_t attr{};
     attr.id = SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE;
@@ -1670,13 +1676,13 @@ sai_status_t MirrorOrch::createSamplePacket(const string& name, SampleBinding& b
     attr.id = SAI_SAMPLEPACKET_ATTR_TYPE;
     attr.value.s32 = SAI_SAMPLEPACKET_TYPE_MIRROR_SESSION;
     attrs.push_back(attr);
-    if (binding.truncate)
+    if (truncate)
     {
         attr.id = SAI_SAMPLEPACKET_ATTR_TRUNCATE_ENABLE;
         attr.value.booldata = true;
         attrs.push_back(attr);
         attr.id = SAI_SAMPLEPACKET_ATTR_TRUNCATE_SIZE;
-        attr.value.u32 = binding.truncate;
+        attr.value.u32 = truncate;
         attrs.push_back(attr);
     }
     sai_object_id_t oid = SAI_NULL_OBJECT_ID;
