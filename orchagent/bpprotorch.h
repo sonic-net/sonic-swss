@@ -92,6 +92,7 @@ private:
         int32_t selected = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
         bool inputsKnown = false;
         bool linkUp = false;
+        bool operDownOverride = false;
         BpProtEntry policy;
         bool wtrRunning = false;
         bool wtrEligible = false;

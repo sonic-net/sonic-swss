@@ -253,18 +253,18 @@ def test_config_deletion_clear_failure_keeps_resources_until_retry(bpp):
 def test_initial_down_attaches_policy_and_active_down_updates_remain_valid(bpp,admin,revertive):
     bpp.link(False); bpp.fault(); since=len(bpp.trace())
     bpp.policy(admin,revertive,wtr=2000); bpp.member(); bpp.group(); bpp.bind()
-    expected='PRIMARY' if admin=='PRIMARY' else 'PROTECTION'
+    expected='PROTECTION'
     bpp.path(expected); assert bpp.latest_log()['wtr_state']=='IDLE'
     writes=bpp.admin_writes(since)
     assert writes and writes[0]['value']==bpp.instrumented.constants['admin_'+expected.lower()]
     assert bpp.asic.get_entry(BP,bpp.bridge_oid())[GROUP_ATTR]==group_oid(bpp)
     bpp.link(True)
-    if admin=='AUTO' and revertive:
+    if admin=='PRIMARY' or (admin=='AUTO' and revertive):
         bpp.wait_runtime(wtr_state='WAIT_TO_RESTORE'); bpp.path('PRIMARY')
     else:
         stable(lambda: assert_path(bpp,expected),duration=3)
     bpp.link(False); bpp.policy('PROTECTION'); bpp.path('PROTECTION')
-    bpp.policy('PRIMARY'); bpp.path('PRIMARY')
+    bpp.policy('PRIMARY'); bpp.path('PROTECTION'); bpp.link(True); bpp.path('PRIMARY')
 
 
 @pytest.mark.parametrize('revertive',[False,True])
@@ -301,10 +301,13 @@ def test_nonrevertive_manual_primary_then_auto_stays_primary(bpp):
 
 
 @pytest.mark.parametrize('admin,revertive',[('PRIMARY',False),('PRIMARY',True),('PROTECTION',False),('PROTECTION',True)])
-def test_pinned_modes_ignore_link_changes_but_track_current_state(bpp,admin,revertive):
+def test_pinned_modes_honor_oper_down_override_and_recovery(bpp,admin,revertive):
     bpp.start(admin,revertive,2000); since=len(bpp.trace())
-    bpp.link(False); bpp.path(admin); bpp.link(True); bpp.path(admin)
-    stable(lambda: assert_no_admin_writes(bpp,since),duration=3)
+    bpp.link(False); bpp.path('PROTECTION'); bpp.link(True)
+    if admin=='PRIMARY':
+        bpp.wait_runtime(wtr_state='WAIT_TO_RESTORE'); bpp.path('PRIMARY')
+    else:
+        bpp.path('PROTECTION'); stable(lambda: assert_no_admin_writes(bpp,since),duration=3)
 
 
 @pytest.mark.parametrize('revertive',[False,True])
@@ -1063,7 +1066,7 @@ def test_binding_before_policy_preserves_primary_entries_while_group_is_missing(
 @pytest.mark.parametrize('admin',['AUTO','PRIMARY','PROTECTION'])
 def test_attached_protection_preserves_primary_entries_through_down_and_recovery(bpp,admin):
     entries=primary_forwarding_entries(bpp); bpp.start(admin,False,0); since=len(bpp.trace())
-    bpp.link(False); bpp.path('PRIMARY' if admin=='PRIMARY' else 'PROTECTION')
+    bpp.link(False); bpp.path('PROTECTION')
     stable(lambda: assert_primary_forwarding_preserved(bpp,entries)); bpp.link(True)
     stable(lambda: assert_primary_forwarding_preserved(bpp,entries))
     assert not successful_port_fdb_flushes(bpp,since)

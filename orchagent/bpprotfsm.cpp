@@ -87,6 +87,7 @@ void BpProtOrch::resetFsm(Attachment &attachment)
     attachment.wtrRunning = false; attachment.wtrDeadline = 0;
     attachment.wtrEligible = false; attachment.wtrCompleted = false; attachment.wtrGroup = SAI_NULL_OBJECT_ID;
     attachment.inputsKnown = false; attachment.pathPending = false;
+    attachment.operDownOverride = false;
     attachment.verificationPending = false; attachment.repairAttributes = false; attachment.verificationGroup = SAI_NULL_OBJECT_ID;
     attachment.retryEvent = false;
     attachment.retryAttempts = 0; attachment.retryAt = 0;
@@ -103,18 +104,32 @@ void BpProtOrch::evaluatePath(Attachment &attachment, const BpProtEntry &policy,
     const bool durationChanged = attachment.inputsKnown &&
         attachment.policy.waitToRestoreTimeMs != policy.waitToRestoreTimeMs;
     const bool first = !attachment.inputsKnown;
+    const bool wasUp = attachment.inputsKnown && attachment.linkUp;
+    const bool adminChanged = attachment.inputsKnown && attachment.policy.adminMode != policy.adminMode;
     attachment.inputsKnown = true; attachment.linkUp = up; attachment.policy = policy;
     auto target = attachment.selected;
-    if (first)
-        target = policy.adminMode == BpProtAdminMode::PROTECTION ||
-            (policy.adminMode == BpProtAdminMode::AUTO && !up) ?
-            SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION : SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
-    else if (policy.adminMode == BpProtAdminMode::PRIMARY)
-        target = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
-    else if (policy.adminMode == BpProtAdminMode::PROTECTION || !up)
+    if (!up)
+    {
+        // Aggregate oper-down overrides every configured admin intent.
+        attachment.operDownOverride = true;
         target = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+    }
+    else
+    {
+        // AUTO has its own revertive policy. A manual PRIMARY selection on an
+        // already-UP port remains immediate; a PRIMARY intent held through
+        // DOWN must first complete the recovery stability window.
+        if (policy.adminMode != BpProtAdminMode::PRIMARY || (adminChanged && wasUp))
+            attachment.operDownOverride = false;
+        if (policy.adminMode == BpProtAdminMode::PROTECTION)
+            target = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+        else if (first || (policy.adminMode == BpProtAdminMode::PRIMARY && !attachment.operDownOverride))
+            target = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
+    }
     // WTR measures aggregate link stability; SAI path/health is not an input.
-    const bool canRestore = policy.adminMode == BpProtAdminMode::AUTO && up && policy.revertive;
+    const bool canRestore = up &&
+        ((policy.adminMode == BpProtAdminMode::AUTO && policy.revertive) ||
+         (policy.adminMode == BpProtAdminMode::PRIMARY && attachment.operDownOverride));
     if (!canRestore)
     {
         attachment.wtrRunning = false; attachment.wtrDeadline = 0;
@@ -133,6 +148,7 @@ void BpProtOrch::evaluatePath(Attachment &attachment, const BpProtEntry &policy,
             target = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
             attachment.wtrRunning = false; attachment.wtrDeadline = 0;
             attachment.wtrCompleted = true;
+            attachment.operDownOverride = false;
         }
     }
     attachment.wtrEligible = canRestore;

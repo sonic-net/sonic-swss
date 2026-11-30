@@ -258,11 +258,11 @@ def test_real_link_down_retains_learned_entries_and_recovery(traffic,admin,rever
     traffic.start(admin,revertive,wtr=3000)
     since = len(traffic.trace())
     traffic.set_link(False)
-    traffic.path('PRIMARY' if admin=='PRIMARY' else 'PROTECTION')
+    traffic.path('PROTECTION')
     stable(lambda: traffic.primary_objects_preserved(entry))
     traffic.set_link(True)
     expected = 'PRIMARY' if admin=='PRIMARY' or (admin=='AUTO' and revertive) else 'PROTECTION'
-    if admin=='AUTO' and revertive:
+    if admin=='PRIMARY' or (admin=='AUTO' and revertive):
         traffic.wait_log(wtr_state='WAIT_TO_RESTORE')
     traffic.path(expected)
     traffic.primary_objects_preserved(entry)

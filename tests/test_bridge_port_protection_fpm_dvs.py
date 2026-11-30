@@ -252,11 +252,11 @@ def test_fpm_session_flush_keeps_config_and_rebuilds_only_from_replay(bpp,bpp_fp
     replacement=FpmSession(bpp)
     try:
         replay(bpp,replacement)
-        expected='PRIMARY' if admin=='PRIMARY' else 'PROTECTION'
+        expected='PROTECTION'
         bpp.path(expected); assert bpp.latest_log()['wtr_state']=='IDLE'
         assert bpp.asic.get_entry(BP,bpp.bridge_oid())[GROUP_ATTR] in bpp.asic.get_keys(NHG)
         bpp.link(True)
-        if admin=='AUTO' and revertive:
+        if admin=='PRIMARY' or (admin=='AUTO' and revertive):
             bpp.wait_runtime(wtr_state='WAIT_TO_RESTORE'); bpp.path('PRIMARY')
         else: stable(lambda: assert_fpm_path(bpp,expected),duration=3)
     finally: replacement.close()

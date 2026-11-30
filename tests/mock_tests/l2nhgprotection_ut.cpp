@@ -1169,7 +1169,7 @@ TEST_F(BpProtectionAttachmentTest, StaticAutoConfirmsThreeWritesAndStateThenClea
 TEST_F(BpProtectionAttachmentTest, ConfiguredProtectionAndPrimaryAreHonored)
 {
     attached("PROTECTION"); EXPECT_EQ(state().at("protection_state"),"PROTECTION");
-    po(SAI_PORT_OPER_STATUS_DOWN); config(SET_COMMAND,"PRIMARY"); EXPECT_EQ(state().at("protection_state"),"PRIMARY");
+    po(SAI_PORT_OPER_STATUS_DOWN); config(SET_COMMAND,"PRIMARY"); EXPECT_EQ(state().at("protection_state"),"PROTECTION");
     config(); EXPECT_EQ(state().at("protection_state"),"PROTECTION"); EXPECT_EQ(refs(),1u);
 }
 TEST_F(BpProtectionAttachmentTest, InitialDownAttachesAndHonorsAllAdminPolicies)
@@ -1177,7 +1177,7 @@ TEST_F(BpProtectionAttachmentTest, InitialDownAttachesAndHonorsAllAdminPolicies)
     for (const string admin : {"AUTO", "PRIMARY", "PROTECTION"})
     {
         po(SAI_PORT_OPER_STATUS_DOWN); auto writes = bridgeWrites.size(); attached(admin);
-        const string expected = admin == "PRIMARY" ? "PRIMARY" : "PROTECTION";
+        const string expected = "PROTECTION";
         EXPECT_EQ(bridgeWrites.size(), writes+3); EXPECT_EQ(refs(), 1u);
         EXPECT_EQ(state().at("admin_mode"), admin);
         EXPECT_EQ(state().at("protection_state"), expected);
@@ -2257,7 +2257,7 @@ TEST_F(BpProtectionFsmTest, DelayedPathPollsAtBackoffWithoutRepeatingEitherAdmin
     for (bool backup : {true, false})
     {
         bridgeDelayedState = backup ? SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY : SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION;
-        if (backup) link(false); else policy("PRIMARY", false);
+        if (backup) link(false); else { link(true); policy("PRIMARY", false); }
         const auto writes = bridgeWrites.size(); auto reads = bridgeReads;
         for (uint64_t delay : {100u, 200u, 400u})
         {
@@ -2311,7 +2311,7 @@ TEST_F(BpProtectionFsmTest, AcceptedSamePolicyPollsEarlyWithoutWritingAndDuplica
 }
 TEST_F(BpProtectionFsmTest, ChangedIntentPreemptsPendingVerificationAndDoesNotReplayOldPath)
 {
-    start("AUTO", false); bridgeFault = "get"; link(false); bridgeFault.clear();
+    start("AUTO", false); bridgeFault = "get"; link(false); link(true); bridgeFault.clear();
     const auto writes = bridgeWrites.size(); policy("PRIMARY", false); path("PRIMARY");
     EXPECT_EQ(bridgeWrites.size(), writes+1); EXPECT_FALSE(runtime().pathPending);
     const auto reads = bridgeReads; tick(10000); EXPECT_EQ(bridgeReads, reads);
@@ -2423,7 +2423,9 @@ TEST_F(BpProtectionFsmTest, UnreadyReplacementStillHonorsLinkAndManualPolicyOnOl
     start("AUTO", false); const auto oldGroup = runtime().reference.oid;
     bind("2147483650"); link(false);
     EXPECT_EQ(refs(), 1u); EXPECT_EQ(runtime().programmed, "PROTECTION");
-    policy("PRIMARY", false); EXPECT_EQ(runtime().programmed, "PRIMARY");
+    policy("PRIMARY", false); EXPECT_EQ(runtime().programmed, "PROTECTION");
+    link(true); tick(4999); EXPECT_EQ(runtime().programmed, "PROTECTION");
+    tick(1); EXPECT_EQ(runtime().programmed, "PRIMARY");
     EXPECT_EQ(bridgeValues[port().m_bridge_port_id][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid, oldGroup);
     // A withdrawal remains authoritative even while a replacement is pending.
     apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
@@ -2836,7 +2838,7 @@ TEST_F(BpProtectionFsmTest, DownReplayHonorsAllAdminModesWithoutWaitingForUp)
     for (bool revertive : {false, true})
     {
         link(false); start(admin, revertive);
-        const string expected = admin == "PRIMARY" ? "PRIMARY" : "PROTECTION";
+        const string expected = "PROTECTION";
         path(expected); apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
         EXPECT_EQ(refs(), 0u); EXPECT_EQ(state().at("admin_mode"), admin);
         EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
@@ -2916,10 +2918,53 @@ TEST_F(BpProtectionFsmTest, SelectingAutoWhileAlreadyUpStartsRestoreWindow)
 {
     start("PROTECTION"); tick(4000); policy(); tick(4999); path("PROTECTION"); tick(1); path("PRIMARY");
 }
+TEST_F(BpProtectionFsmTest, PrimaryOperDownOverrideRestoresAfterWtrRegardlessOfRevertive)
+{
+    for (bool revertive : {false, true})
+    {
+        start("PRIMARY", revertive, 50); link(false); path("PROTECTION");
+        EXPECT_EQ(state().at("admin_mode"), "PRIMARY");
+        tick(100); path("PROTECTION"); EXPECT_EQ(wtrStatus(), "IDLE");
+        link(true); path("PROTECTION"); EXPECT_EQ(wtrStatus(), "WAIT_TO_RESTORE");
+        tick(49); path("PROTECTION"); tick(1); path("PRIMARY");
+        config(DEL_COMMAND);
+    }
+}
+
+TEST_F(BpProtectionFsmTest, SelectingPrimaryWhileDownCannotBypassRecoveryStability)
+{
+    start("AUTO", false, 50); link(false); path("PROTECTION");
+    policy("PRIMARY", false, 50); path("PROTECTION");
+    link(true); tick(25); path("PROTECTION"); link(false);
+    EXPECT_EQ(wtrStatus(), "IDLE"); tick(100); path("PROTECTION");
+    link(true); tick(49); path("PROTECTION"); tick(1); path("PRIMARY");
+}
+
+TEST_F(BpProtectionFsmTest, PrimaryRecoveryDuplicateIntentAndRevertiveEditsKeepDeadline)
+{
+    start("PRIMARY", false, 50); link(false); link(true); path("PROTECTION");
+    const auto due = runtime().wtrDeadline;
+    tick(20); policy("PRIMARY", false, 50); link(true);
+    EXPECT_EQ(runtime().wtrDeadline, due);
+    policy("PRIMARY", true, 50); EXPECT_EQ(runtime().wtrDeadline, due);
+    tick(29); path("PROTECTION"); tick(1); path("PRIMARY");
+}
+
+TEST_F(BpProtectionFsmTest, PrimaryRecoveryHonorsZeroAndMaximumWtr)
+{
+    for (const uint32_t wtr : {uint32_t(0), UINT32_MAX})
+    {
+        start("PRIMARY", false, wtr); link(false); path("PROTECTION"); link(true);
+        if (wtr) { tick(uint64_t(wtr)-1); path("PROTECTION"); tick(1); }
+        path("PRIMARY"); EXPECT_EQ(wtrStatus(), "IDLE");
+        config(DEL_COMMAND);
+    }
+}
+
 TEST_F(BpProtectionFsmTest, PinnedPrimaryTracksDownBeforeAutoSelection)
 {
-    start("PRIMARY"); auto writes = bridgeWrites.size(); link(false); path("PRIMARY");
-    EXPECT_EQ(bridgeWrites.size(), writes); policy(); path("PROTECTION");
+    start("PRIMARY"); auto writes = bridgeWrites.size(); link(false); path("PROTECTION");
+    EXPECT_EQ(bridgeWrites.size(), writes+1); policy(); path("PROTECTION");
 }
 TEST_F(BpProtectionFsmTest, PinnedProtectionNeverRevertsOnLinkEvents)
 {
@@ -3026,7 +3071,7 @@ TEST_F(BpProtectionFsmTest, BackoffCapsIntervalAndContinuesRecoveryWithoutAnExte
 }
 TEST_F(BpProtectionFsmTest, LinkAndPolicyChangesPreemptRetryDelay)
 {
-    start(); bridgeFault = "admin"; link(false); bridgeFault.clear(); policy("PRIMARY"); path("PRIMARY");
+    start(); bridgeFault = "admin"; link(false); bridgeFault.clear(); policy("PRIMARY"); path("PROTECTION");
     link(true); policy(); bridgeFault = "admin"; link(false); bridgeFault.clear();
     link(true); path("PROTECTION");
 }
@@ -3178,7 +3223,7 @@ TEST_F(BpProtectionNativeFsmTest, NativePinnedPolicyAndSelectingAutoWithZeroWtr)
     for (bool revertive : {false, true})
     {
         start("PRIMARY", revertive); link(false);
-        path(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY, SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY);
+        path(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION, SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
         policy("AUTO", revertive); path(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION, SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
         policy("PROTECTION", revertive); link(true); tick(100000);
         path(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION, SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
@@ -3191,11 +3236,9 @@ TEST_F(BpProtectionNativeFsmTest, NativeInitialDownAttachesAllAdminPolicies)
     for (const string admin : {"AUTO", "PRIMARY", "PROTECTION"})
     {
         policy(admin); bind();
-        const bool primary = admin == "PRIMARY";
-        path(primary ? SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY : SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION,
-             primary ? SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY : SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
+        path(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION, SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
         EXPECT_EQ(state().at("admin_mode"), admin);
-        EXPECT_EQ(desired(), primary ? "PRIMARY" : "PROTECTION");
+        EXPECT_EQ(desired(), "PROTECTION");
         EXPECT_EQ(wtrStatus(), "IDLE"); tick(10000);
         config(DEL_COMMAND); EXPECT_EQ(refs(), 0u);
     }
@@ -3207,9 +3250,8 @@ TEST_F(BpProtectionNativeFsmTest, NativeColdObjectReplayWhileDownRestoresPolicyA
     for (bool revertive : {false, true})
     {
         link(false); member("1073741825"); nativeReady(); policy(admin, revertive); bind();
-        const bool primary = admin == "PRIMARY";
-        const auto requested = primary ? SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY : SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
-        const auto observed = primary ? SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY : SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION;
+        const auto requested = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION;
+        const auto observed = SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION;
         path(requested, observed);
         apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
         EXPECT_EQ(refs(), 0u); builder->deleteProtectionRow("2147483649");
@@ -3224,7 +3266,7 @@ TEST_F(BpProtectionNativeFsmTest, NativeColdObjectReplayWhileDownRestoresPolicyA
         ASSERT_EQ(sai_bridge_api->get_bridge_port_attribute(port().m_bridge_port_id, 1, &association), SAI_STATUS_SUCCESS);
         EXPECT_EQ(association.value.oid, builder->m_protectionGroups.at("2147483649").oid);
         link(true);
-        if (admin == "AUTO" && revertive)
+        if (admin == "PRIMARY" || (admin == "AUTO" && revertive))
         {
             EXPECT_EQ(wtrStatus(), "WAIT_TO_RESTORE"); tick(4999);
             path(requested, observed); tick(1);
@@ -3265,7 +3307,7 @@ TEST_F(BpProtectionFsmTest, ManualPrimaryDuringWtrCancelsCountdownWithoutLateWri
     policy("PRIMARY"); path("PRIMARY"); EXPECT_EQ(wtrStatus(), "IDLE");
     EXPECT_EQ(runtime().wtrDeadline, 0u);
     auto writes = bridgeWrites.size(); tick(10000); EXPECT_EQ(bridgeWrites.size(), writes); path("PRIMARY");
-    link(false); path("PRIMARY"); EXPECT_EQ(bridgeWrites.size(), writes);
+    link(false); path("PROTECTION"); EXPECT_EQ(bridgeWrites.size(), writes+1);
 }
 TEST_F(BpProtectionFsmTest, NonRevertiveProtectionToAutoWhileUpKeepsBackupUntilManualReturn)
 {
@@ -3333,7 +3375,7 @@ TEST_F(BpProtectionNativeFsmTest, NativeManualPrimaryDuringWtrCancelsCountdown)
     policy("PRIMARY"); EXPECT_EQ(wtrStatus(), "IDLE");
     path(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY, SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY);
     tick(10000); link(false);
-    path(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY, SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY);
+    path(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION, SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
 }
 TEST_F(BpProtectionNativeFsmTest, NativeProtectionToAutoUpHandoffHonorsBothRevertivePolicies)
 {
