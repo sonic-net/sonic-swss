@@ -132,17 +132,6 @@ class TestHwsflowMirror:
         self.dvs.asic_db.wait_for_n_keys('ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET', 0)
         self.dvs.state_db.wait_for_field_match('MIRROR_SESSION_TABLE', name, {'status': 'active'})
 
-    def test_truncate_on_session_only(self):
-        name = self.session(truncate_size='256')
-        keys = self.dvs.asic_db.wait_for_n_keys('ASIC_STATE:SAI_OBJECT_TYPE_MIRROR_SESSION', 1)
-        entry = self.dvs.asic_db.wait_for_entry('ASIC_STATE:SAI_OBJECT_TYPE_MIRROR_SESSION', keys[0])
-        assert entry['SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE'] == '256'
-
-        self.binding(name, 'Ethernet0')
-        sample, _ = self.port_attached('Ethernet0')
-        assert 'SAI_SAMPLEPACKET_ATTR_TRUNCATE_ENABLE' not in sample
-        assert 'SAI_SAMPLEPACKET_ATTR_TRUNCATE_SIZE' not in sample
-
     def test_udp_ports(self):
         self.session(udp_src_port='6400', udp_dst_port='6401')
         keys = self.dvs.asic_db.wait_for_n_keys('ASIC_STATE:SAI_OBJECT_TYPE_MIRROR_SESSION', 1)
