@@ -5665,3 +5665,65 @@ TEST_F(VxlanFdbOrchTest, L3PeerPinMovesVerifiedPeerLeaseToAnotherPortChannel)
     EXPECT_TRUE(programmed);
 }
 }
+
+namespace fdborch_vxlan_ut
+{
+TEST_F(VxlanFdbOrchTest, L3PeerPinRejectsInvalidOwnershipAndDestinationClaims)
+{
+    prepareKernelSyncFixture(*this);
+    const auto entry = kernelSyncEntry(*this);
+    EXPECT_CALL(*mock_sai_fdb_api, create_fdb_entry(_, _, _)).Times(0);
+    auto *consumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor(APP_VXLAN_FDB_TABLE_NAME));
+    for (const std::string scenario : {"foreign_provenance", "unknown_stage", "peer_dynamic", "local_static", "nonzero_vni", "physical_port"})
+    {
+        SCOPED_TRACE(scenario);
+        std::vector<FieldValueTuple> fields{{"ifname", scenario == "physical_port" ? "Ethernet0" : kernelSyncPort},
+            {"vni", scenario == "nonzero_vni" ? "1" : "0"},
+            {"type", scenario == "peer_dynamic" ? "dynamic" : "static"},
+            {"kernel_l3vni_sync", scenario == "foreign_provenance" ? "false" : "true"},
+            {"l3vni_neigh_sync", scenario == "unknown_stage" ? "invalid" : scenario == "local_static" ? "local" : "peer"}};
+        std::deque<KeyOpFieldsValuesTuple> rows{{kernelSyncKey, SET_COMMAND, fields}};
+        consumer->addToSync(rows);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        EXPECT_EQ(consumer->m_toSync.count(kernelSyncKey), 0u);
+        EXPECT_EQ(gFdbOrch->m_entries.count(entry), 0u);
+        EXPECT_EQ(gFdbOrch->m_kernelL3PeerOwners.count(entry), 0u);
+    }
+}
+
+TEST_F(VxlanFdbOrchTest, L3PeerPinCannotReclaimAnOwnerReplacedAfterPublication)
+{
+    prepareKernelSyncFixture(*this);
+    const auto entry = kernelSyncEntry(*this);
+    EXPECT_CALL(*mock_sai_fdb_api, create_fdb_entry(_, _, _)).Times(1)
+        .WillOnce(::testing::Return(SAI_STATUS_SUCCESS));
+    EXPECT_CALL(*mock_sai_fdb_api, remove_fdb_entry(_)).Times(0);
+    kernelSyncApp("SET", "static", "peer");
+    ASSERT_EQ(gFdbOrch->m_entries.count(entry), 1u);
+    const auto original = gFdbOrch->m_entries.at(entry);
+    for (const std::string scenario : {"mclag", "provisioned", "remote", "different_vni", "missing_lease", "different_lease", "hardware_local", "local_other_bridge"})
+    {
+        SCOPED_TRACE(scenario);
+        gFdbOrch->m_entries.at(entry) = original;
+        gFdbOrch->m_kernelL3PeerOwners[entry] = kernelSyncPort;
+        auto &cached = gFdbOrch->m_entries.at(entry);
+        if (scenario == "mclag") cached.origin = FDB_ORIGIN_MCLAG_ADVERTIZED;
+        else if (scenario == "provisioned") cached.origin = FDB_ORIGIN_PROVISIONED;
+        else if (scenario == "remote") cached.dest_type = FdbDest::VTEP;
+        else if (scenario == "different_vni") cached.vni = 42;
+        else if (scenario == "missing_lease") gFdbOrch->m_kernelL3PeerOwners.erase(entry);
+        else if (scenario == "different_lease") gFdbOrch->m_kernelL3PeerOwners[entry] = "PortChannel32";
+        else if (scenario == "hardware_local") cached.origin = FDB_ORIGIN_LEARN;
+        else if (scenario == "local_other_bridge") { cached.origin = FDB_ORIGIN_LEARN; cached.bridge_port_id++; }
+        const auto before = cached;
+        kernelSyncApp("SET", scenario == "local_other_bridge" ? "dynamic" : "static",
+                      scenario == "local_other_bridge" ? "local" : "peer");
+        ASSERT_EQ(gFdbOrch->m_entries.count(entry), 1u);
+        const auto &after = gFdbOrch->m_entries.at(entry);
+        EXPECT_EQ(after.origin, before.origin);
+        EXPECT_EQ(after.bridge_port_id, before.bridge_port_id);
+        EXPECT_EQ(after.dest_type, before.dest_type);
+        EXPECT_EQ(after.vni, before.vni);
+    }
+}
+}

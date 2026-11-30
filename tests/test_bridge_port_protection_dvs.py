@@ -321,7 +321,8 @@ def test_protection_to_auto_on_up_honors_revertive_policy(bpp,revertive):
 
 
 def test_pinned_primary_down_then_auto_uses_tracked_down_state(bpp):
-    bpp.start('PRIMARY'); bpp.link(False); bpp.path('PRIMARY')
+    bpp.start('PRIMARY'); bpp.link(False); bpp.path('PROTECTION')
+    assert bpp.state()['admin_mode'] == 'PRIMARY'
     bpp.policy('AUTO'); bpp.path('PROTECTION')
 
 
@@ -591,7 +592,10 @@ def test_hld_policy_field_removal_uses_defaults_in_runtime(bpp,removed):
     bpp.start(revertive=removed!='revertive',wtr=2000)
     bpp.link(False); bpp.path('PROTECTION'); bpp.link(True)
     if removed=='wait_to_restore_time_ms': bpp.wait_log(wtr_state='WAIT_TO_RESTORE')
-    else: bpp.path('PROTECTION'); bpp.wait_runtime(wtr_state='IDLE')
+    else:
+        # No policy transition is required on non-revertive oper-UP, so the
+        # daemon may correctly suppress an identical IDLE diagnostic log.
+        stable(lambda: assert_path(bpp, 'PROTECTION'), duration=3)
     bpp.mark_logs()
     run(bpp.dvs,['sonic-db-cli','CONFIG_DB','HDEL',CONFIG+'|'+bpp.po,removed])
     if removed=='wait_to_restore_time_ms': bpp.path('PRIMARY')
@@ -700,10 +704,13 @@ def test_terminal_error_leaves_orchagent_and_independent_interface_running(bpp):
     second='PortChannel998'; run(bpp.dvs,['config','portchannel','add',second])
     try:
         run(bpp.dvs,['config','vlan','member','add','999',second])
-        bpp.app('LAG_TABLE',second,{'admin_status':'up','oper_status':'up','mtu':'9100'})
+        # This memberless LAG is genuinely DOWN. Verify independent progress
+        # under the HLD's oper-down override rather than inventing oper-UP.
+        bpp.app('LAG_TABLE',second,{'admin_status':'up','oper_status':'down','mtu':'9100'})
         bpp.config.create_entry(CONFIG,second,{'admin_mode':'PRIMARY'})
         bpp.app(BINDING,second,{'nexthop_group':str(bpp.group_id)})
-        bpp.state_db.wait_for_field_match(STATE,second,{'protection_state':'PRIMARY','reconciliation_state':'STEADY'})
+        bpp.state_db.wait_for_field_match(STATE,second,{'admin_mode':'PRIMARY',
+            'protection_state':'PROTECTION','reconciliation_state':'STEADY'})
         assert 'RUNNING' in run(bpp.dvs,['supervisorctl','status','orchagent'])
         assert bpp.state()['reconciliation_state']=='INCONSISTENT'
     finally:
@@ -1133,6 +1140,9 @@ def test_binding_hold_expiry_flushes_down_port_without_removing_policy(bpp,depen
     if dependency=='missing_binding': bpp.policy()
     else: bpp.start()
     bpp.config.update_entry(CONFIG,bpp.po,{'t_binding_hold_ms':'2000'})
+    # Missing Binding never reaches path(), which normally targets the trace
+    # interposer at this fixture's bridge-port incarnation.
+    bpp.fault()
     since=len(bpp.trace()); bpp.link(False)
     if dependency=='withdrawn_binding': bpp.delete_app(BINDING,bpp.po)
     elif dependency=='empty_group': bpp.group([])
@@ -1410,3 +1420,54 @@ def test_shared_source_tunnel_outlives_protection_until_final_vlan_or_vrf_map(bp
         bpp.delete_app('VXLAN_VRF_TABLE',map_key)
         bpp.config.delete_entry('VRF',vrf)
         bpp.state_db.wait_for_deleted_entry('VRF_OBJECT_TABLE',vrf)
+
+
+@pytest.mark.parametrize('vrf_count', [1, 2])
+def test_l3vni_only_protection_shares_peer_without_an_l2vni(bpp, vrf_count):
+    # No IMET is weaker than no L2VNI: remove the fixture's VLAN mapping and
+    # wait for its source tunnel to disappear before introducing VRF maps.
+    table = 'ASIC_STATE:SAI_OBJECT_TYPE_TUNNEL_MAP_ENTRY'
+    bpp.config.delete_entry('VXLAN_TUNNEL_MAP', bpp.source_name+'|bpp_map')
+    bpp.app_db.wait_for_deleted_entry('VXLAN_TUNNEL_MAP_TABLE', bpp.source_name+':bpp_map')
+    poll(lambda: True if not bpp.asic.get_keys(TUNNEL) else None)
+    vrfs = [('VrfBppL3Only'+str(i), str(200000+i)) for i in range(vrf_count)]
+    try:
+        for vrf, vni in vrfs:
+            bpp.config.create_entry('VRF', vrf, {'NULL': 'NULL'})
+            bpp.state_db.wait_for_entry('VRF_OBJECT_TABLE', vrf)
+            bpp.app('VXLAN_VRF_TABLE', bpp.source_name+':'+vrf, {'vni': vni, 'vrf': vrf})
+        def vrf_maps():
+            return [bpp.asic.get_entry(table, key) for key in bpp.asic.get_keys(table)
+                    if bpp.asic.get_entry(table, key).get('SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE') in (
+                        'SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI',
+                        'SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID')]
+        poll(lambda: True if len(vrf_maps()) == 2*vrf_count else None)
+        for _, vni in vrfs:
+            assert sum(vni in (entry.get('SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_KEY'),
+                               entry.get('SAI_TUNNEL_MAP_ENTRY_ATTR_VNI_ID_VALUE'))
+                       for entry in vrf_maps()) == 2
+        assert not bpp.app_db.get_keys('VXLAN_TUNNEL_MAP_TABLE')
+        assert not bpp.app_db.get_keys('VXLAN_REMOTE_VNI_TABLE')
+        bpp.start()
+        nh, tunnel = peer(bpp)
+        bpp.asic.wait_for_field_match(TUNNEL, tunnel, {
+            'SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC': bpp.mac})
+        attrs = bpp.asic.get_entry(NH, nh)
+        assert 'SAI_NEXT_HOP_ATTR_TUNNEL_VNI' not in attrs
+        assert 'SAI_NEXT_HOP_ATTR_TUNNEL_MAC' not in attrs
+        bpp.link(False)
+        bpp.path('PROTECTION')
+        assert peer(bpp) == (nh, tunnel)
+        assert len(vrf_maps()) == 2*vrf_count
+    finally:
+        # Release the backup's tunnel pin before removing the final VRF map.
+        bpp.config.delete_entry(CONFIG, bpp.po)
+        bpp.state_db.wait_for_deleted_entry(STATE, bpp.po)
+        bpp.delete_app(BINDING, bpp.po)
+        bpp.delete_app(OBJECTS, str(bpp.group_id))
+        bpp.delete_app(OBJECTS, str(bpp.member_id))
+        poll(lambda: True if not bpp.asic.get_keys(NH) else None)
+        for vrf, _ in vrfs:
+            bpp.delete_app('VXLAN_VRF_TABLE', bpp.source_name+':'+vrf)
+            bpp.config.delete_entry('VRF', vrf)
+            bpp.state_db.wait_for_deleted_entry('VRF_OBJECT_TABLE', vrf)

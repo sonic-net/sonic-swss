@@ -4120,3 +4120,48 @@ TEST_F(FdbSyncdLeftVlanTest, NoFlushAfterSuccessfulDelete)
     ASSERT_EQ(mockCallArgs.size(), 1u);
     EXPECT_NE(mockCallArgs[0].find("bridge fdb del 02:4c:45:00:00:51"), std::string::npos);
 }
+
+TEST_F(FdbSyncdEvpnMhTest, L3KernelLocalHandoffCannotCrossAnotherValidPortLease)
+{
+    configureKernelOwnerFixture(*this);
+    const std::string key = "Vlan3101:02:31:00:00:00:01";
+    auto *message = capturedKernelPin(true);
+    m_mockFdbSync.onMsgRaw(message); free(message);
+    std::vector<FieldValueTuple> before, after;
+    ASSERT_TRUE(getFdbTable().get(key, before));
+    // Both access ports are valid VLAN members. A local notification on the
+    // second port still cannot consume the first port's peer lease.
+    m_mockFdbSync.m_kernelL3Links[302] = {"PortChannel32", "team", 229};
+    Table(m_configDb.get(), "PORTCHANNEL").set("PortChannel32", {{"admin_status", "up"}});
+    Table(m_configDb.get(), "VLAN_MEMBER").set("Vlan3101|PortChannel32", {{"tagging_mode", "tagged"}});
+    message = capturedKernelPin(true, 11, NUD_REACHABLE, 0, 302);
+    m_mockFdbSync.onMsgRaw(message); free(message);
+    ASSERT_TRUE(getFdbTable().get(key, after));
+    EXPECT_EQ(after, before);
+    EXPECT_EQ(m_mockFdbSync.m_kernelL3Pins.at(key).ifindex, 301);
+}
+
+TEST_F(FdbSyncdEvpnMhTest, L3KernelLinkChangePreservesOtherAccessPortLeases)
+{
+    configureKernelOwnerFixture(*this);
+    const std::string first = "Vlan3101:02:31:00:00:00:01";
+    const std::string other = "Vlan3101:02:31:00:00:00:02";
+    auto *message = capturedKernelPin(true);
+    m_mockFdbSync.onMsgRaw(message); free(message);
+    auto second = m_mockFdbSync.m_kernelL3Pins.at(first);
+    second.ifindex = 302; second.port = "PortChannel32";
+    m_mockFdbSync.m_kernelL3Pins[other] = second;
+    m_mockFdbSync.publishKernelL3Pin(other, second);
+    std::vector<FieldValueTuple> before, after;
+    ASSERT_TRUE(getFdbTable().get(other, before));
+    auto *link = rtnl_link_alloc();
+    rtnl_link_set_ifindex(link, 301);
+    rtnl_link_set_master(link, 0);
+    m_mockFdbSync.onMsg(RTM_NEWLINK, reinterpret_cast<nl_object *>(link));
+    rtnl_link_put(link);
+    EXPECT_FALSE(getFdbTable().get(first, after));
+    ASSERT_TRUE(getFdbTable().get(other, after));
+    EXPECT_EQ(after, before);
+    EXPECT_EQ(m_mockFdbSync.m_kernelL3Pins.count(first), 0u);
+    EXPECT_EQ(m_mockFdbSync.m_kernelL3Pins.count(other), 1u);
+}

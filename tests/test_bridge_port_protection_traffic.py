@@ -274,6 +274,41 @@ def test_real_link_down_retains_learned_entries_and_recovery(traffic,admin,rever
     traffic.ping()
 
 
+@pytest.mark.parametrize('admin,revertive', [('PRIMARY', False), ('AUTO', False), ('AUTO', True)])
+def test_last_member_withdrawal_keeps_carrier_up_and_protects_learned_entries(traffic, admin, revertive):
+    # Exercise the real team/teamsyncd aggregate-DOWN path independently of
+    # physical carrier. This uses membership withdrawal, not an LACP peer.
+    entry = traffic.learn()
+    traffic.start(admin, revertive, wtr=3000)
+    carrier = ['cat', '/sys/class/net/Ethernet0/carrier']
+    assert run(traffic.dvs, carrier).strip() == '1'
+    since = len(traffic.trace())
+    traffic.mark_logs()
+    try:
+        run(traffic.dvs, ['config', 'portchannel', 'member', 'del', traffic.po, 'Ethernet0'])
+        traffic.app_db.wait_for_deleted_entry('LAG_MEMBER_TABLE', traffic.po+':Ethernet0')
+        traffic.app_db.wait_for_field_match('LAG_TABLE', traffic.po, {'oper_status': 'down'})
+        assert run(traffic.dvs, carrier).strip() == '1'
+        traffic.path('PROTECTION')
+        assert traffic.state()['admin_mode'] == admin
+        stable(lambda: traffic.primary_objects_preserved(entry))
+        run(traffic.dvs, ['config', 'portchannel', 'member', 'add', traffic.po, 'Ethernet0'])
+        traffic.app_db.wait_for_field_match('LAG_TABLE', traffic.po, {'oper_status': 'up'})
+        if admin == 'PRIMARY' or revertive:
+            traffic.wait_log(wtr_state='WAIT_TO_RESTORE')
+        traffic.path('PRIMARY' if admin == 'PRIMARY' or revertive else 'PROTECTION')
+        traffic.primary_objects_preserved(entry)
+        traffic.no_flush(since)
+        traffic.policy('PRIMARY')
+        traffic.path('PRIMARY')
+        traffic.ping()
+    finally:
+        # Leave the real member present for the normal traffic fixture cleanup.
+        if not traffic.config.get_entry('PORTCHANNEL_MEMBER', traffic.po+'|Ethernet0'):
+            run(traffic.dvs, ['config', 'portchannel', 'member', 'add', traffic.po, 'Ethernet0'])
+            traffic.app_db.wait_for_field_match('LAG_TABLE', traffic.po, {'oper_status': 'up'})
+
+
 @pytest.mark.parametrize('intent',['policy','binding'])
 def test_pending_intent_retains_traffic_learned_entries(traffic,intent):
     entry = traffic.learn()
