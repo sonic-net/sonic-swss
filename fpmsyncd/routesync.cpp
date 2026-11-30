@@ -42,6 +42,9 @@ bool protectionMemberFields(const l2_nhg_member_msg &msg, vector<FieldValueTuple
     if (!protectionIdType(msg.l2nm_nh_id, FPM_NHG_TYPE_L3_BPP_NH) ||
         (msg.l2nm_type != L2_NHG_MEMBER_TYPE_L2 && msg.l2nm_type != L2_NHG_MEMBER_TYPE_L3) ||
         (msg.l2nm_family != AF_INET && msg.l2nm_family != AF_INET6)) return false;
+    const auto *vtep = reinterpret_cast<const uint8_t *>(&msg.l2nm_remote_vtep);
+    const auto addressSize = msg.l2nm_family == AF_INET ? sizeof(in_addr) : sizeof(in6_addr);
+    if (all_of(vtep, vtep + addressSize, [](uint8_t byte) { return byte == 0; })) return false;
     const bool missingMac = all_of(begin(msg.l2nm_router_mac), end(msg.l2nm_router_mac),
                                   [](uint8_t b) { return b == 0; });
     const bool routed = msg.l2nm_type == L2_NHG_MEMBER_TYPE_L3;

@@ -4,6 +4,7 @@ Synthetic peer uses the shared-header reference encoder where stated; it does no
 that the companion zebra dispatcher/getters have been integrated.
 """
 import struct
+import socket
 import pytest
 from dvslib.dvs_bridge_port_protection import (
     bpp_dvs_enabled, bpp_requirements,
@@ -120,7 +121,7 @@ def test_member_ipv4_ipv6_and_type_roundtrip_exact_rows(bpp,bpp_fpm,ip,kind,prod
     bpp_fpm.send(data)
 
 
-@pytest.mark.parametrize('invalid',['short','extra','zero_id','type','family','zero_mac','multicast_mac'])
+@pytest.mark.parametrize('invalid',['short','extra','zero_id','type','family','zero_mac','multicast_mac','zero_vtep_ipv4','zero_vtep_ipv6'])
 def test_member_invalid_payload_preserves_accepted_row(bpp,bpp_fpm,invalid):
     identifier=bpp.member_id
     bpp_fpm.send(member_frame(identifier,bpp.ip)); expected=member_row(bpp.ip)
@@ -133,6 +134,9 @@ def test_member_invalid_payload_preserves_accepted_row(bpp,bpp_fpm,invalid):
     if invalid=='family': payload=payload[:5]+b'\xff'+payload[6:]
     if invalid=='zero_mac': payload=payload[:24]+b'\x00'*6+payload[30:]
     if invalid=='multicast_mac': payload=payload[:24]+bytes.fromhex('010000000002')+payload[30:]
+    if invalid.startswith('zero_vtep'):
+        family=socket.AF_INET6 if invalid.endswith('ipv6') else socket.AF_INET
+        payload=payload[:5]+bytes([family])+payload[6:8]+b'\x00'*16+payload[24:]
     bpp_fpm.send(frame(149,payload))
     bpp_fpm.barrier()
     stable(lambda: assert_object_unchanged(bpp,identifier,expected))
@@ -408,12 +412,18 @@ def test_replay_done_is_informational_and_keeps_confirmed_path(bpp,bpp_fpm):
     assert_fpm_path(bpp,'PRIMARY')
 
 
-def test_group_with_invalid_last_member_publishes_no_partial_snapshot(bpp,bpp_fpm):
+@pytest.mark.parametrize('invalid',['zero_mac','zero_vtep_ipv4','zero_vtep_ipv6'])
+def test_group_with_invalid_last_member_publishes_no_partial_snapshot(bpp,bpp_fpm,invalid):
     first,second=0x40002001,0x40002002
     valid=group_frame(bpp.group_id,[first,second])
-    # Last Member RMAC is invalid; the earlier Member must not be published.
+    # Reject the whole snapshot before publishing even the valid first Member.
     payload=bytearray(valid[20:20+20+2*32])
-    payload[20+32+24:20+32+30]=b'\x00'*6
+    start=20+32
+    if invalid=='zero_mac':
+        payload[start+24:start+30]=b'\x00'*6
+    else:
+        payload[start+5]=socket.AF_INET6 if invalid.endswith('ipv6') else socket.AF_INET
+        payload[start+8:start+24]=b'\x00'*16
     bpp_fpm.send(frame(151,payload)); bpp_fpm.barrier()
     for identifier in (first,second,bpp.group_id):
         assert not bpp.app_db.get_entry(OBJECTS,str(identifier))

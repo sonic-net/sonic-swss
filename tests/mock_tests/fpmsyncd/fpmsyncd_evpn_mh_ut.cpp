@@ -1579,3 +1579,55 @@ TEST_F(FpmsyncdEvpnMhTest, EvpnDeletesDeferredToOwnTablesDuringWarmRestart)
         EXPECT_EQ(testing_db::getProducerDelCount(entry.first), 0u) << entry.first;
     }
 }
+
+TEST_F(FpmBindingTest, UnspecifiedVtepCannotReplaceAnAcceptedMember)
+{
+    Table objects(&db, "L2_NEXTHOP_GROUP_TABLE");
+    for (const char *ip : {"10.0.0.2", "2001:db8::2"})
+    for (const uint8_t type : {uint8_t(L2_NHG_MEMBER_TYPE_L2), uint8_t(L2_NHG_MEMBER_TYPE_L3)})
+    {
+        SCOPED_TRACE(ip);
+        SCOPED_TRACE(unsigned(type));
+        struct { nlmsghdr header; l2_nhg_member_msg member; } message{};
+        message.header.nlmsg_type = RTM_FPM_ADD_L2_NEXTHOP;
+        message.header.nlmsg_len = NLMSG_LENGTH(sizeof(message.member));
+        message.member = bppWireMember(0x40000007u, ip);
+        message.member.l2nm_type = type;
+        sync->onMsgRaw(&message.header); pipeline.flush();
+        std::vector<FieldValueTuple> before, after;
+        ASSERT_TRUE(objects.get("1073741831", before));
+        memset(&message.member.l2nm_remote_vtep, 0, sizeof(message.member.l2nm_remote_vtep));
+        testing_db::resetOperationCounters();
+        sync->onMsgRaw(&message.header); pipeline.flush();
+        ASSERT_TRUE(objects.get("1073741831", after));
+        EXPECT_EQ(after, before);
+        EXPECT_EQ(testing_db::getProducerSetCount("L2_NEXTHOP_GROUP_TABLE"), 0u);
+        // A withdrawal still requires only the accepted wire ID.
+        message.header.nlmsg_type = RTM_FPM_DEL_L2_NEXTHOP;
+        sync->onMsgRaw(&message.header); pipeline.flush();
+        EXPECT_FALSE(objects.get("1073741831", after));
+    }
+}
+
+TEST_F(FpmBindingTest, UnspecifiedInlineVtepRejectsTheWholeGroupUpdate)
+{
+    Table objects(&db, "L2_NEXTHOP_GROUP_TABLE");
+    for (const char *ip : {"0.0.0.0", "::"})
+    {
+        SCOPED_TRACE(ip);
+        auto first = bppWireMember();
+        auto accepted = bppWireGroup(0x80000001u, {first});
+        sync->onMsgRaw(accepted.header()); pipeline.flush();
+        std::vector<FieldValueTuple> memberBefore, groupBefore, after;
+        ASSERT_TRUE(objects.get("1073741831", memberBefore));
+        ASSERT_TRUE(objects.get("2147483649", groupBefore));
+        first.l2nm_router_mac[5] = 9;
+        auto rejected = bppWireGroup(0x80000001u, {first, bppWireMember(0x40000008u, ip)});
+        testing_db::resetOperationCounters();
+        sync->onMsgRaw(rejected.header()); pipeline.flush();
+        ASSERT_TRUE(objects.get("1073741831", after)); EXPECT_EQ(after, memberBefore);
+        ASSERT_TRUE(objects.get("2147483649", after)); EXPECT_EQ(after, groupBefore);
+        EXPECT_FALSE(objects.get("1073741832", after));
+        EXPECT_EQ(testing_db::getProducerSetCount("L2_NEXTHOP_GROUP_TABLE"), 0u);
+    }
+}
