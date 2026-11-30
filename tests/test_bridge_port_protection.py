@@ -19,7 +19,7 @@ STATE_TABLE = "BRIDGE_PORT_PROTECTION_STATE"
 DEFAULTS = {
     "protection_mode": "SOFTWARE",
     "admin_mode": "AUTO",
-    "revertive": "false",
+    "revertive": "true",
     "wait_to_restore_time_ms": "0",
 }
 

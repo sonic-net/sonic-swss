@@ -585,12 +585,15 @@ def test_hld_state_row_and_verbose_show_observation_contract(bpp):
 
 @pytest.mark.parametrize('removed',['wait_to_restore_time_ms','revertive'])
 def test_hld_policy_field_removal_uses_defaults_in_runtime(bpp,removed):
-    bpp.start(revertive=True,wtr=10000); bpp.link(False); bpp.path('PROTECTION'); bpp.link(True)
-    bpp.wait_log(wtr_state='WAIT_TO_RESTORE'); bpp.mark_logs()
+    bpp.start(revertive=removed!='revertive',wtr=2000)
+    bpp.link(False); bpp.path('PROTECTION'); bpp.link(True)
+    if removed=='wait_to_restore_time_ms': bpp.wait_log(wtr_state='WAIT_TO_RESTORE')
+    else: bpp.path('PROTECTION'); bpp.wait_runtime(wtr_state='IDLE')
+    bpp.mark_logs()
     run(bpp.dvs,['sonic-db-cli','CONFIG_DB','HDEL',CONFIG+'|'+bpp.po,removed])
     if removed=='wait_to_restore_time_ms': bpp.path('PRIMARY')
     else:
-        bpp.wait_runtime(wtr_state='IDLE'); stable(lambda: assert_path(bpp,'PROTECTION'),duration=3)
+        bpp.wait_log(wtr_state='WAIT_TO_RESTORE'); bpp.path('PRIMARY')
     assert 'revertive' not in bpp.state() and 'wait_to_restore_time_ms' not in bpp.state()
 
 

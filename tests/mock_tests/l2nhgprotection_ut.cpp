@@ -2670,6 +2670,20 @@ TEST_F(BpProtectionFsmTest, PrimaryArmsOneUpWindowAndExpiryNeverRepeatsConfirmed
     link(false); link(true); EXPECT_EQ(runtime().wtrDeadline, now+50);
     tick(50); path("PRIMARY"); EXPECT_EQ(wtrStatus(), "IDLE");
 }
+TEST_F(BpProtectionFsmTest, RemovingExplicitNonRevertivePolicyRestoresDefaultRecovery)
+{
+    start("AUTO", false, 50);
+    link(false); path("PROTECTION"); link(true);
+    EXPECT_FALSE(runtime().wtrRunning);
+    tick(100); path("PROTECTION");
+    apply(CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME, SET_COMMAND,
+        {{"admin_mode", "AUTO"}, {"wait_to_restore_time_ms", "50"}});
+    EXPECT_TRUE(protection->getEntry("PortChannel0")->revertive);
+    EXPECT_TRUE(runtime().wtrRunning);
+    tick(49); path("PROTECTION");
+    tick(1); path("PRIMARY");
+}
+
 TEST_F(BpProtectionFsmTest, WtrEligibilityUsesOnlyUpAutoAndRevertiveWithoutAPathObservation)
 {
     for (const string admin : {"AUTO", "PRIMARY", "PROTECTION"})

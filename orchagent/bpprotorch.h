@@ -49,7 +49,7 @@ struct BpProtEntry
 {
     std::string protectionMode = "SOFTWARE";
     BpProtAdminMode adminMode = BpProtAdminMode::AUTO;
-    bool revertive = false;
+    bool revertive = true;
     uint32_t waitToRestoreTimeMs = 0;
 };
 

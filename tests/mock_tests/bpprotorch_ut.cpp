@@ -63,7 +63,7 @@ protected:
         ASSERT_NE(entry, nullptr);
         EXPECT_EQ(entry->protectionMode, "SOFTWARE");
         EXPECT_EQ(entry->adminMode, BpProtAdminMode::AUTO);
-        EXPECT_FALSE(entry->revertive);
+        EXPECT_TRUE(entry->revertive);
         EXPECT_EQ(entry->waitToRestoreTimeMs, 0u);
     }
 
@@ -103,12 +103,12 @@ TEST_F(BpProtOrchTest, ConfigDbEmptyObjectSentinelPublishesDefaults)
 TEST_F(BpProtOrchTest, EmptyObjectReplacementResetsAcceptedPolicy)
 {
     apply("PortChannel0", SET_COMMAND, {
-        {"admin_mode", "PROTECTION"}, {"revertive", "true"},
+        {"admin_mode", "PROTECTION"}, {"revertive", "false"},
         {"wait_to_restore_time_ms", "5000"}
     });
     apply("PortChannel0", SET_COMMAND, {{"NULL", "NULL"}});
     expectDefaults("PortChannel0");
-    EXPECT_FALSE(orch->getEntry("PortChannel0")->revertive);
+    EXPECT_TRUE(orch->getEntry("PortChannel0")->revertive);
     EXPECT_EQ(orch->getEntry("PortChannel0")->waitToRestoreTimeMs, 0u);
 }
 
@@ -162,20 +162,21 @@ TEST_F(BpProtOrchTest, ExplicitSoftwarePolicy)
 TEST_F(BpProtOrchTest, AdminChangesAndRemovedFieldsResetToDefaults)
 {
     apply("PortChannel0", SET_COMMAND, {
-        {"admin_mode", "PROTECTION"}, {"revertive", "true"},
+        {"admin_mode", "PROTECTION"}, {"revertive", "false"},
         {"wait_to_restore_time_ms", "5000"}
     });
     apply("PortChannel0", SET_COMMAND, {{"admin_mode", "PRIMARY"}});
     const auto entry = orch->getEntry("PortChannel0");
     ASSERT_NE(entry, nullptr);
     EXPECT_EQ(entry->adminMode, BpProtAdminMode::PRIMARY);
-    EXPECT_FALSE(entry->revertive);
+    EXPECT_TRUE(entry->revertive);
     EXPECT_EQ(entry->waitToRestoreTimeMs, 0u);
     apply("PortChannel0", SET_COMMAND, {{"admin_mode", "AUTO"}, {"revertive", "false"}});
-    expectDefaults("PortChannel0");
+    EXPECT_EQ(entry->adminMode, BpProtAdminMode::AUTO);
+    EXPECT_FALSE(entry->revertive);
 }
 
-TEST_F(BpProtOrchTest, TimerBoundsAndNonRevertivePolicy)
+TEST_F(BpProtOrchTest, TimerBoundsPreserveRevertiveDefault)
 {
     for (const auto &value : {"0", "4294967295"})
     {
@@ -183,7 +184,7 @@ TEST_F(BpProtOrchTest, TimerBoundsAndNonRevertivePolicy)
         const auto entry = orch->getEntry("PortChannel0");
         ASSERT_NE(entry, nullptr);
         EXPECT_EQ(entry->waitToRestoreTimeMs, value[0] == '0' ? 0u : UINT32_MAX);
-        EXPECT_FALSE(entry->revertive);
+        EXPECT_TRUE(entry->revertive);
     }
 }
 
@@ -200,7 +201,7 @@ TEST_F(BpProtOrchTest, InvalidRowsAreAtomicAndDoNotCreateEntries)
         {"wait_to_restore_time_ms", "18446744073709551616"},
         {"convergence_mode", "AUTO"}, {"t_failover", "100"}
     };
-    apply("PortChannel0", SET_COMMAND, {{"admin_mode", "PRIMARY"}});
+    apply("PortChannel0", SET_COMMAND, {{"admin_mode", "PRIMARY"}, {"revertive", "false"}});
     for (const auto &invalid : invalidFields)
     {
         SCOPED_TRACE(fvField(invalid) + "=" + fvValue(invalid));
@@ -338,7 +339,7 @@ TEST_F(BpProtOrchTest, StateTracksIntentWithoutClaimingCommittedPath)
         EXPECT_EQ(orch->getEntry("PortChannel0")->waitToRestoreTimeMs, 5000u);
     }
     apply("PortChannel0", SET_COMMAND);
-    EXPECT_FALSE(orch->getEntry("PortChannel0")->revertive);
+    EXPECT_TRUE(orch->getEntry("PortChannel0")->revertive);
     EXPECT_EQ(orch->getEntry("PortChannel0")->waitToRestoreTimeMs, 0u);
 }
 
