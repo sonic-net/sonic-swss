@@ -1076,9 +1076,51 @@ TEST_F(FpmBindingTest, MemberValidationAndReplacement)
     inet_pton(AF_INET6, "2001:db8::2", &f.m.l2nm_remote_vtep); sendMember();
     EXPECT_TRUE(table.hget("1073741831", "remote_vtep", value)); EXPECT_EQ(value, "2001:db8::2");
     f.m.l2nm_type = 0; sendMember();
-    EXPECT_TRUE(table.hget("1073741831", "router_mac", value)); EXPECT_EQ(value, "02:00:00:00:00:03");
+    EXPECT_TRUE(table.hget("1073741831", "router_mac", value)); EXPECT_TRUE(value.empty());
+    EXPECT_TRUE(table.hget("1073741831", "type", value)); EXPECT_EQ(value, "l2");
     f.h.nlmsg_type = RTM_FPM_DEL_L2_NEXTHOP; f.m.l2nm_type = 255; sendMember(); sendMember();
     EXPECT_FALSE(table.get("1073741831", fields));
+}
+
+TEST_F(FpmBindingTest, DeferredL2MembersAcceptBothFamiliesAndIgnoreRouterMac)
+{
+    Table objects(&db, "L2_NEXTHOP_GROUP_TABLE");
+    for (const char *ip : {"10.0.0.2", "2001:db8::2"})
+    for (const uint8_t mac : {uint8_t(0), uint8_t(1)})
+    {
+        struct { nlmsghdr header; l2_nhg_member_msg member; } message{};
+        message.header.nlmsg_type = RTM_FPM_ADD_L2_NEXTHOP;
+        message.header.nlmsg_len = NLMSG_LENGTH(sizeof(message.member));
+        message.member = bppWireMember();
+        message.member.l2nm_type = L2_NHG_MEMBER_TYPE_L2;
+        message.member.l2nm_family = strchr(ip, ':') ? AF_INET6 : AF_INET;
+        ASSERT_EQ(inet_pton(message.member.l2nm_family, ip, &message.member.l2nm_remote_vtep), 1);
+        memset(message.member.l2nm_router_mac, mac, sizeof(message.member.l2nm_router_mac));
+        sync->onMsgRaw(&message.header); pipeline.flush();
+        std::vector<FieldValueTuple> fields;
+        ASSERT_TRUE(objects.get("1073741831", fields));
+        EXPECT_EQ(fields, (std::vector<FieldValueTuple>{
+            {"remote_vtep", ip}, {"type", "l2"}, {"router_mac", ""}}));
+        message.header.nlmsg_type = RTM_FPM_DEL_L2_NEXTHOP;
+        sync->onMsgRaw(&message.header); pipeline.flush();
+        EXPECT_FALSE(objects.get("1073741831", fields));
+    }
+}
+
+TEST_F(FpmBindingTest, DeferredL2MemberDoesNotRejectMixedGroupSnapshot)
+{
+    auto l2 = bppWireMember(0x40000008u, "2001:db8::2");
+    l2.l2nm_type = L2_NHG_MEMBER_TYPE_L2;
+    memset(l2.l2nm_router_mac, 0, sizeof(l2.l2nm_router_mac));
+    auto bytes = bppWireGroup(0x80000001u, {bppWireMember(), l2});
+    sync->onMsgRaw(bytes.header()); pipeline.flush();
+    Table objects(&db, "L2_NEXTHOP_GROUP_TABLE");
+    std::string value;
+    ASSERT_TRUE(objects.hget("2147483649", "nexthop_group", value));
+    EXPECT_EQ(value, "1073741831,1073741832");
+    ASSERT_TRUE(objects.hget("1073741832", "type", value)); EXPECT_EQ(value, "l2");
+    ASSERT_TRUE(objects.hget("1073741832", "router_mac", value)); EXPECT_TRUE(value.empty());
+    ASSERT_TRUE(objects.hget("1073741831", "type", value)); EXPECT_EQ(value, "l3");
 }
 
 TEST_F(FpmBindingTest, GroupValidationOwnershipAndRestartCleanup)
@@ -1089,7 +1131,7 @@ TEST_F(FpmBindingTest, GroupValidationOwnershipAndRestartCleanup)
     sendGroup(good);
     ASSERT_TRUE(table.hget("2147483649", "nexthop_group", value)); EXPECT_EQ(value,"1073741831,1073741832");
     ASSERT_TRUE(table.hget("1073741832", "remote_vtep", value)); EXPECT_EQ(value,"2001:db8::2");
-    for (int fault = 0; fault < 9; ++fault)
+    for (int fault = 0; fault < 10; ++fault)
     {
         auto bytes = good; auto *header = bytes.header();
         l2_nhg_group_msg group; memcpy(&group, NLMSG_DATA(header), sizeof(group));
@@ -1104,9 +1146,10 @@ TEST_F(FpmBindingTest, GroupValidationOwnershipAndRestartCleanup)
             memcpy(&member, bytes.data()+offset, sizeof(member));
             if (fault == 4) member.l2nm_nh_id = 0;
             if (fault == 5) member.l2nm_nh_id = 0x40000007u;
-            if (fault == 6) member.l2nm_type = 0;
+            if (fault == 6) member.l2nm_type = 2;
             if (fault == 7) member.l2nm_family = 0;
             if (fault == 8) memset(member.l2nm_router_mac,0,6);
+            if (fault == 9) member.l2nm_nh_id = 0x50000008u;
             memcpy(bytes.data()+offset,&member,sizeof(member));
         }
         testing_db::resetOperationCounters(); sendGroup(bytes);

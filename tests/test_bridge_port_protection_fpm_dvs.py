@@ -104,19 +104,15 @@ def test_member_ipv4_ipv6_and_type_roundtrip_exact_rows(bpp,bpp_fpm,ip,kind,prod
     data=(bpp_fpm.encode('member',identifier,'add',kind,ip,bpp.mac) if producer=='reference_cpp'
           else member_frame(identifier,ip,kind=kind))
     bpp_fpm.send(data)
-    if kind == 0:
-        bpp_fpm.barrier()
-        assert not bpp.app_db.get_entry(OBJECTS,str(identifier))
-    else:
-        exact(bpp,OBJECTS,str(identifier),member_row(ip))
-        assert 'vni' not in bpp.app_db.get_entry(OBJECTS,str(identifier))
-        assert bpp.app_db.get_entry(FPM_IDS,str(identifier))=={'NULL':'NULL'}
+    exact(bpp,OBJECTS,str(identifier),member_row(ip,kind='l2' if kind==0 else 'l3'))
+    assert 'vni' not in bpp.app_db.get_entry(OBJECTS,str(identifier))
+    assert bpp.app_db.get_entry(FPM_IDS,str(identifier))=={'NULL':'NULL'}
     bpp_fpm.send(member_frame(identifier,ip,kind=1))
     exact(bpp,OBJECTS,str(identifier),member_row(ip))
-    # L2 over FPM must not replace an accepted routed Member.
+    # Replacing a routed Member clears its RMAC and leaves the L2 Member inert.
     bpp_fpm.send(member_frame(identifier,ip,kind=0))
     bpp_fpm.barrier()
-    stable(lambda: assert_object_unchanged(bpp,identifier,member_row(ip)))
+    exact(bpp,OBJECTS,str(identifier),member_row(ip,kind='l2'))
 
     data=(bpp_fpm.encode('member',identifier,'del',kind,ip,bpp.mac) if producer=='reference_cpp'
           else member_frame(identifier,ip,kind=kind,deleting=True))
@@ -162,6 +158,24 @@ def test_group_unsigned_sort_empty_replacement_and_delete_roundtrip(bpp,bpp_fpm,
           else group_frame(bpp.group_id,[],deleting=True))
     bpp_fpm.send(data); bpp.app_db.wait_for_deleted_entry(OBJECTS,str(bpp.group_id))
     bpp_fpm.send(data)
+
+
+def test_deferred_l2_group_member_creates_no_next_hop_and_does_not_block_l3(bpp,bpp_fpm):
+    bpp.policy()
+    before=set(bpp.asic.get_keys(NH))
+    deferred=(bpp.member_id,'2001:db8::2','00:00:00:00:00:00',0)
+    bpp_fpm.send(group_frame(bpp.group_id,[deferred]))
+    bpp_fpm.send(binding_frame(bpp_fpm.ifindex(),bpp.group_id))
+    exact(bpp,OBJECTS,str(bpp.member_id),member_row('2001:db8::2',kind='l2'))
+    bpp_fpm.barrier()
+    def no_l2_next_hop():
+        assert set(bpp.asic.get_keys(NH))==before
+    stable(no_l2_next_hop)
+    deferred=(bpp.member_id+1,'2001:db8::2','00:00:00:00:00:00',0)
+    bpp_fpm.send(group_frame(bpp.group_id,[(bpp.member_id,bpp.ip,bpp.mac),deferred]))
+    bpp.wait(reconciliation_state='STEADY')
+    exact(bpp,OBJECTS,str(bpp.member_id+1),member_row('2001:db8::2',kind='l2'))
+    assert len(set(bpp.asic.get_keys(NH))-before)==1
 
 
 @pytest.mark.parametrize('invalid',['truncated_header','truncated_members','extra','over_count','zero_id','zero_member','duplicate','unsorted'])
