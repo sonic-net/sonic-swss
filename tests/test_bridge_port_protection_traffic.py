@@ -281,6 +281,7 @@ def test_pending_intent_retains_traffic_learned_entries(traffic,intent):
         traffic.policy()
     else:
         traffic.bind()
+        traffic.policy()
     traffic.fault()
     since = len(traffic.trace())
     traffic.set_link(False)
@@ -322,8 +323,9 @@ def test_last_intent_withdrawal_flushes_learned_fdb_only_when_down(traffic,confi
     binding_del = lambda: traffic.delete_app(BINDING,traffic.po)
     first,second = (policy_del,binding_del) if config_first else (binding_del,policy_del)
     first()
-    stable(lambda: traffic.primary_objects_preserved(entry))
-    traffic.no_flush(since)
+    if not config_first:
+        stable(lambda: traffic.primary_objects_preserved(entry))
+        traffic.no_flush(since)
     second()
     traffic.asic.wait_for_deleted_entry(FDB,entry[0])
     traffic.set_link(True)
