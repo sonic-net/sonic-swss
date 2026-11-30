@@ -32,6 +32,7 @@ TEST(BpProtConfigDbIntegration, EmptyObjectLifecycle)
     static_cast<Orch &>(orch).doTask();
     ASSERT_NE(orch.getEntry("PortChannel0"), nullptr);
     EXPECT_EQ(orch.getEntry("PortChannel0")->adminMode, BpProtAdminMode::AUTO);
+    EXPECT_TRUE(orch.getEntry("PortChannel0")->revertive);
     auto field = [&](const char *name) {
         std::string value;
         EXPECT_TRUE(stateTable.hget("PortChannel0", name, value));
@@ -65,7 +66,7 @@ TEST(BpProtConfigDbIntegration, EmptyObjectLifecycle)
     configTable.set("PortChannel0", {{"NULL", "NULL"}});
     drain();
     EXPECT_EQ(field("admin_mode"), "AUTO");
-    EXPECT_FALSE(orch.getEntry("PortChannel0")->revertive);
+    EXPECT_TRUE(orch.getEntry("PortChannel0")->revertive);
     EXPECT_EQ(orch.getEntry("PortChannel0")->waitToRestoreTimeMs, 0u);
     configTable.set("PortChannel0", {{"NULL", "invalid"}});
     drain();
