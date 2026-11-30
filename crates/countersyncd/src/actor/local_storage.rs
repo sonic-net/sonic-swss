@@ -140,9 +140,9 @@
 //! service-owned files (0600), a single-writer lock, symlink/device checks and a
 //! 128 MiB quota. The quota counts everything under the root, including the
 //! files of earlier captures and the directories. A schema or batch is written
-//! only if its worst-case encoding (its raw bytes plus IPC framing) and room for
-//! the end-of-stream marker fit the quota, and if the filesystem keeps 512 MiB
-//! free after it. When one does not fit, capture stops until the daemon
+//! only if its encoded size, with an allowance for filesystem allocation, and
+//! room for the end-of-stream marker fit the quota, and if the filesystem keeps
+//! 512 MiB free after it. When one does not fit, capture stops until the daemon
 //! restarts: the stream is published and the records that did not fit are
 //! discarded. Storage errors also close this recipient. Backpressure and
 //! upstream receive loss remain possible. There is no automatic upload,
@@ -164,7 +164,7 @@ use crate::{
 use ahash::{HashMap, HashMapExt};
 use arrow_array::{RecordBatch, UInt32Array, UInt64Array};
 use arrow_ipc::{
-    CompressionType,
+    CompressionType, MetadataVersion,
     writer::{
         DictionaryTracker, EncodedData, IpcDataGenerator, IpcWriteContext, IpcWriteOptions,
         write_message,
@@ -215,8 +215,11 @@ const _: () = assert!((codec::MAX_COUNTERS + 1) * 8 <= BATCH_TARGET_BYTES);
 /// Smallest quota: one full batch and the largest schema.
 pub const MIN_MAX_BYTES: u64 = 2 * BATCH_TARGET_BYTES as u64;
 const _: () = assert!(codec::MAX_SCHEMA_BYTES as u64 <= BATCH_TARGET_BYTES as u64);
-/// IPC message metadata and length prefixes beyond the raw buffer bytes.
-const IPC_FRAMING_BYTES: u64 = 64 * 1024;
+/// Alignment of IPC messages and their buffers, as in Arrow's default options.
+const IPC_ALIGNMENT: usize = 64;
+/// Admitted with every write beyond its bytes, for filesystem allocation:
+/// block rounding and metadata.
+const ALLOCATION_SLACK_BYTES: u64 = 64 * 1024;
 /// Kept free with every write, so the end-of-stream marker always fits.
 const EOS_RESERVE_BYTES: u64 = 64 * 1024;
 const FILESYSTEM_RESERVE_BYTES: u64 = 512 * 1024 * 1024;
@@ -569,8 +572,6 @@ struct Batch {
     generation: u64,
     schema: SchemaRef,
     blocks: Vec<Block>,
-    /// Upper bound of the batch's IPC encoding, for quota admission.
-    bound: u64,
     records: usize,
 }
 
@@ -620,9 +621,16 @@ fn keep_rows(lanes: &mut [Lane], mut blocks: Vec<Block>) {
 }
 
 fn ipc_options() -> Result<IpcWriteOptions, String> {
-    IpcWriteOptions::default()
-        .try_with_compression(Some(CompressionType::ZSTD))
+    IpcWriteOptions::try_new(IPC_ALIGNMENT, false, MetadataVersion::V5)
+        .and_then(|options| options.try_with_compression(Some(CompressionType::ZSTD)))
         .map_err(|e| e.to_string())
+}
+
+/// Bytes `write_message` writes for `message`: the 8-byte length prefix and
+/// the metadata, padded to the IPC alignment, then the body, which Arrow aligns.
+fn message_bytes(message: &EncodedData) -> u64 {
+    let header = (8 + message.ipc_message.len()).next_multiple_of(IPC_ALIGNMENT);
+    (header + message.arrow_data.len()) as u64
 }
 
 /// Transposes batches into series-major columns and encodes them as IPC
@@ -782,7 +790,6 @@ impl Writer {
         generation: u64,
         schema: &SchemaRef,
         encoded: EncodedData,
-        bound: u64,
     ) -> Result<Written, String> {
         if self.stopped {
             return Ok(Written::Stopped("capture already stopped".into()));
@@ -799,13 +806,16 @@ impl Writer {
                 return self.stop(reason);
             }
         }
-        if let Some(reason) = self.admit(bound)? {
+        // Compression is done: admit the message's actual size.
+        let bytes = message_bytes(&encoded);
+        if let Some(reason) = self.admit(bytes.saturating_add(ALLOCATION_SLACK_BYTES))? {
             return self.stop(reason);
         }
         let options = &self.options;
         let active = self.active.as_mut().ok_or("missing batch stream")?;
-        let allocated = active.write_synced(bound, |file| {
-            write_message(file, encoded, options).map(drop)
+        let allocated = active.write_synced(bytes, |file| {
+            write_message(file, encoded, options)
+                .map(|(header, body)| debug_assert_eq!((header + body) as u64, bytes))
         })?;
         let full = active.file.bytes_written >= self.config.file_target_bytes;
         self.used_bytes = self.used_bytes.saturating_add(allocated);
@@ -821,9 +831,13 @@ impl Writer {
 
     /// Open a stream of `generation`. Returns why its schema does not fit.
     fn open(&mut self, generation: u64, schema: &SchemaRef) -> Result<Option<String>, String> {
-        let layouts = schema.metadata().get("layouts").map_or(0, String::len);
-        let bound = layouts as u64 + IPC_FRAMING_BYTES;
-        if let Some(reason) = self.admit(bound)? {
+        let message = IpcDataGenerator {}.schema_to_bytes_with_dictionary_tracker(
+            schema,
+            &mut DictionaryTracker::new(false),
+            &self.options,
+        );
+        let bytes = message_bytes(&message);
+        if let Some(reason) = self.admit(bytes.saturating_add(ALLOCATION_SLACK_BYTES))? {
             return Ok(Some(reason));
         }
         let shards = self.config.root.join("shards");
@@ -862,15 +876,12 @@ impl Writer {
         };
         let mut file = CappedFile {
             file: BufWriter::with_capacity(256 * 1024, file),
-            remaining: bound,
+            remaining: bytes,
             bytes_written: 0,
         };
-        let message = IpcDataGenerator {}.schema_to_bytes_with_dictionary_tracker(
-            schema,
-            &mut DictionaryTracker::new(false),
-            &self.options,
-        );
-        write_message(&mut file, message, &self.options).context("write schema to", &path)?;
+        write_message(&mut file, message, &self.options)
+            .map(|(header, body)| debug_assert_eq!((header + body) as u64, bytes))
+            .context("write schema to", &path)?;
         file.sync().context("sync", &path)?;
         let allocated = file.allocated_bytes().context("inspect", &path)?;
         self.used_bytes = self.used_bytes.saturating_add(allocated);
@@ -1199,7 +1210,7 @@ impl Store {
                 let encoded = encoder.encode(&batch);
                 // The batch was encoded in place: its lanes get their buffers back.
                 keep_rows(&mut self.lanes, batch.blocks);
-                writer.write(batch.generation, &batch.schema, encoded?, batch.bound)?
+                writer.write(batch.generation, &batch.schema, encoded?)?
             }
         };
         match written {
@@ -1213,7 +1224,7 @@ impl Store {
     fn take_batch(&mut self) -> Result<Batch, String> {
         let open = self.open.as_ref().ok_or("no open stream generation")?;
         let mut blocks = Vec::new();
-        let (mut rows, mut values) = (0, 0);
+        let mut rows = 0;
         for lane in &mut self.lanes {
             if lane.rows.is_empty() {
                 continue;
@@ -1222,7 +1233,6 @@ impl Store {
             let layout = lane.index.ok_or("layout missing from the stream schema")?;
             let records = lane.rows.len() / stride;
             rows += records;
-            values += records * (stride - 1);
             blocks.push(Block {
                 layout,
                 stride,
@@ -1233,7 +1243,6 @@ impl Store {
         Ok(Batch {
             generation: self.generation,
             schema: Arc::clone(&open.schema),
-            bound: batch_bound(blocks.len(), rows, values),
             records: rows,
             blocks,
         })
@@ -1309,22 +1318,6 @@ fn transpose(rows: &[u64], stride: usize, block: &mut [u64]) {
             }
         }
     }
-}
-
-/// Upper bound of a batch's IPC encoding. Arrow keeps a buffer uncompressed
-/// when compression would not shrink it, adding an 8-byte length prefix and up
-/// to 63 bytes of padding to the 64-byte IPC alignment to each of the 10
-/// buffers (layout ids, list offsets, values and their validity bitmaps).
-fn batch_bound(blocks: usize, rows: usize, values: usize) -> u64 {
-    let validity = |len: usize| len.div_ceil(8);
-    let raw = 3 * validity(blocks)
-        + 4 * blocks
-        + 8 * (blocks + 1)
-        + validity(rows)
-        + 8 * rows
-        + validity(values)
-        + 8 * values;
-    raw as u64 + 10 * (8 + 63) + IPC_FRAMING_BYTES
 }
 
 fn list_offset(len: usize) -> Result<i32, String> {
@@ -2709,8 +2702,16 @@ mod tests {
         let temp = private_tempdir();
         let mut store = store(temp.path());
         let (narrow, wide) = (template("narrow", 1023), template("wide", 1024));
-        let values = [7u64; 1024];
-        let add = |store: &mut Store, template: &Arc<[SAIStatMetadata]>, time| {
+        let mut random = 0x1234_5678_9abc_def0u64;
+        let mut values = [0u64; 1024];
+        // Incompressible values: the batch is as large as its raw data.
+        let mut add = |store: &mut Store, template: &Arc<[SAIStatMetadata]>, time| {
+            for value in &mut values {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                *value = random;
+            }
             store.add_record(SAIStatsRef {
                 observation_time: time,
                 stats: SAIStatsView::Shared {
@@ -2769,16 +2770,57 @@ mod tests {
         let writer = store.writer();
         assert!(writer.used_bytes <= writer.config.max_bytes);
         assert_eq!(writer.used_bytes, directory_bytes(temp.path()).unwrap());
-        // Less than one more full batch stays unused.
+        // Less than one more full batch stays unused: its raw data, IPC framing,
+        // and the allocation and end-of-stream allowances.
         let unused = writer.config.max_bytes - writer.used_bytes;
-        let batch = batch_bound(1, MAX_ROWS, 64 * MAX_ROWS) + EOS_RESERVE_BYTES;
-        assert!(unused < batch, "unused={unused}");
+        let batch = (MAX_ROWS * (64 + 1) * 8) as u64 + 64 * 1024;
+        assert!(
+            unused < batch + ALLOCATION_SLACK_BYTES + EOS_RESERVE_BYTES,
+            "unused={unused}"
+        );
         let persisted: usize = paths(temp.path(), "shards")
             .iter()
             .map(|p| decoded(p).len())
             .sum();
         assert!(persisted > 0 && persisted % 64 == 0);
         assert!(paths(temp.path(), ".staging").is_empty());
+    }
+
+    #[test]
+    fn compressed_batch_fits_where_its_raw_data_does_not() {
+        for threads in [1, 3] {
+            let temp = private_tempdir();
+            // An earlier capture left 20 MiB under a 32 MiB quota.
+            fs::write(temp.path().join("earlier.bin"), vec![1u8; 20 << 20]).unwrap();
+            let mut store = store_with(LocalStorageConfig {
+                max_bytes: 32 << 20,
+                threads,
+                ..config(temp.path())
+            });
+            // A full batch holds about 16 MiB of raw data, more than the 12 MiB
+            // left, but its constant values compress to a few kilobytes.
+            let metadata = template("c", 500);
+            let values = [7u64; 500];
+            for time in 0..=MAX_ROWS as u64 {
+                store
+                    .add_record(SAIStatsRef {
+                        observation_time: time,
+                        stats: SAIStatsView::Shared {
+                            metadata: &metadata,
+                            values: &values,
+                        },
+                    })
+                    .unwrap();
+            }
+            store.finish_stream().unwrap();
+            drop(store);
+            let records: u64 = paths(temp.path(), "shards")
+                .iter()
+                .map(|path| codec::scan(path).unwrap().records)
+                .sum();
+            assert_eq!(records, MAX_ROWS as u64 + 1, "threads={threads}");
+            assert!(directory_bytes(temp.path()).unwrap() <= 32 << 20);
+        }
     }
 
     #[test]

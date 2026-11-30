@@ -26,7 +26,6 @@ enum Message {
         generation: u64,
         schema: SchemaRef,
         encoded: EncodedData,
-        bound: u64,
         records: usize,
     },
     /// A batch could not be encoded: stop writing.
@@ -305,7 +304,6 @@ fn encode_loop(
                     generation: batch.generation,
                     schema: batch.schema,
                     encoded,
-                    bound: batch.bound,
                     records: batch.records,
                 }
             }
@@ -371,9 +369,8 @@ fn handle(writer: &mut Writer, message: Message, shared: &Shared) -> Result<(), 
             generation,
             schema,
             encoded,
-            bound,
             records,
-        } => match writer.write(generation, &schema, encoded, bound)? {
+        } => match writer.write(generation, &schema, encoded)? {
             Written::Synced { full: true } => {
                 shared.full_generation.store(generation, Ordering::Release);
             }
