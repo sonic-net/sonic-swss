@@ -594,6 +594,139 @@ namespace pfcwd_history_test
         EXPECT_TRUE(has(m_state, PFC_WD_QUEUE_STATE_STATUS, "Ethernet4|3"));
     }
 
+    // The hardware watchdog tearing a port down while a queue is in storm:
+    // PORT_QOS_MAP shrinking the PFC mask, a PFC_WD SET reprogramming the port,
+    // or a DELETE. The queue's DLDR disable is stubbed so the test chooses
+    // whether the teardown succeeds.
+    sai_status_t _ut_dldr_disable_status = SAI_STATUS_SUCCESS;
+    sai_queue_api_t ut_teardown_queue_api;
+    sai_queue_api_t *pold_teardown_queue_api;
+
+    sai_status_t _ut_stub_set_queue_attribute(sai_object_id_t queue_id, const sai_attribute_t *attr)
+    {
+        if (attr->id == SAI_QUEUE_ATTR_ENABLE_PFC_DLDR)
+        {
+            return _ut_dldr_disable_status;
+        }
+        return pold_teardown_queue_api->set_queue_attribute(queue_id, attr);
+    }
+
+    class PfcWdHwTeardownTest : public PfcWdHistoryTest
+    {
+    protected:
+        static constexpr uint8_t kOtherIdx = 4;
+        Port m_port;
+
+        void SetUp() override
+        {
+            PfcWdHistoryTest::SetUp();
+
+            ut_teardown_queue_api = *sai_queue_api;
+            pold_teardown_queue_api = sai_queue_api;
+            ut_teardown_queue_api.set_queue_attribute = _ut_stub_set_queue_attribute;
+            sai_queue_api = &ut_teardown_queue_api;
+            _ut_dldr_disable_status = SAI_STATUS_SUCCESS;
+
+            ASSERT_TRUE(gPortsOrch->getPort(kAlias, m_port));
+            setMask((1 << kIdx) | (1 << kOtherIdx));
+            for (uint8_t tc : {kIdx, kOtherIdx})
+            {
+                m_orch->m_queueToPortMap[queue(tc)] = {m_port.m_port_id, kAlias, tc};
+            }
+            m_orch->m_pfcwd_ports.insert(kAlias);
+        }
+
+        void TearDown() override
+        {
+            for (uint8_t tc : {kIdx, kOtherIdx})
+            {
+                m_counters_table->del(sai_serialize_object_id(queue(tc)));
+            }
+            sai_queue_api = pold_teardown_queue_api;
+            PfcWdHistoryTest::TearDown();
+        }
+
+        sai_object_id_t queue(uint8_t tc) const { return m_port.m_queue_ids[tc]; }
+
+        void setMask(uint8_t mask)
+        {
+            ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogStatus(m_port.m_port_id, mask));
+        }
+
+        void storm(uint8_t tc)
+        {
+            m_orch->report_pfc_storm(queue(tc), m_port.m_port_id, tc, kAlias);
+            m_orch->m_stormedQueues.insert(queue(tc));
+        }
+
+        void recover(uint8_t tc)
+        {
+            m_orch->report_pfc_restored(queue(tc), m_port.m_port_id, tc, kAlias);
+            m_orch->m_stormedQueues.erase(queue(tc));
+        }
+
+        bool mapped(uint8_t tc) const { return m_orch->m_queueToPortMap.count(queue(tc)) != 0; }
+        bool stormed(uint8_t tc) const { return m_orch->m_stormedQueues.count(queue(tc)) != 0; }
+    };
+
+    TEST_F(PfcWdHwTeardownTest, Teardown_InterruptsOpenStorm)
+    {
+        storm(kIdx);
+
+        EXPECT_TRUE(m_orch->disableHwWatchdog(m_port));
+
+        EXPECT_TRUE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+        EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_RESTORED)));
+        EXPECT_FALSE(mapped(kIdx));
+        EXPECT_FALSE(mapped(kOtherIdx));
+        EXPECT_FALSE(stormed(kIdx));
+    }
+
+    TEST_F(PfcWdHwTeardownTest, Teardown_RemovedTcInterruptsOpenStorm)
+    {
+        storm(kIdx);
+        // PORT_QOS_MAP dropped TC3 from the PFC mask while it was in storm.
+        setMask(1 << kOtherIdx);
+
+        EXPECT_TRUE(m_orch->disableHwWatchdog(m_port));
+
+        EXPECT_TRUE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+        EXPECT_FALSE(mapped(kIdx));
+        EXPECT_FALSE(mapped(kOtherIdx));
+    }
+
+    TEST_F(PfcWdHwTeardownTest, Teardown_DisableFailureKeepsStormOpen)
+    {
+        storm(kIdx);
+        _ut_dldr_disable_status = SAI_STATUS_FAILURE;
+
+        EXPECT_FALSE(m_orch->disableHwWatchdog(m_port));
+
+        EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+        EXPECT_TRUE(mapped(kIdx));
+        EXPECT_TRUE(mapped(kOtherIdx));
+        EXPECT_TRUE(stormed(kIdx));
+    }
+
+    TEST_F(PfcWdHwTeardownTest, Teardown_RecoveredStormIsNotInterrupted)
+    {
+        storm(kIdx);
+        recover(kIdx);
+
+        EXPECT_TRUE(m_orch->disableHwWatchdog(m_port));
+
+        EXPECT_TRUE(has(sf(1, PFC_WD_STORM_HISTORY_RESTORED)));
+        EXPECT_FALSE(has(sf(1, PFC_WD_STORM_HISTORY_INTERRUPTED)));
+    }
+
+    TEST_F(PfcWdHwTeardownTest, Teardown_NoStormWritesNoHistory)
+    {
+        EXPECT_TRUE(m_orch->disableHwWatchdog(m_port));
+
+        EXPECT_FALSE(has(PFC_WD_STORM_HISTORY_LAST_STORM));
+        EXPECT_FALSE(mapped(kIdx));
+    }
+
     // The software watchdog, driven through its storm/restore handler.
     class PfcWdSwHistoryTest : public PfcWdHistoryTest
     {
