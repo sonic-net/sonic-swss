@@ -314,7 +314,8 @@ private:
     VNetRequest request_;
     VNET_EXEC vnet_exec_;
 
-    // vrfmgrd keeps the kernel VNET netdev while VRF_OBJECT_TABLE|<vnet> exists
+    // vrfmgrd keeps the kernel VNET netdev while VRF_OBJECT_TABLE|vnet exists
+    // Only VNET_EXEC_VRF uses it as VNET_EXEC_BRIDGE is not implemented and is stub for now.
     Table m_stateVrfObjectTable;
 };
 

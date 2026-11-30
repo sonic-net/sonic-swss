@@ -356,7 +356,11 @@ void VrfMgr::doTask(Consumer &consumer)
                     m_stateVrfTable.del(vrfName);
                 }
 
-                /* VNETOrch removes the VNET only after all its routes are gone */
+                /*
+                 * VNETOrch removes the VNET only after all its routes are gone.
+                 * As inline with VRF implementation, a delete followed by a re-add
+                 * while routes are still present is not handled.
+                 */
                 if (isVrfObjExist(vrfName))
                 {
                     it++;
