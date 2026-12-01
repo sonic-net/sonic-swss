@@ -151,7 +151,7 @@ int main(int argc, char **argv)
             // assumes BGP and orchagent restart together, clearing old caches.
             // FPM-only reconnect/restart with a surviving orchagent is deferred:
             // immediate same-ID replay can coalesce DEL/SET into SET only.
-                    sync.resetFpmProtectionState(db);
+            sync.resetFpmProtectionState(db);
             pipeline.flush();
 
             cout << "Waiting for fpm-client connection..." << endl;

@@ -160,7 +160,14 @@ private:
     Table m_fdbStateTableRead, m_mclagStateRead, m_cfgVxlanMapRead;
 
     struct KernelL3Link { std::string name, kind; int master; };
-    struct KernelL3Pin { int ifindex, master; std::string port, stage; };
+    enum class KernelL3Stage { Peer, Local };
+    struct KernelL3Pin
+    {
+        int ifindex;
+        int master;
+        std::string port;
+        KernelL3Stage stage;
+    };
     std::unordered_map<int, KernelL3Link> m_kernelL3Links;
     std::unordered_map<std::string, KernelL3Pin> m_kernelL3Pins;
     // Current APP snapshot before our first queued warm SET for this key.

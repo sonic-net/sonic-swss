@@ -329,8 +329,8 @@ private:
     bool readFpmL2Row(const string &key, vector<swss::FieldValueTuple> &fields);
     bool canWriteFpmL2Object(uint32_t id, bool group);
     // Accepted binding identity survives interface removal and FPM reconnect.
-    map<int, string> m_evpnBackupNhgInterfaces;
-    map<string, int> m_evpnBackupNhgIndexes;
+    unordered_map<int, string> m_evpnBackupNhgInterfaces;
+    unordered_map<string, int> m_evpnBackupNhgIndexes;
     /* srv6 mySid table */
     ProducerStateTable m_srv6MySidTable; 
     /* srv6 sid list table */

@@ -725,7 +725,7 @@ void FdbSync::processStateFdbEntry(
         bool currentLocal = m_fdbStateTableRead.hget(pinKey, "port", currentPort) &&
             m_fdbStateTableRead.hget(pinKey, "type", currentType) &&
             currentType == "dynamic";
-        if (pin->second.stage == "local" && currentLocal &&
+        if (pin->second.stage == KernelL3Stage::Local && currentLocal &&
             currentPort == pin->second.port)
         {
             // Orch has acknowledged local dynamic ownership. A later control
@@ -734,7 +734,7 @@ void FdbSync::processStateFdbEntry(
             m_fdb_mac[pinKey] = {currentPort, FDB_TYPE_DYNAMIC};
             return;
         }
-        if (pin->second.stage == "peer" &&
+        if (pin->second.stage == KernelL3Stage::Peer &&
             (!currentLocal || currentPort == pin->second.port))
         {
             if (info.op_type == FDB_OPER_ADD) macUpdateCache(&info);
@@ -1538,8 +1538,8 @@ bool FdbSync::restoreKernelL3Owner(const string &key, const KernelL3Pin &pin)
 void FdbSync::publishKernelL3Pin(const string &key, const KernelL3Pin &pin)
 {
     vector<FieldValueTuple> fields{{"ifname", pin.port}, {"vni", "0"},
-        {"type", pin.stage == "peer" ? "static" : "dynamic"},
-        {"kernel_l3vni_sync", "true"}, {"l3vni_neigh_sync", pin.stage}};
+        {"type", pin.stage == KernelL3Stage::Peer ? "static" : "dynamic"},
+        {"kernel_l3vni_sync", "true"}, {"l3vni_neigh_sync", pin.stage == KernelL3Stage::Peer ? "peer" : "local"}};
     if (m_AppRestartAssist && m_AppRestartAssist->isWarmStartInProgress())
     {
         if (!m_kernelL3WarmBaseline.count(key))
@@ -1560,7 +1560,7 @@ void FdbSync::releaseKernelL3Pin(const string &key)
         // newer stage has replaced. Revalidate the current APP identity.
         string owner, stage, port, type, vni, remote;
         bool owned = m_fdbTableRead.hget(key, "kernel_l3vni_sync", owner) && owner == "true" &&
-            m_fdbTableRead.hget(key, "l3vni_neigh_sync", stage) && stage == pin->second.stage &&
+            m_fdbTableRead.hget(key, "l3vni_neigh_sync", stage) && stage == (pin->second.stage == KernelL3Stage::Peer ? "peer" : "local") &&
             m_fdbTableRead.hget(key, "ifname", port) && port == pin->second.port &&
             m_fdbTableRead.hget(key, "type", type) &&
             type == (stage == "peer" ? "static" : "dynamic") &&
@@ -1634,8 +1634,8 @@ bool FdbSync::handleKernelL3Pin(struct nlmsghdr *h, struct rtattr **tb)
     vector<FieldValueTuple> mclag;
     if (m_mclagStateRead.get(key, mclag) || m_fpmMacSync) return true;
     KernelL3Pin pin{nm->ndm_ifindex, master, m_kernelL3Links.at(nm->ndm_ifindex).name,
-                    (nm->ndm_state & NUD_NOARP) ? "peer" : "local"};
-    if (pin.stage == "peer")
+                    (nm->ndm_state & NUD_NOARP) ? KernelL3Stage::Peer : KernelL3Stage::Local};
+    if (pin.stage == KernelL3Stage::Peer)
     {
         if (nm->ndm_state & (NUD_PERMANENT | NUD_INCOMPLETE | NUD_FAILED)) return true;
         string statePort, stateType;

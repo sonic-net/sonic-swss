@@ -2586,7 +2586,9 @@ void RouteSync::resetFpmProtectionState(DBConnector& db)
             // ProducerStateTable DEL is staged until consumer POP. Remove the
             // exact owned hash too: replay must not see an old committed row.
             // The queued DEL still notifies SWSS to retire cached SAI objects.
-            m_fpmL2Rows.del(key); m_fpmL2Pending.del(key); m_fpmL2Ids.del(key);
+            m_fpmL2Rows.del(key);
+            m_fpmL2Pending.del(key);
+            m_fpmL2Ids.del(key);
         }
     }
     SWSS_LOG_NOTICE("Reset FPM protection bindings before session: %zu rows", stale.size());

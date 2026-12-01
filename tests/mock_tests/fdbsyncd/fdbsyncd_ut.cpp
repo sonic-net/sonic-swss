@@ -3523,7 +3523,7 @@ TEST_F(FdbSyncdEvpnMhTest,L3KernelOwnerDurableLocalReplayRequiresExactProvenance
     state.del(key);
     p=capturedKernelPin(true,11,NUD_REACHABLE);m_mockFdbSync.onMsgRaw(p);free(p);
     ASSERT_EQ(m_mockFdbSync.m_kernelL3Pins.count(key),1u);
-    EXPECT_EQ(m_mockFdbSync.m_kernelL3Pins.at(key).stage,"local");
+    EXPECT_EQ(m_mockFdbSync.m_kernelL3Pins.at(key).stage,FdbSync::KernelL3Stage::Local);
     state.set(key,{{"port","PortChannel31"},{"type","dynamic"}});
     m_mockFdbSync.processStateFdbEntry({key,"SET",{{"port","PortChannel32"},{"type","static"}}},false);
     EXPECT_FALSE(getFdbTable().get(key,fields));
