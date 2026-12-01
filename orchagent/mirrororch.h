@@ -213,6 +213,7 @@ private:
     bool isRemovingExport(const string& name) const;
     map<std::pair<sai_object_id_t, bool>, string> m_sampleOwners;
     using SamplePorts = map<sai_object_id_t, string>;
+    bool isSampledLag(const SampleBinding& binding, const MirrorEntry& session) const;
     bool bindsLagObject(const SampleBinding& binding, const MirrorEntry& session) const;
     bool isSampledLagMember(const SampleBinding& binding, const MirrorEntry& session) const;
     SamplePorts resolveSamplePorts(const string& alias, bool lagBind) const;

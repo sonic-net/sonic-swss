@@ -853,7 +853,7 @@ protected:
         gSwitchOrch->m_mirrorSessionSampleRateSupported = true;
         gSwitchOrch->m_mirrorSessionTruncationSupported = true;
         gSwitchOrch->m_lagIngressSampleMirrorSupported = true;
-        gSwitchOrch->m_lagEgressSampleMirrorSupported = false;
+        gSwitchOrch->m_lagEgressSampleMirrorSupported = true;
     }
     void PreTearDown() override
     {
@@ -986,12 +986,42 @@ TEST_F(HwsflowSessionTest, LagBindsTheLagObjectOnlyWhenCapable)
 
     g_lag_sets.clear();
     ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|tx", hwsflowFields()), task_success);
+    EXPECT_TRUE(lagSet(SAI_LAG_ATTR_EGRESS_SAMPLEPACKET_ENABLE));
+    EXPECT_TRUE(lagSet(SAI_LAG_ATTR_EGRESS_SAMPLE_MIRROR_SESSION_LIST));
+    EXPECT_EQ(sampleOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+
+    // LAG sampling in one direction blocks member port sampling in both, so a LAG
+    // that can sample in only one direction leaves the other direction unbound.
+    gSwitchOrch->m_portIngressSampleMirrorSupported = true;
+    gSwitchOrch->m_lagEgressSampleMirrorSupported = false;
+    remove("PortChannel9|rx");
+    remove("PortChannel9|tx");
+    g_lag_sets.clear();
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|rx", hwsflowFields()), task_success);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|tx", hwsflowFields()), task_success);
+    EXPECT_TRUE(lagSet(SAI_LAG_ATTR_INGRESS_SAMPLE_MIRROR_SESSION_LIST));
+    EXPECT_FALSE(lagSet(SAI_LAG_ATTR_EGRESS_SAMPLE_MIRROR_SESSION_LIST));
+    EXPECT_EQ(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(sampleOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+    EXPECT_TRUE(gMirrorOrch->m_sampleBindings.at("PortChannel9|tx").attachments.empty());
+    EXPECT_TRUE(gMirrorOrch->m_sampleRetries.empty());
+
+    // Without LAG sampling in either direction, the member ports are bound.
+    gSwitchOrch->m_lagIngressSampleMirrorSupported = false;
+    remove("PortChannel9|rx");
+    remove("PortChannel9|tx");
+    g_lag_sets.clear();
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|rx", hwsflowFields()), task_success);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|tx", hwsflowFields()), task_success);
     EXPECT_TRUE(g_lag_sets.empty());
+    EXPECT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
     EXPECT_NE(sampleOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
 
     // An ERSPAN session binds the member ports.
-    gSwitchOrch->m_portIngressSampleMirrorSupported = true;
+    gSwitchOrch->m_lagIngressSampleMirrorSupported = true;
+    gSwitchOrch->m_lagEgressSampleMirrorSupported = true;
     remove("PortChannel9|rx");
+    remove("PortChannel9|tx");
     g_lag_sets.clear();
     ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|rx", fields()), task_success);
     EXPECT_TRUE(g_lag_sets.empty());
@@ -1007,19 +1037,54 @@ TEST_F(HwsflowSessionTest, LagMemberStaysUnboundWhereTheLagIsSampled)
     ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", member));
     member.m_lag_member_id = 0x1b00;
     gPortsOrch->setPort(member.m_alias, member);
+    // LAG sampling in one direction is enough to block both directions on a member.
+    gSwitchOrch->m_lagEgressSampleMirrorSupported = false;
 
     ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", hwsflowFields()), task_success);
     EXPECT_EQ(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
     EXPECT_TRUE(gMirrorOrch->m_sampleRetries.empty());
 
-    // The tx direction has no LAG sampling here, so the member port is bound.
     ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|tx", hwsflowFields()), task_success);
-    EXPECT_NE(sampleOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(sampleOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+    EXPECT_TRUE(gMirrorOrch->m_sampleRetries.empty());
 
     member.m_lag_member_id = SAI_NULL_OBJECT_ID;
     gPortsOrch->setPort(member.m_alias, member);
     gMirrorOrch->syncSampleBindings();
     EXPECT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+    EXPECT_NE(sampleOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+}
+
+// A SAI can instead reject the LAG member create while the port samples; PortsOrch owns that path.
+TEST_F(HwsflowSessionTest, SampledPortJoiningASampledLagIsUnbound)
+{
+    auto& session = addSession();
+    session.status = true;
+    session.sessionId = 0x9000;
+    Port lag("PortChannel9", Port::LAG);
+    lag.m_lag_id = lagOid;
+    lag.m_members.insert("Ethernet0");
+    gPortsOrch->setPort(lag.m_alias, lag);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|rx", hwsflowFields()), task_success);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet4|rx", hwsflowFields()), task_success);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet4|tx", hwsflowFields()), task_success);
+    ASSERT_NE(sampleOn("Ethernet4"), SAI_NULL_OBJECT_ID);
+    ASSERT_NE(sampleOn("Ethernet4", false), SAI_NULL_OBJECT_ID);
+
+    Port member;
+    ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", member));
+    member.m_lag_member_id = 0x1b04;
+    gPortsOrch->setPort(member.m_alias, member);
+    lag.m_members.insert("Ethernet4");
+    gPortsOrch->setPort(lag.m_alias, lag);
+    gMirrorOrch->updateLagMember({lag, member, true});
+
+    EXPECT_EQ(sampleOn("Ethernet4"), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(sampleOn("Ethernet4", false), SAI_NULL_OBJECT_ID);
+    EXPECT_TRUE(gMirrorOrch->m_sampleRetries.empty());
+    const auto& lagBinding = gMirrorOrch->m_sampleBindings.at("PortChannel9|rx");
+    EXPECT_EQ(lagBinding.attachments.size(), 1u);
+    EXPECT_EQ(lagBinding.attachments.count(lagOid), 1u);
 }
 
 TEST_F(HwsflowSessionTest, SessionRejectedWithoutSaiCapabilityOrWithErspanFields)

@@ -1780,13 +1780,19 @@ bool MirrorOrch::clearSampleBinding(const string& key, SampleBinding& binding)
     return true;
 }
 
-// The SAI samples at the LAG if the LAG sample attributes are set_implemented.
-// Otherwise each LAG member port is bound.
-bool MirrorOrch::bindsLagObject(const SampleBinding& binding, const MirrorEntry& session) const
+// SAI forbids member port sampling, in either direction, while the LAG samples. So where the SAI can
+// sample at the LAG in either direction, an HWSFLOW binding on the LAG never falls back to the members.
+bool MirrorOrch::isSampledLag(const SampleBinding& binding, const MirrorEntry& session) const
 {
     Port source;
     return session.type == MIRROR_SESSION_HWSFLOW &&
            m_portsOrch->getPort(binding.port, source) && source.m_type == Port::LAG &&
+           (m_switchOrch->isLagIngressSampleMirrorSupported() || m_switchOrch->isLagEgressSampleMirrorSupported());
+}
+
+bool MirrorOrch::bindsLagObject(const SampleBinding& binding, const MirrorEntry& session) const
+{
+    return isSampledLag(binding, session) &&
            (binding.ingress ? m_switchOrch->isLagIngressSampleMirrorSupported() :
                               m_switchOrch->isLagEgressSampleMirrorSupported());
 }
@@ -1798,8 +1804,7 @@ bool MirrorOrch::isSampledLagMember(const SampleBinding& binding, const MirrorEn
     return session.type == MIRROR_SESSION_HWSFLOW &&
            m_portsOrch->getPort(binding.port, source) && source.m_type == Port::PHY &&
            source.m_lag_member_id != SAI_NULL_OBJECT_ID &&
-           (binding.ingress ? m_switchOrch->isLagIngressSampleMirrorSupported() :
-                              m_switchOrch->isLagEgressSampleMirrorSupported());
+           (m_switchOrch->isLagIngressSampleMirrorSupported() || m_switchOrch->isLagEgressSampleMirrorSupported());
 }
 
 MirrorOrch::SamplePorts MirrorOrch::resolveSamplePorts(const string& alias, bool lagBind) const
@@ -1932,7 +1937,8 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
     binding.lagMemberLogged = false;
 
     const bool lagBind = bindsLagObject(binding, session->second);
-    if ((!lagBind && binding.ingress && !m_switchOrch->isPortIngressSampleMirrorSupported()) ||
+    if ((!lagBind && isSampledLag(binding, session->second)) ||
+        (!lagBind && binding.ingress && !m_switchOrch->isPortIngressSampleMirrorSupported()) ||
         (!lagBind && !binding.ingress && !m_switchOrch->isPortEgressSampleMirrorSupported()) ||
         (binding.truncate && !m_switchOrch->isSamplepacketTruncationSupported()) ||
         (session->second.type == MIRROR_SESSION_HWSFLOW ? (binding.rate || binding.truncate) : !binding.rate))
