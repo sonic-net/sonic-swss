@@ -1431,6 +1431,10 @@ def test_l3vni_only_protection_shares_peer_without_an_l2vni(bpp, vrf_count):
     bpp.app_db.wait_for_deleted_entry('VXLAN_TUNNEL_MAP_TABLE', bpp.source_name+':bpp_map')
     poll(lambda: True if not bpp.asic.get_keys(TUNNEL) else None)
     vrfs = [('VrfBppL3Only'+str(i), str(200000+i)) for i in range(vrf_count)]
+
+    def protection_next_hops_removed():
+        return True if not bpp.asic.get_keys(NH) else None
+
     try:
         for vrf, vni in vrfs:
             bpp.config.create_entry('VRF', vrf, {'NULL': 'NULL'})
@@ -1466,7 +1470,7 @@ def test_l3vni_only_protection_shares_peer_without_an_l2vni(bpp, vrf_count):
         bpp.delete_app(BINDING, bpp.po)
         bpp.delete_app(OBJECTS, str(bpp.group_id))
         bpp.delete_app(OBJECTS, str(bpp.member_id))
-        poll(lambda: True if not bpp.asic.get_keys(NH) else None)
+        poll(protection_next_hops_removed)
         for vrf, _ in vrfs:
             bpp.delete_app('VXLAN_VRF_TABLE', bpp.source_name+':'+vrf)
             bpp.config.delete_entry('VRF', vrf)

@@ -8,7 +8,6 @@ there are no new production hooks and no direct writes to STATE_DB/ASIC_DB.
 import base64
 import hashlib
 import json
-import ipaddress
 import os
 import re
 from pathlib import Path

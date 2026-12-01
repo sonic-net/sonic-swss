@@ -5,8 +5,7 @@ import runpy
 import resource
 import sys
 import tempfile
-import unittest
-from unittest import mock
+import unittest.mock
 
 
 RUNNER = Path(__file__).resolve().parents[2] / "run-gtest-suite.py"
@@ -32,7 +31,7 @@ class GtestResultReportingTest(unittest.TestCase):
             limits = resource.getrlimit(resource.RLIMIT_NOFILE)
             try:
                 os.chdir(root)
-                with mock.patch.object(sys, "argv", arguments), self.assertRaises(SystemExit) as result:
+                with unittest.mock.patch.object(sys, "argv", arguments), self.assertRaises(SystemExit) as result:
                     runpy.run_path(str(RUNNER), run_name="__main__")
                 self.assertEqual(result.exception.code, returncode)
                 return (root/"run.trs").read_text().splitlines()

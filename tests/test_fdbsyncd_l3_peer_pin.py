@@ -107,13 +107,17 @@ def peer_pin_portchannel(dvs):
     run(dvs, ["config", "vlan", "add", "3101"])
     run(dvs, ["config", "vlan", "member", "add", "3101", PORTCHANNEL])
     wait_for_result(lambda: (dvs.runcmd(["test", "-e", "/sys/class/net/" + PORTCHANNEL + "/master"])[0] == 0, None))
+
+    def peer_pin_removed():
+        return not hardware_entry(dvs), None
+
     try:
         yield dvs
     finally:
         # The kernel entry may already have been withdrawn by the test.
         dvs.runcmd(["bridge", "fdb", "del", MAC, "dev", PORTCHANNEL, "master", "vlan", "3101"])
         run(dvs, ["config", "vlan", "member", "del", "3101", PORTCHANNEL])
-        wait_for_result(lambda: (not hardware_entry(dvs), None))
+        wait_for_result(peer_pin_removed)
         # Standard DVS table deletion avoids the host-only ndppd Docker hook.
         config.delete_entry("VLAN", VLAN)
         run(dvs, ["config", "portchannel", "member", "del", PORTCHANNEL, "Ethernet0"])
