@@ -501,3 +501,35 @@ def test_reused_wire_ids_with_new_identity_activate_only_after_marker(bpp,bpp_fp
         bpp.app_db.wait_for_deleted_entry(OBJECTS,member)
         assert member_key(bpp,'10.10.10.3')!=member
     finally: replacement.close()
+
+
+def test_replay_same_esi_replaces_member_identity_without_rebuilding_group(bpp,bpp_fpm):
+    bpp.policy(); install(bpp,bpp_fpm); bpp.path('PRIMARY')
+    group=group_key(bpp); member=member_key(bpp)
+    oid=bpp.asic.get_entry(BP,bpp.bridge_oid())[GROUP_ATTR]
+    old_hops={key for key in bpp.asic.get_keys(NH)
+              if bpp.asic.get_entry(NH,key).get('SAI_NEXT_HOP_ATTR_IP')==bpp.ip}
+    assert old_hops
+    bpp.link(False); bpp.path('PROTECTION'); bpp_fpm.disconnect()
+    replacement=FpmSession(bpp,initial_replay=False)
+    try:
+        wire_group=0x8ffffffd
+        replacement.send(binding_frame(replacement.ifindex(),wire_group))
+        # Reusing the wire Member ID must not reuse its former VTEP identity.
+        replacement.send(group_frame(wire_group,[(bpp.member_id,'10.10.10.3',bpp.mac)],
+                                     esi=group_esi(bpp.group_id)))
+        replacement.barrier()
+        exact(bpp,BINDING,bpp.po,{'nexthop_group':group})
+        exact(bpp,OBJECTS,member,member_row(bpp.ip))
+        assert bpp.asic.get_entry(BP,bpp.bridge_oid())[GROUP_ATTR]==oid
+        replacement.finish()
+        new_member=member_key(bpp,'10.10.10.3'); assert new_member!=member
+        assert group_key(bpp)==group
+        exact(bpp,OBJECTS,group,group_row(bpp.group_id,[new_member]))
+        bpp.path('PROTECTION')
+        assert bpp.asic.get_entry(BP,bpp.bridge_oid())[GROUP_ATTR]==oid
+        bpp.app_db.wait_for_deleted_entry(OBJECTS,member)
+        for hop in old_hops: bpp.asic.wait_for_deleted_entry(NH,hop)
+        poll(lambda: True if any(bpp.asic.get_entry(NH,key).get('SAI_NEXT_HOP_ATTR_IP')=='10.10.10.3'
+                                for key in bpp.asic.get_keys(NH)) else None)
+    finally: replacement.close()
