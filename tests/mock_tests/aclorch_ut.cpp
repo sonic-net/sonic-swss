@@ -1608,6 +1608,81 @@ namespace aclorch_test
         }
     }
 
+    TEST_F(AclDscpActionTest, SetTrafficClass)
+    {
+        auto orch = createAclOrch();
+        for (const auto &stage : { STAGE_INGRESS, STAGE_EGRESS })
+        {
+            ASSERT_NO_FATAL_FAILURE(createTable(*orch, MATCH_SRC_IP,
+                string(ACTION_DSCP) + "," + ACTION_TC + "," + ACTION_PACKET_ACTION, stage));
+            swss::Table capabilities(m_state_db.get(), STATE_ACL_STAGE_CAPABILITY_TABLE_NAME);
+            string supportedActions;
+            ASSERT_TRUE(capabilities.hget(stage, "action_list", supportedActions));
+            EXPECT_NE(supportedActions.find(ACTION_TC), string::npos);
+            for (const auto &tc : { "0", "5", "255" })
+            {
+                for (const auto rewrite : { false, true })
+                {
+                    SCOPED_TRACE(string(stage) + " TC=" + tc + (rewrite ? " with DSCP" : " alone"));
+                    vector<FieldValueTuple> fields = {
+                        { MATCH_SRC_IP, "192.0.2.1/32" }, { ACTION_TC, tc }
+                    };
+                    if (rewrite)
+                    {
+                        fields.emplace_back(ACTION_DSCP, "46");
+                        fields.emplace_back(ACTION_PACKET_ACTION, PACKET_ACTION_FORWARD);
+                    }
+                    orch->doAclRuleTask({
+                        { tableName + "|" + ruleName, SET_COMMAND, fields }
+                    });
+                    const auto rule = orch->getAclRule(tableName, ruleName);
+                    ASSERT_TRUE(rule);
+                    EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_ACTION_SET_TC), tc);
+                    if (rewrite)
+                    {
+                        EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP), "46");
+                        EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_ACTION_PACKET_ACTION),
+                            "SAI_PACKET_ACTION_FORWARD");
+                    }
+                    else
+                    {
+                        EXPECT_EQ(Portal::AclRuleInternal::getActions(rule).count(
+                            SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP), 0U);
+                    }
+                    orch->doAclRuleTask({ { tableName + "|" + ruleName, DEL_COMMAND, {} } });
+                }
+            }
+            orch->doAclTableTask({ { tableName, DEL_COMMAND, {} } });
+            orch->doAclTableTypeTask({ { tableType, DEL_COMMAND, {} } });
+        }
+    }
+
+    TEST_F(AclDscpActionTest, InvalidTrafficClass)
+    {
+        auto orch = createAclOrch();
+        ASSERT_NO_FATAL_FAILURE(createTable(*orch, MATCH_SRC_IP, ACTION_TC));
+        for (const auto &tc : { "256", "-1", "invalid", "1.5", "", "4294967296" })
+        {
+            SCOPED_TRACE(tc);
+            orch->doAclRuleTask({
+                { tableName + "|" + ruleName, SET_COMMAND,
+                  { { MATCH_SRC_IP, "192.0.2.1/32" }, { ACTION_TC, tc } } }
+            });
+            EXPECT_FALSE(orch->getAclRule(tableName, ruleName));
+        }
+    }
+
+    TEST_F(AclDscpActionTest, TableTypeWithoutTrafficClass)
+    {
+        auto orch = createAclOrch();
+        ASSERT_NO_FATAL_FAILURE(createTable(*orch));
+        orch->doAclRuleTask({
+            { tableName + "|" + ruleName, SET_COMMAND,
+              { { MATCH_SRC_IP, "192.0.2.1/32" }, { ACTION_DSCP, "46" }, { ACTION_TC, "5" } } }
+        });
+        EXPECT_FALSE(orch->getAclRule(tableName, ruleName));
+    }
+
     TEST_F(AclDscpActionTest, InvalidValue)
     {
         auto orch = createAclOrch();
@@ -1647,8 +1722,11 @@ namespace aclorch_test
                     if (attrs[i].id == SAI_SWITCH_ATTR_ACL_STAGE_EGRESS)
                     {
                         auto &actions = attrs[i].value.aclcapability.action_list;
-                        const auto end = remove(actions.list, actions.list + actions.count,
-                            SAI_ACL_ACTION_TYPE_SET_DSCP);
+                        const auto end = remove_if(actions.list, actions.list + actions.count,
+                            [](int32_t action) {
+                                return action == SAI_ACL_ACTION_TYPE_SET_DSCP ||
+                                    action == SAI_ACL_ACTION_TYPE_SET_TC;
+                            });
                         actions.count = static_cast<uint32_t>(end - actions.list);
                     }
                 }
@@ -1657,20 +1735,25 @@ namespace aclorch_test
         });
         auto orch = createAclOrch();
         ASSERT_FALSE(orch->m_aclOrch->isAclActionSupported(ACL_STAGE_EGRESS, SAI_ACL_ACTION_TYPE_SET_DSCP));
-        orch->doAclTableTypeTask({
-            { tableType, SET_COMMAND,
-              { { ACL_TABLE_TYPE_MATCHES, MATCH_SRC_IP },
-                { ACL_TABLE_TYPE_ACTIONS, ACTION_DSCP },
-                { ACL_TABLE_TYPE_BPOINT_TYPES, BIND_POINT_TYPE_PORT } } }
-        });
-        ASSERT_TRUE(orch->getAclTableType(tableType));
-        orch->doAclTableTask({
-            { tableName, SET_COMMAND,
-              { { ACL_TABLE_TYPE, tableType },
-                { ACL_TABLE_STAGE, STAGE_EGRESS },
-                { ACL_TABLE_PORTS, "1,2" } } }
-        });
-        EXPECT_FALSE(orch->getAclTable(tableName));
+        ASSERT_FALSE(orch->m_aclOrch->isAclActionSupported(ACL_STAGE_EGRESS, SAI_ACL_ACTION_TYPE_SET_TC));
+        for (const auto &action : { ACTION_DSCP, ACTION_TC })
+        {
+            orch->doAclTableTypeTask({
+                { tableType, SET_COMMAND,
+                  { { ACL_TABLE_TYPE_MATCHES, MATCH_SRC_IP },
+                    { ACL_TABLE_TYPE_ACTIONS, action },
+                    { ACL_TABLE_TYPE_BPOINT_TYPES, BIND_POINT_TYPE_PORT } } }
+            });
+            ASSERT_TRUE(orch->getAclTableType(tableType));
+            orch->doAclTableTask({
+                { tableName, SET_COMMAND,
+                  { { ACL_TABLE_TYPE, tableType },
+                    { ACL_TABLE_STAGE, STAGE_EGRESS },
+                    { ACL_TABLE_PORTS, "1,2" } } }
+            });
+            EXPECT_FALSE(orch->getAclTable(tableName));
+            orch->doAclTableTypeTask({ { tableType, DEL_COMMAND, {} } });
+        }
     }
 
     TEST_F(AclDscpActionTest, WithoutMetadataSupport)

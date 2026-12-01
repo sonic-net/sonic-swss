@@ -117,7 +117,8 @@ static acl_rule_attr_lookup_t aclL3ActionLookup =
     { ACTION_REDIRECT_ACTION,                  SAI_ACL_ENTRY_ATTR_ACTION_REDIRECT },
     { ACTION_DO_NOT_NAT_ACTION,                SAI_ACL_ENTRY_ATTR_ACTION_NO_NAT },
     { ACTION_DISABLE_TRIM,                     SAI_ACL_ENTRY_ATTR_ACTION_PACKET_TRIM_DISABLE },
-    { ACTION_POLICER_ACTION,                   SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER }
+    { ACTION_POLICER_ACTION,                   SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER },
+    { ACTION_TC,                               SAI_ACL_ENTRY_ATTR_ACTION_SET_TC }
 };
 
 static acl_rule_attr_lookup_t aclInnerActionLookup =
@@ -2267,19 +2268,21 @@ bool AclRulePacket::validateAddAction(string attr_name, string _attr_value)
         }
         actionData.parameter.oid = param_id;
     }
-    else if (attr_name == ACTION_DSCP)
+    else if (attr_name == ACTION_DSCP || attr_name == ACTION_TC)
     {
         try
         {
-            actionData.parameter.u8 = to_uint<uint8_t>(attr_value, 0, 0x3F);
+            actionData.parameter.u8 = to_uint<uint8_t>(attr_value, 0,
+                attr_name == ACTION_DSCP ? 0x3F : 0xFF);
         }
         catch (const exception &e)
         {
-            SWSS_LOG_ERROR("Invalid DSCP action value '%s': %s", attr_value.c_str(), e.what());
+            SWSS_LOG_ERROR("Invalid %s value '%s': %s", attr_name.c_str(), attr_value.c_str(), e.what());
             return false;
         }
         actionData.enable = true;
-        return setAction(SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP, actionData);
+        return setAction(attr_name == ACTION_DSCP ?
+            SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP : SAI_ACL_ENTRY_ATTR_ACTION_SET_TC, actionData);
     }
     // SET_POLICER attaches a policer (by name -> OID) to the ACL entry.
     else if (attr_name == ACTION_POLICER_ACTION)
@@ -2421,7 +2424,8 @@ bool AclRulePacket::validate()
     for (const auto& action : m_actions)
     {
         if (action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER &&
-            action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP)
+            action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP &&
+            action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_TC)
         {
             nonModifierActions++;
         }

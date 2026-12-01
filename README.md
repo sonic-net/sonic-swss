@@ -86,6 +86,16 @@ of `PACKET_ACTION`. The action rewrites the DSCP field directly at the table's
 ingress or egress stage; it does not allocate metadata or create an additional
 egress table. The ASIC/SAI must support `SET_DSCP` at the selected stage.
 
+DSCP rewriting alone does not reclassify the packet's internal traffic class.
+To select the queue associated with the rewritten DSCP, also declare `TC_ACTION`
+in the custom table type and set it on the rule to the corresponding traffic
+class from the ingress port's effective `DSCP_TO_TC_MAP`. The egress port's
+`TC_TO_QUEUE_MAP` then determines the queue. `TC_ACTION` accepts values from `0`
+to `255`, may be used independently or with `DSCP_ACTION` and `PACKET_ACTION`,
+and requires SAI `SET_TC` support at the selected stage. Usable traffic classes
+and whether a stage can affect queue selection are platform-dependent. SWSS
+does not infer `TC_ACTION` or update it automatically when QoS maps change.
+
 For example, the following CONFIG_DB entries classify IPv4 packets by destination
 and rewrite their DSCP to 46 at ingress:
 
