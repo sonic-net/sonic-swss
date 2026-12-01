@@ -144,15 +144,8 @@ int main(int argc, char **argv)
              */
             pipeline.flush();
 
-            // Protection restarts cold even while ordinary routes reconcile
-            // warmly. Publish withdrawals before accepting replay; this does
-            // not wait for orchagent consumption or physical SAI retirement.
-            // Caveat: recovery currently
-            // assumes BGP and orchagent restart together, clearing old caches.
-            // FPM-only reconnect/restart with a surviving orchagent is deferred:
-            // immediate same-ID replay can coalesce DEL/SET into SET only.
-            sync.resetFpmProtectionState(db);
-            pipeline.flush();
+            // FpmLink starts an isolated protection replay. Committed objects
+            // remain attached until its complete REPLAY_DONE snapshot arrives.
 
             cout << "Waiting for fpm-client connection..." << endl;
             fpm.accept();

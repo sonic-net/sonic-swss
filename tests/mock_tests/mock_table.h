@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 #include "table.h"
 
@@ -15,4 +16,6 @@ namespace testing_db
     std::size_t getProducerSetCount(const std::string &tableName);
     std::size_t getProducerDelCount(const std::string &tableName);
     std::size_t getTableGetKeysCount(const std::string &tableName);
+    std::vector<std::string> getProducerSetKeys(const std::string &tableName);
+    std::vector<std::string> getProducerDelKeys(const std::string &tableName);
 }

@@ -62,6 +62,7 @@ protected:
     Table objects{&app, APP_L2_NEXTHOP_GROUP_TABLE_NAME};
     using Rows = std::map<std::string, std::vector<FieldValueTuple>>;
     Rows legacy;
+    std::string publishedMember, publishedGroup;
     const uint32_t fpmMember = 0x40001001u, fpmGroup = 0x80001001u;
     void SetUp() override
     {
@@ -148,15 +149,37 @@ protected:
         binding.header.nlmsg_type = RTM_FPM_ADD_EVPN_ES_BACKUP_NHG;
         binding.header.nlmsg_len = NLMSG_LENGTH(sizeof(binding.body));
         binding.body = {40, fpmGroup}; fpm->onMsgRaw(&binding.header); pipeline.flush();
+        finish();
+        std::vector<std::string> keys;
+        objects.getKeys(keys);
+        for (const auto &key : keys)
+        {
+            std::string type, address, esi;
+            if (objects.hget(key, "type", type) && type == "l3" &&
+                objects.hget(key, "remote_vtep", address) && address == "10.0.0.3")
+                publishedMember = key;
+            if (objects.hget(key, "esi", esi) && esi == "00:00:00:00:00:00:00:00:00:00")
+                publishedGroup = key;
+        }
+        ASSERT_FALSE(publishedMember.empty()); ASSERT_FALSE(publishedGroup.empty());
         std::vector<FieldValueTuple> row;
-        ASSERT_TRUE(objects.get(std::to_string(fpmMember), row));
-        EXPECT_EQ(row, (std::vector<FieldValueTuple>{{"remote_vtep","10.0.0.3"},{"type","l3"},{"router_mac","02:00:00:00:00:03"}}));
-        ASSERT_TRUE(objects.get(std::to_string(fpmGroup), row));
-        EXPECT_EQ(row, (std::vector<FieldValueTuple>{{"nexthop_group",std::to_string(fpmMember)}}));
+        ASSERT_TRUE(objects.get(publishedMember, row));
+        EXPECT_EQ(fvsGetValue(row, "family", true).get(), "AF_INET");
+        EXPECT_EQ(fvsGetValue(row, "router_mac", true).get(), "02:00:00:00:00:03");
+        ASSERT_TRUE(objects.get(publishedGroup, row));
+        EXPECT_EQ(fvsGetValue(row, "nexthop_group", true).get(), publishedMember);
         Table ids{&app, FPM_PROTECTION_ID_TABLE};
-        EXPECT_TRUE(hasFpmProtectionId(ids, std::to_string(fpmMember)));
-        EXPECT_TRUE(hasFpmProtectionId(ids, std::to_string(fpmGroup)));
+        EXPECT_TRUE(hasFpmProtectionId(ids, publishedMember));
+        EXPECT_TRUE(hasFpmProtectionId(ids, publishedGroup));
     }
+    void finish()
+    {
+        nlmsghdr marker{};
+        marker.nlmsg_type = RTM_FPM_EVPN_MH_REPLAY_DONE;
+        marker.nlmsg_len = NLMSG_LENGTH(0);
+        fpm->onMsgRaw(&marker); pipeline.flush();
+    }
+
     void preserved()
     {
         for (const auto &expected : legacy)
@@ -169,8 +192,8 @@ protected:
     void flushed()
     {
         std::vector<FieldValueTuple> row;
-        EXPECT_FALSE(objects.get(std::to_string(fpmMember), row));
-        EXPECT_FALSE(objects.get(std::to_string(fpmGroup), row));
+        EXPECT_FALSE(objects.get(publishedMember, row));
+        EXPECT_FALSE(objects.get(publishedGroup, row));
         Table bindings{&app, "EVPN_ES_BACKUP_NHG_TABLE"};
         EXPECT_FALSE(bindings.get("PortChannel0", row));
         preserved();
@@ -178,15 +201,15 @@ protected:
 };
 }
 
-TEST_F(FpmFdbOwnershipTest, ReconnectResetPreservesActualKernelMembersGroupsAndCache)
+TEST_F(FpmFdbOwnershipTest, ReplaySweepPreservesActualKernelMembersGroupsAndCache)
 {
     seedLegacy(); seedFpm();
     fpm->onFpmDisconnected();
     preserved();
     testing_db::resetOperationCounters();
-    fpm->resetFpmProtectionState(app); pipeline.flush(); flushed();
+    fpm->beginFpmProtectionReplay(); pipeline.flush(); preserved(); finish(); flushed();
     EXPECT_EQ(testing_db::getProducerDelCount(APP_L2_NEXTHOP_GROUP_TABLE_NAME), 2u);
-    fpm->resetFpmProtectionState(app); pipeline.flush(); flushed();
+    fpm->beginFpmProtectionReplay(); pipeline.flush(); preserved(); finish(); flushed();
     EXPECT_EQ(testing_db::getProducerDelCount(APP_L2_NEXTHOP_GROUP_TABLE_NAME), 2u);
     // fdbsyncd's own cache and downstream member/group maintenance still work.
     kernelDelete(100);
@@ -198,23 +221,26 @@ TEST_F(FpmFdbOwnershipTest, ReconnectResetPreservesActualKernelMembersGroupsAndC
     EXPECT_TRUE(objects.get("2147483649", row));
 }
 
-TEST_F(FpmFdbOwnershipTest, FirstAcceptAfterRestartPreservesLegacyAndRejectsFpmCollisions)
+TEST_F(FpmFdbOwnershipTest, RestartReconcilesProtectionWithoutTouchingLegacyIds)
 {
     seedLegacy(); seedFpm();
     // Recreate only FPM: cleanup must consult persisted provenance, not caches.
     fpm = std::make_unique<OwnershipRouteSync>(&pipeline);
     testing_db::resetOperationCounters();
-    fpm->resetFpmProtectionState(app); pipeline.flush(); flushed();
+    fpm->beginFpmProtectionReplay(); pipeline.flush(); preserved(); finish(); flushed();
     EXPECT_EQ(testing_db::getProducerDelCount(APP_L2_NEXTHOP_GROUP_TABLE_NAME), 2u);
     for (const auto &row : legacy)
     {
         auto id = static_cast<uint32_t>(std::stoul(row.first));
         member(id); member(id, true); group(id); group(id, true);
         preserved();
+        Table ids{&app, FPM_PROTECTION_ID_TABLE};
+        EXPECT_FALSE(hasFpmProtectionId(ids, row.first));
     }
-    // No collision may register a legacy row, delete it or queue a later reset DEL.
-    EXPECT_EQ(testing_db::getProducerDelCount(APP_L2_NEXTHOP_GROUP_TABLE_NAME), 2u);
-    fpm->resetFpmProtectionState(app); pipeline.flush(); preserved();
-    EXPECT_EQ(testing_db::getProducerDelCount(APP_L2_NEXTHOP_GROUP_TABLE_NAME), 2u);
-    seedFpm(); fpm->resetFpmProtectionState(app); pipeline.flush(); flushed();
+    // A valid protection wire ID can equal a legacy DB key: translation uses
+    // another SONiC slot rather than claiming or withdrawing the legacy row.
+    for (const auto &key : testing_db::getProducerDelKeys(APP_L2_NEXTHOP_GROUP_TABLE_NAME))
+        EXPECT_EQ(legacy.count(key), 0u);
+    fpm->beginFpmProtectionReplay(); finish(); preserved();
+    seedFpm(); fpm->beginFpmProtectionReplay(); pipeline.flush(); preserved(); finish(); flushed();
 }

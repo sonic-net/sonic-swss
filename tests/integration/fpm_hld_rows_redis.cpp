@@ -62,44 +62,51 @@ int main(int argc, char **argv)
     objects.set("201", {{"nexthop_group", "200"}});
     const auto kernelMember = read(objects, "200"), kernelGroup = read(objects, "201");
     auto sync = std::make_unique<RouteSync>(&pipeline);
+    auto finish = [&] {
+        nlmsghdr marker{}; marker.nlmsg_type=RTM_FPM_EVPN_MH_REPLAY_DONE;
+        marker.nlmsg_len=NLMSG_LENGTH(0); sync->onMsgRaw(&marker); pipeline.flush();
+    };
+    sync->beginFpmProtectionReplay();
     member(*sync, pipeline, 0x40001001u); group(*sync, pipeline, 0x80001001u, 0x40001001u);
-    group(*sync, pipeline, 0x8fffffffu, 0x40001002u); // Full snapshot supplies the Member.
-    group(*sync, pipeline, 0x80001002u); // Empty: no Members to infer type from.
-    assert(read(pending, "1073745921").at("type") == "l3");
-    group(*sync, pipeline, 0x40001001u); // Wrong-kind SET before consumer POP.
-    assert(read(pending, "1073745921").at("type") == "l3");
+    std::vector<FieldValueTuple> fields;
+    assert(!pending.get("1073741825", fields)); // No Redis SET before marker.
+    finish();
+    assert(read(pending, "1073741825").at("family") == "AF_INET");
     drain();
-    assert((read(objects, "1073745921") == std::map<std::string,std::string>{
-        {"type", "l3"}, {"remote_vtep", "10.0.0.3"}, {"router_mac", "02:00:00:00:00:03"}}));
-    assert((read(objects, "2147487745") == std::map<std::string,std::string>{{"nexthop_group", "1073745921"}}));
-    for (const auto *id : {"1073745921", "1073745922", "2147487745", "2415919103", "2147487746"})
-        assert(hasFpmProtectionId(ids, id));
-    // Exact-key collision rejection never registers a kernel key.
-    member(*sync, pipeline, 200); group(*sync, pipeline, 201);
-    assert(read(objects, "200") == kernelMember && read(objects, "201") == kernelGroup);
-    assert(!hasFpmProtectionId(ids, "200") && !hasFpmProtectionId(ids, "201"));
+    const auto peer=read(objects, "1073741825"), peers=read(objects, "2147483649");
+    assert((peer == std::map<std::string,std::string>{
+        {"type", "l3"}, {"family", "AF_INET"}, {"remote_vtep", "10.0.0.3"}, {"router_mac", "02:00:00:00:00:03"}}));
+    assert(peers.at("nexthop_group") == "1073741825");
+    assert(peers.at("esi") == "00:00:00:00:00:00:00:00:00:00");
+    assert(hasFpmProtectionId(ids, "1073741825") && hasFpmProtectionId(ids, "2147483649"));
+    // Actual process restart reconstructs identity from public rows, not index.
+    ids.del("1073741825"); ids.del("2147483649");
+    sync.reset(); sync = std::make_unique<RouteSync>(&pipeline); sync->beginFpmProtectionReplay();
+    member(*sync, pipeline, 0x4000ffffu); group(*sync, pipeline, 0x8000ffffu, 0x4000ffffu);
+    assert(read(objects,"1073741825")==peer && read(objects,"2147483649")==peers);
+    assert(!pending.get("1073741825",fields));
+    finish(); drain();
+    assert(read(objects,"1073741825")==peer && read(objects,"2147483649")==peers);
+    // Incomplete snapshot is discarded, even after parsing valid new objects.
+    sync->beginFpmProtectionReplay(); member(*sync,pipeline,0x40001234u);
+    sync->onFpmDisconnected(); drain();
+    assert(read(objects,"2147483649")==peers);
+    // Preserve unrelated committed and queued kernel rows through empty replay.
     ProducerStateTable kernelPending{&pipeline, APP_L2_NEXTHOP_GROUP_TABLE_NAME, true};
     kernelPending.set("300", {{"remote_vtep", "10.0.0.8"}});
     kernelPending.set("301", {{"nexthop_group", "300"}}); pipeline.flush();
-    member(*sync, pipeline, 300); group(*sync, pipeline, 301);
-    assert((read(pending, "300") == std::map<std::string,std::string>{{"remote_vtep", "10.0.0.8"}}));
-    assert(!hasFpmProtectionId(ids, "300") && !hasFpmProtectionId(ids, "301"));
-    group(*sync, pipeline, 0x80001003u); // Owned pending SET at process crash.
-    ids.set("1234", {{"NULL","NULL"}}); // Crash after indexing, before SET.
+    sync->beginFpmProtectionReplay();
+    assert(read(objects,"2147483649")==peers);
+    finish();
+    assert(!objects.get("1073741825",fields) && !pending.get("1073741825",fields));
+    assert(!objects.get("2147483649",fields) && !pending.get("2147483649",fields));
+    drain(); // Queued SET cannot resurrect retired objects after POP.
+    assert(!objects.get("1073741825",fields) && !objects.get("2147483649",fields));
+    assert(read(objects,"200")==kernelMember && read(objects,"201")==kernelGroup);
+    assert(read(objects,"300").at("remote_vtep")=="10.0.0.8");
+    assert(read(objects,"301").at("nexthop_group")=="300");
     sync.reset(); sync = std::make_unique<RouteSync>(&pipeline);
-    sync->resetFpmProtectionState(db); pipeline.flush();
-    std::vector<FieldValueTuple> fields;
-    for (const auto *id : {"1073745921", "1073745922", "2147487745", "2415919103", "2147487746", "2147487747", "1234"})
-    {
-        assert(!objects.get(id, fields)); assert(!pending.get(id, fields)); assert(!ids.get(id, fields));
-    }
-    assert(read(objects, "200") == kernelMember && read(objects, "201") == kernelGroup);
-    drain(); // Own DELs cannot resurrect SETs; kernel pending data still applies.
-    assert((read(objects, "300") == std::map<std::string,std::string>{{"remote_vtep", "10.0.0.8"}}));
-    assert((read(objects, "301") == std::map<std::string,std::string>{{"nexthop_group", "300"}}));
-    group(*sync, pipeline, 0x80001001u, 0x40001001u); drain(); // Same-ID replay succeeds.
-    assert(read(objects, "2147487745").at("nexthop_group") == "1073745921");
-    sync->resetFpmProtectionState(db); pipeline.flush();
-    std::vector<std::string> keys; ids.getKeys(keys); assert(keys.empty());
-    std::cout << "Native Redis HLD rows / accepted-ID restart cleanup PASS\n";
+    member(*sync,pipeline,0x40001001u); group(*sync,pipeline,0x80001001u,0x40001001u); drain();
+    assert(read(objects,"2147483650").at("nexthop_group")=="1073741826");
+    std::cout << "Native Redis staged replay / stable identity / kernel ownership PASS\n";
 }

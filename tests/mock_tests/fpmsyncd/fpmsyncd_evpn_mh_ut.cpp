@@ -27,6 +27,7 @@
 #include <fstream>
 #include "mock_table.h"
 #include "lib/fpm_protection_ids.h"
+#include "logger.h"
 
 #define private public
 #include "fpmsyncd/routesync.h"
@@ -42,6 +43,52 @@ extern bool getMockWarmStartHelperRefreshEntry(const std::string &tableName,
                                                swss::KeyOpFieldsValuesTuple &kfv);
 extern size_t getMockWarmStartHelperRefreshMapSize(const std::string &tableName);
 
+namespace {
+uint32_t bppGroupId(uint32_t value)
+{
+    return (value & NHG_ID_VALUE_MASK) | (uint32_t(FPM_NHG_TYPE_L3_BPP) << NHG_ID_TYPE_POS);
+}
+l2_nhg_member_msg bppWireMember(uint32_t id = 0x40000007u, const char *ip = "10.0.0.2")
+{
+    l2_nhg_member_msg member{};
+    member.l2nm_nh_id = id; member.l2nm_type = 1;
+    member.l2nm_family = strchr(ip, ':') ? AF_INET6 : AF_INET;
+    inet_pton(member.l2nm_family, ip, &member.l2nm_remote_vtep);
+    member.l2nm_router_mac[0] = 2; member.l2nm_router_mac[5] = 3;
+    return member;
+}
+// Byte access is for serialization; header access retains the allocation's
+// native alignment on strict-alignment targets such as ARMHF.
+class NetlinkMessage
+{
+    std::vector<nlmsghdr> storage;
+public:
+    explicit NetlinkMessage(size_t bytes) : storage((bytes + sizeof(nlmsghdr) - 1) / sizeof(nlmsghdr)) {}
+    unsigned char *data() { return reinterpret_cast<unsigned char *>(storage.data()); }
+    nlmsghdr *header() { return storage.data(); }
+};
+NetlinkMessage bppWireGroup(uint32_t id,
+        const std::vector<l2_nhg_member_msg> &members, bool deleting = false)
+{
+    l2_nhg_group_msg body{};
+    body.l2ng_nhg_id = id; body.l2ng_count = static_cast<uint32_t>(members.size());
+    for (size_t i = 0; i < L2_NHG_ESI_LEN; ++i) body.l2ng_esi[i] = static_cast<uint8_t>(i);
+    // Independent test Groups represent independent ESIs. Tests for a changed
+    // wire ID explicitly copy the old ESI into the replacement frame.
+    for (size_t i = 0; i < sizeof(id); ++i)
+        body.l2ng_esi[L2_NHG_ESI_LEN - 1 - i] = static_cast<uint8_t>(id >> (i * 8));
+    nlmsghdr header{};
+    header.nlmsg_type = deleting ? RTM_FPM_DEL_L2_NEXTHOP_GROUP : RTM_FPM_ADD_L2_NEXTHOP_GROUP;
+    header.nlmsg_len = static_cast<uint32_t>(NLMSG_LENGTH(sizeof(body) + members.size() * sizeof(l2_nhg_member_msg)));
+    NetlinkMessage bytes(NLMSG_ALIGN(header.nlmsg_len));
+    memcpy(bytes.data(), &header, sizeof(header));
+    memcpy(bytes.data() + NLMSG_HDRLEN, &body, sizeof(body));
+    if (!members.empty()) memcpy(bytes.data() + NLMSG_HDRLEN + sizeof(body), members.data(), members.size() * sizeof(l2_nhg_member_msg));
+    return bytes;
+}
+}
+
+
 /**
  * @brief Test fixture for EVPN Multihoming fpmsyncd tests
  */
@@ -50,6 +97,7 @@ class FpmsyncdEvpnMhTest : public ::testing::Test
 public:
     void SetUp() override
     {
+        testing_db::reset();
         m_db = std::make_shared<swss::DBConnector>("APPL_DB", 0);
         m_pipeline = std::make_shared<RedisPipeline>(m_db.get());
         m_routeSync = std::make_unique<RouteSync>(m_pipeline.get());
@@ -425,6 +473,7 @@ TEST_F(FpmsyncdEvpnMhTest, EvpnDfDelete)
  */
 TEST_F(FpmsyncdEvpnMhTest, EvpnEsBackupNhgAdd)
 {
+    { auto dependency = bppWireGroup(0x80001388u, {bppWireMember()}); m_routeSync->onMsgRaw(dependency.header()); m_pipeline->flush(); }
     unsigned char buffer[4096] = {0};
 
     fpm_msg_hdr_t* fpm_hdr = buildFpmHeader(buffer);
@@ -450,7 +499,7 @@ TEST_F(FpmsyncdEvpnMhTest, EvpnEsBackupNhgAdd)
         auto nhg = swss::fvsGetValue(values, "nexthop_group", true);
         EXPECT_TRUE(nhg.has_value());
         if (nhg.has_value()) {
-            EXPECT_EQ(*nhg, "2147488648");
+            EXPECT_EQ(*nhg, "2147483649");
         }
     }
 }
@@ -552,6 +601,8 @@ TEST_F(FpmsyncdEvpnMhTest, EvpnDfIgnorePortSpecific)
  */
 TEST_F(FpmsyncdEvpnMhTest, EvpnEsBackupNhgMultiple)
 {
+    { auto dependency = bppWireGroup(0x80001389u, {bppWireMember()}); m_routeSync->onMsgRaw(dependency.header()); m_pipeline->flush(); }
+    { auto dependency = bppWireGroup(0x8000138au, {bppWireMember()}); m_routeSync->onMsgRaw(dependency.header()); m_pipeline->flush(); }
     unsigned char buffer1[4096] = {0};
     unsigned char buffer2[4096] = {0};
 
@@ -598,14 +649,14 @@ TEST_F(FpmsyncdEvpnMhTest, EvpnEsBackupNhgMultiple)
 
     std::vector<FieldValueTuple> first;
     ASSERT_TRUE(getTableEntry("EVPN_ES_BACKUP_NHG_TABLE", "Ethernet0", first));
-    EXPECT_EQ(fvValue(first.front()), "2147488649");
+    EXPECT_EQ(fvValue(first.front()), "2147483649");
     EXPECT_TRUE(found);
     if (found) {
         auto nhg = swss::fvsGetValue(values, "nexthop_group", true);
         EXPECT_TRUE(nhg.has_value());
         if (nhg.has_value()) {
             // Second interface retains its own group
-            EXPECT_EQ(*nhg, "2147488650");
+            EXPECT_EQ(*nhg, "2147483650");
         }
     }
 }
@@ -764,46 +815,6 @@ public:
     }
 };
 
-namespace {
-uint32_t bppGroupId(uint32_t value)
-{
-    return (value & NHG_ID_VALUE_MASK) | (uint32_t(FPM_NHG_TYPE_L3_BPP) << NHG_ID_TYPE_POS);
-}
-l2_nhg_member_msg bppWireMember(uint32_t id = 0x40000007u, const char *ip = "10.0.0.2")
-{
-    l2_nhg_member_msg member{};
-    member.l2nm_nh_id = id; member.l2nm_type = 1;
-    member.l2nm_family = strchr(ip, ':') ? AF_INET6 : AF_INET;
-    inet_pton(member.l2nm_family, ip, &member.l2nm_remote_vtep);
-    member.l2nm_router_mac[0] = 2; member.l2nm_router_mac[5] = 3;
-    return member;
-}
-// Byte access is for serialization; header access retains the allocation's
-// native alignment on strict-alignment targets such as ARMHF.
-class NetlinkMessage
-{
-    std::vector<nlmsghdr> storage;
-public:
-    explicit NetlinkMessage(size_t bytes) : storage((bytes + sizeof(nlmsghdr) - 1) / sizeof(nlmsghdr)) {}
-    unsigned char *data() { return reinterpret_cast<unsigned char *>(storage.data()); }
-    nlmsghdr *header() { return storage.data(); }
-};
-NetlinkMessage bppWireGroup(uint32_t id,
-        const std::vector<l2_nhg_member_msg> &members, bool deleting = false)
-{
-    l2_nhg_group_msg body{};
-    body.l2ng_nhg_id = id; body.l2ng_count = static_cast<uint32_t>(members.size());
-    for (size_t i = 0; i < L2_NHG_ESI_LEN; ++i) body.l2ng_esi[i] = static_cast<uint8_t>(i);
-    nlmsghdr header{};
-    header.nlmsg_type = deleting ? RTM_FPM_DEL_L2_NEXTHOP_GROUP : RTM_FPM_ADD_L2_NEXTHOP_GROUP;
-    header.nlmsg_len = static_cast<uint32_t>(NLMSG_LENGTH(sizeof(body) + members.size() * sizeof(l2_nhg_member_msg)));
-    NetlinkMessage bytes(NLMSG_ALIGN(header.nlmsg_len));
-    memcpy(bytes.data(), &header, sizeof(header));
-    memcpy(bytes.data() + NLMSG_HDRLEN, &body, sizeof(body));
-    if (!members.empty()) memcpy(bytes.data() + NLMSG_HDRLEN + sizeof(body), members.data(), members.size() * sizeof(l2_nhg_member_msg));
-    return bytes;
-}
-}
 
 class FpmBindingTest : public ::testing::Test
 {
@@ -827,12 +838,50 @@ protected:
         f.binding = {index, group ? bppGroupId(group) : 0};
         return f;
     }
-    void send(Frame f) { sync->onMsgRaw(&f.header); pipeline.flush(); }
+    void finish()
+    {
+        nlmsghdr marker{};
+        marker.nlmsg_type = RTM_FPM_EVPN_MH_REPLAY_DONE;
+        marker.nlmsg_len = NLMSG_LENGTH(0);
+        sync->onMsgRaw(&marker); pipeline.flush();
+    }
+    void raw(Frame f) { sync->onMsgRaw(&f.header); pipeline.flush(); }
+    void send(Frame f)
+    {
+        // These cases isolate Binding behavior. Supply its required Group;
+        // dedicated ordering/replay cases use raw() before the Group arrives.
+        if (f.header.nlmsg_type == RTM_FPM_ADD_EVPN_ES_BACKUP_NHG &&
+            NHG_ID_TYPE(f.binding.ebnm_backup_nhg_id) == FPM_NHG_TYPE_L3_BPP)
+        {
+            auto group = bppWireGroup(f.binding.ebnm_backup_nhg_id, {bppWireMember()});
+            sync->onMsgRaw(group.header());
+        }
+        raw(f);
+    }
+    static std::string esi(uint32_t wire)
+    {
+        auto group = bppWireGroup(wire, {});
+        const auto *header = static_cast<const l2_nhg_group_msg *>(NLMSG_DATA(group.header()));
+        std::string value;
+        const char hex[] = "0123456789abcdef";
+        for (auto byte : header->l2ng_esi)
+        {
+            if (!value.empty()) value += ':';
+            value += hex[byte >> 4]; value += hex[byte & 0xf];
+        }
+        return value;
+    }
     bool entry(const std::string &key, const std::string &group)
     {
         Table table(&db, "EVPN_ES_BACKUP_NHG_TABLE");
         std::vector<FieldValueTuple> values;
-        return table.get(key, values) && values == std::vector<FieldValueTuple>{{"nexthop_group", std::to_string(bppGroupId(static_cast<uint32_t>(std::stoul(group))))}};
+        if (!table.get(key, values)) return false;
+        const auto id = swss::fvsGetValue(values, "nexthop_group", true);
+        if (!id) return false;
+        Table objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME);
+        std::string identity;
+        return objects.hget(*id, "esi", identity) &&
+            identity == esi(bppGroupId(static_cast<uint32_t>(std::stoul(group))));
     }
     bool absent(const std::string &key)
     {
@@ -952,60 +1001,62 @@ TEST_F(FpmBindingTest, MalformedFramesAndWrongDirectTypeHaveNoWrites)
     EXPECT_TRUE(entry("PortChannel0", "5000"));
 }
 
-TEST_F(FpmBindingTest, ReconnectFlushesBindingsAndRebuildsFromReplay)
+TEST_F(FpmBindingTest, ReconnectRetainsBindingsUntilCompleteReplay)
 {
     send(frame()); send(frame(41, 6000));
-    sync->onFpmDisconnected();
-    sync->resetFpmProtectionState(db); pipeline.flush();
-    EXPECT_TRUE(absent("PortChannel0")); EXPECT_TRUE(absent("PortChannel1"));
-    // Old accepted-name caches must not permit a withdrawal on a vanished port.
+    sync->onFpmDisconnected(); sync->beginFpmProtectionReplay();
+    EXPECT_TRUE(entry("PortChannel0", "5000"));
+    EXPECT_TRUE(entry("PortChannel1", "6000"));
     sync->names.erase(40);
-    Table bindings(&db, "EVPN_ES_BACKUP_NHG_TABLE");
-    bindings.set("PortChannel0", {{"nexthop_group", std::to_string(bppGroupId(7000))}});
-    send(frame(40, 0, true)); EXPECT_TRUE(entry("PortChannel0", "7000"));
+    raw(frame(40, 0, true));
+    EXPECT_TRUE(entry("PortChannel0", "5000"));
     sync->names[40] = "PortChannel2";
     send(frame(40, 0x80000001u));
+    EXPECT_TRUE(absent("PortChannel2"));
+    finish();
+    EXPECT_TRUE(absent("PortChannel0")); EXPECT_TRUE(absent("PortChannel1"));
     EXPECT_TRUE(entry("PortChannel2", "2147483649"));
-    send(frame(40, 0, true)); EXPECT_TRUE(absent("PortChannel2"));
+    raw(frame(40, 0, true)); EXPECT_TRUE(absent("PortChannel2"));
 }
 
-TEST_F(FpmBindingTest, ProcessRestartClearsPersistedBindingsOnlyAndIsIdempotent)
+TEST_F(FpmBindingTest, RestartPreservesConfigurationAndBindingsUntilMarker)
 {
     send(frame());
     Table bindings(&db, "EVPN_ES_BACKUP_NHG_TABLE");
     bindings.set("PortChannel99", {{"nexthop_group", "5000"}});
     DBConnector config{"CONFIG_DB", 0};
-    Table policy(&config, "BRIDGE_PORT_PROTECTION");
+    Table policy(&config, "BRIDGE_PORT_PROTECTION"), neighbors(&db, "NEIGH_TABLE");
     policy.set("PortChannel0", {{"admin_mode", "auto"}});
-    Table neighbors(&db, "NEIGH_TABLE");
     neighbors.set("Vlan100:10.0.0.1", {{"neigh", "00:11:22:33:44:55"}});
     sync = std::make_unique<BindingRouteSync>(&pipeline);
-    sync->resetFpmProtectionState(db); pipeline.flush();
+    sync->beginFpmProtectionReplay();
+    EXPECT_TRUE(entry("PortChannel0", "5000"));
+    finish();
     EXPECT_TRUE(absent("PortChannel0")); EXPECT_TRUE(absent("PortChannel99"));
     std::vector<FieldValueTuple> fields;
-    EXPECT_TRUE(policy.get("PortChannel0", fields));
+    ASSERT_TRUE(policy.get("PortChannel0", fields));
     EXPECT_EQ(fields, (std::vector<FieldValueTuple>{{"admin_mode", "auto"}}));
     EXPECT_TRUE(neighbors.get("Vlan100:10.0.0.1", fields));
-    sync->resetFpmProtectionState(db); pipeline.flush();
+    sync->beginFpmProtectionReplay(); finish();
     EXPECT_TRUE(absent("PortChannel0"));
     send(frame()); EXPECT_TRUE(entry("PortChannel0", "5000"));
 }
 
-TEST_F(FpmBindingTest, ProtectionReplayBypassesWarmRouteReconciliation)
+TEST_F(FpmBindingTest, ProtectionReplayIsIndependentOfRouteWarmReconciliation)
 {
     sync->getWarmStartHelper().setState(WarmStart::INITIALIZED);
-    send(frame());
+    send(frame()); EXPECT_TRUE(entry("PortChannel0", "5000"));
+    sync->beginFpmProtectionReplay();
+    send(frame(40, UINT32_MAX));
     EXPECT_TRUE(entry("PortChannel0", "5000"));
-    KeyOpFieldsValuesTuple kfv;
-    EXPECT_FALSE(getMockWarmStartHelperRefreshEntry("EVPN_ES_BACKUP_NHG_TABLE", "PortChannel0", kfv));
-    EXPECT_FALSE(getMockWarmStartHelperRefreshEntry("ROUTE_TABLE", "PortChannel0", kfv));
-    sync->resetFpmProtectionState(db); pipeline.flush();
-    EXPECT_TRUE(absent("PortChannel0"));
-    send(frame(40, UINT32_MAX)); EXPECT_TRUE(entry("PortChannel0", "4294967295"));
-    sync->names[40] = "PortChannel2"; send(frame(40, 7000));
+    finish(); EXPECT_TRUE(entry("PortChannel0", "4294967295"));
+    sync->names[40] = "PortChannel2";
+    send(frame(40, 7000));
     EXPECT_TRUE(absent("PortChannel0")); EXPECT_TRUE(entry("PortChannel2", "7000"));
-    send(frame(40, 0, true)); EXPECT_TRUE(absent("PortChannel2"));
+    raw(frame(40, 0, true)); EXPECT_TRUE(absent("PortChannel2"));
+    KeyOpFieldsValuesTuple kfv;
     EXPECT_FALSE(getMockWarmStartHelperRefreshEntry("EVPN_ES_BACKUP_NHG_TABLE", "PortChannel2", kfv));
+    EXPECT_FALSE(getMockWarmStartHelperRefreshEntry("ROUTE_TABLE", "PortChannel2", kfv));
 }
 
 TEST_F(FpmBindingTest, ActualProducerFramesThroughFpmLink)
@@ -1015,6 +1066,9 @@ TEST_F(FpmBindingTest, ActualProducerFramesThroughFpmLink)
     std::ifstream input(path, std::ios::binary);
     ASSERT_TRUE(input.good());
     FpmLink link(sync.get(), 0);
+    finish();
+    auto dependency = bppWireGroup(0x80000001u, {bppWireMember()});
+    sync->onMsgRaw(dependency.header()); pipeline.flush();
     for (uint32_t group : {5000u, static_cast<uint32_t>(INT_MAX), 0x80000001u, UINT32_MAX, 0u, 0u})
     {
         alignas(nlmsghdr) unsigned char buffer[28]{};
@@ -1046,45 +1100,52 @@ TEST_F(FpmBindingTest, FpmPayloadBoundaryRejectsTruncatedBinding)
 }
 TEST_F(FpmBindingTest, MemberValidationAndReplacement)
 {
-    struct { nlmsghdr h; l2_nhg_member_msg m; } f{};
-    f.h.nlmsg_type = RTM_FPM_ADD_L2_NEXTHOP;
-    f.h.nlmsg_len = NLMSG_LENGTH(sizeof(f.m));
-    f.m.l2nm_nh_id = 0x40000007u; f.m.l2nm_type = 1; f.m.l2nm_family = AF_INET;
-    inet_pton(AF_INET, "10.0.0.2", &f.m.l2nm_remote_vtep);
-    f.m.l2nm_router_mac[0] = 2; f.m.l2nm_router_mac[5] = 3;
-    Table table(&db, "L2_NEXTHOP_GROUP_TABLE");
-    std::vector<FieldValueTuple> fields;
-    auto sendMember = [&] { sync->onMsgRaw(&f.h); pipeline.flush(); };
-    sendMember(); ASSERT_TRUE(table.get("1073741831", fields));
-    std::string value; EXPECT_TRUE(table.hget("1073741831", "router_mac", value)); EXPECT_EQ(value, "02:00:00:00:00:03");
-    auto good = f;
-    for (int fault = 0; fault < 7; ++fault) {
-        f = good;
-        if (fault == 0) f.h.nlmsg_len--;
-        if (fault == 1) f.h.nlmsg_len++;
-        if (fault == 2) f.m.l2nm_type = 2;
-        if (fault == 3) f.m.l2nm_family = 0;
-        if (fault == 4) memset(f.m.l2nm_router_mac, 0, 6);
-        if (fault == 5) f.m.l2nm_router_mac[0] = 1;
-        if (fault == 6) f.m.l2nm_nh_id = 0;
-        sendMember(); std::vector<FieldValueTuple> after;
-        ASSERT_TRUE(table.get("1073741831", after)); EXPECT_EQ(fields, after);
+    struct { nlmsghdr h; l2_nhg_member_msg m; } frame{};
+    frame.h.nlmsg_type = RTM_FPM_ADD_L2_NEXTHOP;
+    frame.h.nlmsg_len = NLMSG_LENGTH(sizeof(frame.m));
+    frame.m = bppWireMember();
+    auto sendMember = [&] { sync->onMsgRaw(&frame.h); pipeline.flush(); };
+    Table table(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME);
+    sendMember();
+    std::vector<FieldValueTuple> before, after;
+    ASSERT_TRUE(table.get("1073741825", before));
+    const auto good = frame;
+    for (int fault = 0; fault < 7; ++fault)
+    {
+        frame = good;
+        if (fault == 0) --frame.h.nlmsg_len;
+        if (fault == 1) ++frame.h.nlmsg_len;
+        if (fault == 2) frame.m.l2nm_type = 2;
+        if (fault == 3) frame.m.l2nm_family = 0;
+        if (fault == 4) memset(frame.m.l2nm_router_mac, 0, 6);
+        if (fault == 5) frame.m.l2nm_router_mac[0] = 1;
+        if (fault == 6) frame.m.l2nm_nh_id = 0;
+        sendMember(); ASSERT_TRUE(table.get("1073741825", after)); EXPECT_EQ(after, before);
     }
-    f.h.nlmsg_type = RTM_FPM_ADD_EVPN_DF; sync->onL2ProtectionMsg(&f.h);
-    f.h.nlmsg_type = RTM_FPM_DEL_L2_NEXTHOP_GROUP + 1; sync->onL2ProtectionMsg(&f.h);
-    f = good; f.m.l2nm_family = AF_INET6;
-    inet_pton(AF_INET6, "2001:db8::2", &f.m.l2nm_remote_vtep); sendMember();
-    EXPECT_TRUE(table.hget("1073741831", "remote_vtep", value)); EXPECT_EQ(value, "2001:db8::2");
-    f.m.l2nm_type = 0; sendMember();
-    EXPECT_TRUE(table.hget("1073741831", "router_mac", value)); EXPECT_TRUE(value.empty());
-    EXPECT_TRUE(table.hget("1073741831", "type", value)); EXPECT_EQ(value, "l2");
-    f.h.nlmsg_type = RTM_FPM_DEL_L2_NEXTHOP; f.m.l2nm_type = 255; sendMember(); sendMember();
-    EXPECT_FALSE(table.get("1073741831", fields));
+    frame = good; frame.h.nlmsg_type = RTM_FPM_ADD_EVPN_DF; sync->onL2ProtectionMsg(&frame.h);
+    frame.h.nlmsg_type = RTM_FPM_DEL_L2_NEXTHOP_GROUP + 1; sync->onL2ProtectionMsg(&frame.h);
+    // Changing family/type changes identity. Withdraw the prior object first;
+    // a newly created identity receives a fresh SONiC ID, never the old slot.
+    frame = good; frame.h.nlmsg_type = RTM_FPM_DEL_L2_NEXTHOP; sendMember();
+    EXPECT_FALSE(table.get("1073741825", after));
+    frame = good; frame.m.l2nm_family = AF_INET6;
+    inet_pton(AF_INET6, "2001:db8::2", &frame.m.l2nm_remote_vtep); sendMember();
+    ASSERT_TRUE(table.get("1073741826", after));
+    EXPECT_EQ(fvsGetValue(after, "family", true).get(), "AF_INET6");
+    frame.h.nlmsg_type = RTM_FPM_DEL_L2_NEXTHOP; sendMember();
+    frame.h.nlmsg_type = RTM_FPM_ADD_L2_NEXTHOP; frame.m.l2nm_type = 0; sendMember();
+    ASSERT_TRUE(table.get("1073741827", after));
+    EXPECT_EQ(fvsGetValue(after, "type", true).get(), "l2");
+    EXPECT_TRUE(fvsGetValue(after, "router_mac", true).get().empty());
+    frame.h.nlmsg_type = RTM_FPM_DEL_L2_NEXTHOP; frame.m.l2nm_type = 255;
+    sendMember(); sendMember();
+    EXPECT_FALSE(table.get("1073741827", after));
 }
 
 TEST_F(FpmBindingTest, DeferredL2MembersAcceptBothFamiliesAndIgnoreRouterMac)
 {
-    Table objects(&db, "L2_NEXTHOP_GROUP_TABLE");
+    Table objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME);
+    uint32_t sonicId = 0x40000001u;
     for (const char *ip : {"10.0.0.2", "2001:db8::2"})
     for (const uint8_t mac : {uint8_t(0), uint8_t(1)})
     {
@@ -1098,12 +1159,14 @@ TEST_F(FpmBindingTest, DeferredL2MembersAcceptBothFamiliesAndIgnoreRouterMac)
         memset(message.member.l2nm_router_mac, mac, sizeof(message.member.l2nm_router_mac));
         sync->onMsgRaw(&message.header); pipeline.flush();
         std::vector<FieldValueTuple> fields;
-        ASSERT_TRUE(objects.get("1073741831", fields));
+        const auto key = std::to_string(sonicId++);
+        ASSERT_TRUE(objects.get(key, fields));
         EXPECT_EQ(fields, (std::vector<FieldValueTuple>{
-            {"remote_vtep", ip}, {"type", "l2"}, {"router_mac", ""}}));
+            {"family", strchr(ip, ':') ? "AF_INET6" : "AF_INET"},
+            {"remote_vtep", ip}, {"router_mac", ""}, {"type", "l2"}}));
         message.header.nlmsg_type = RTM_FPM_DEL_L2_NEXTHOP;
         sync->onMsgRaw(&message.header); pipeline.flush();
-        EXPECT_FALSE(objects.get("1073741831", fields));
+        EXPECT_FALSE(objects.get(key, fields));
     }
 }
 
@@ -1117,10 +1180,10 @@ TEST_F(FpmBindingTest, DeferredL2MemberDoesNotRejectMixedGroupSnapshot)
     Table objects(&db, "L2_NEXTHOP_GROUP_TABLE");
     std::string value;
     ASSERT_TRUE(objects.hget("2147483649", "nexthop_group", value));
-    EXPECT_EQ(value, "1073741831,1073741832");
-    ASSERT_TRUE(objects.hget("1073741832", "type", value)); EXPECT_EQ(value, "l2");
-    ASSERT_TRUE(objects.hget("1073741832", "router_mac", value)); EXPECT_TRUE(value.empty());
-    ASSERT_TRUE(objects.hget("1073741831", "type", value)); EXPECT_EQ(value, "l3");
+    EXPECT_EQ(value, "1073741825,1073741826");
+    ASSERT_TRUE(objects.hget("1073741826", "type", value)); EXPECT_EQ(value, "l2");
+    ASSERT_TRUE(objects.hget("1073741826", "router_mac", value)); EXPECT_TRUE(value.empty());
+    ASSERT_TRUE(objects.hget("1073741825", "type", value)); EXPECT_EQ(value, "l3");
 }
 
 TEST_F(FpmBindingTest, GroupValidationOwnershipAndRestartCleanup)
@@ -1129,8 +1192,8 @@ TEST_F(FpmBindingTest, GroupValidationOwnershipAndRestartCleanup)
     auto sendGroup = [&](NetlinkMessage bytes) { sync->onMsgRaw(bytes.header()); pipeline.flush(); };
     Table table(&db, "L2_NEXTHOP_GROUP_TABLE"); std::string value;
     sendGroup(good);
-    ASSERT_TRUE(table.hget("2147483649", "nexthop_group", value)); EXPECT_EQ(value,"1073741831,1073741832");
-    ASSERT_TRUE(table.hget("1073741832", "remote_vtep", value)); EXPECT_EQ(value,"2001:db8::2");
+    ASSERT_TRUE(table.hget("2147483649", "nexthop_group", value)); EXPECT_EQ(value,"1073741825,1073741826");
+    ASSERT_TRUE(table.hget("1073741826", "remote_vtep", value)); EXPECT_EQ(value,"2001:db8::2");
     for (int fault = 0; fault < 10; ++fault)
     {
         auto bytes = good; auto *header = bytes.header();
@@ -1154,17 +1217,18 @@ TEST_F(FpmBindingTest, GroupValidationOwnershipAndRestartCleanup)
         }
         testing_db::resetOperationCounters(); sendGroup(bytes);
         EXPECT_EQ(testing_db::getProducerSetCount("L2_NEXTHOP_GROUP_TABLE"), 0u);
-        ASSERT_TRUE(table.hget("2147483649", "nexthop_group", value)); EXPECT_EQ(value,"1073741831,1073741832");
+        ASSERT_TRUE(table.hget("2147483649", "nexthop_group", value)); EXPECT_EQ(value,"1073741825,1073741826");
     }
     sendGroup(bppWireGroup(0x80000001u, {}));
     ASSERT_TRUE(table.hget("2147483649", "nexthop_group", value)); EXPECT_TRUE(value.empty());
     table.set("17", {{"remote_vtep", "10.0.0.7"}});
     sendGroup(bppWireGroup(17, {}, true)); EXPECT_TRUE(table.hget("17", "remote_vtep", value));
     send(frame()); sync = std::make_unique<BindingRouteSync>(&pipeline);
-    sync->resetFpmProtectionState(db); pipeline.flush();
+    sync->beginFpmProtectionReplay(); pipeline.flush();
+    finish();
     std::vector<FieldValueTuple> fields;
-    EXPECT_FALSE(table.get("2147483649", fields)); EXPECT_FALSE(table.get("1073741831", fields));
-    EXPECT_FALSE(table.get("1073741832", fields)); EXPECT_TRUE(table.get("17", fields));
+    EXPECT_FALSE(table.get("2147483649", fields)); EXPECT_FALSE(table.get("1073741825", fields));
+    EXPECT_FALSE(table.get("1073741826", fields)); EXPECT_TRUE(table.get("17", fields));
     EXPECT_TRUE(absent("PortChannel0"));
 }
 
@@ -1184,99 +1248,83 @@ TEST_F(FpmBindingTest, ReferenceGroupSerializerThroughFpmLink)
         ASSERT_TRUE(input.read(reinterpret_cast<char *>(buffer+4), length-4));
         link.processFpmMessage(fpm); pipeline.flush();
         std::string value;
-        if (i==0) { EXPECT_TRUE(table.hget("1073741831", "router_mac", value)); EXPECT_EQ(value,"02:00:00:00:00:03"); }
-        if (i==1) { EXPECT_TRUE(table.hget("2147483649", "nexthop_group", value)); EXPECT_EQ(value,"1073741831,1073741832"); }
+        if (i==0) { EXPECT_FALSE(table.hget("1073741825", "router_mac", value)); }
+        if (i==1) finish();
+        if (i==1) { EXPECT_TRUE(table.hget("2147483649", "nexthop_group", value)); EXPECT_EQ(value,"1073741825,1073741826"); }
         if (i==2) { EXPECT_FALSE(table.hget("2147483649", "nexthop_group", value)); }
-        if (i==3) { EXPECT_FALSE(table.hget("1073741831", "remote_vtep", value)); }
+        if (i==3) { EXPECT_FALSE(table.hget("1073741825", "remote_vtep", value)); }
     }
     EXPECT_EQ(input.peek(), std::ifstream::traits_type::eof());
 }
 
-TEST_F(FpmBindingTest, ResetRequiresAcceptedKeyAndUnambiguousRow)
+TEST_F(FpmBindingTest, ReplaySweepPreservesAmbiguousAndNonProtectionRows)
 {
-    Table objects(&db, "L2_NEXTHOP_GROUP_TABLE"), accepted(&db, FPM_PROTECTION_ID_TABLE);
-    const std::vector<std::vector<FieldValueTuple>> preserved = {
+    Table objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME), accepted(&db, FPM_PROTECTION_ID_TABLE);
+    const std::vector<std::vector<FieldValueTuple>> foreign = {
         {{"remote_vtep", "10.0.0.1"}}, {{"nexthop_group", "1,2"}},
-        {{"remote_vtep", "10.0.0.2"}, {"type", "l3"}},
-        {{"nexthop_group", ""}},
-        {{"nexthop_group", "1,2"}, {"type", "l3"}},
-        {{"remote_vtep", "10.0.0.3"}, {"type", "invalid"}},
-        {{"unexpected", "invalid"}}, {{"remote_vtep", "10.0.0.4"}}
-    };
-    for (size_t i = 0; i < preserved.size(); ++i)
-        objects.set(std::to_string(i + 1), preserved[i]);
-    accepted.set("4", {{"NULL", "invalid"}});
-    for (const auto *id : {"5", "6", "7", "8", "100", "101", "102"})
-        accepted.set(id, {{"NULL", "NULL"}});
-    objects.set("100", {{"type", "l2"}, {"remote_vtep", "10.0.0.5"}});
-    objects.set("101", {{"nexthop_group", "999999"}}); // Missing Member is immaterial.
-    // 102 simulates a crash after indexing and before publishing its object.
-    testing_db::resetOperationCounters();
-    for (int repetition = 0; repetition < 2; ++repetition)
+        {{"type", "l3"}, {"nexthop_group", "1"}}, {{"unexpected", "invalid"}}};
+    for (size_t i = 0; i < foreign.size(); ++i)
     {
-        sync->resetFpmProtectionState(db); pipeline.flush();
-        std::vector<FieldValueTuple> row;
-        EXPECT_FALSE(objects.get("100", row)); EXPECT_FALSE(objects.get("101", row));
-        EXPECT_FALSE(accepted.get("100", row)); EXPECT_FALSE(accepted.get("101", row));
-        EXPECT_FALSE(accepted.get("102", row));
-        for (size_t i = 0; i < preserved.size(); ++i)
-        {
-            ASSERT_TRUE(objects.get(std::to_string(i + 1), row)); EXPECT_EQ(row, preserved[i]);
-        }
-        EXPECT_EQ(testing_db::getProducerDelCount("L2_NEXTHOP_GROUP_TABLE"), 3u);
+        objects.set(std::to_string(i + 1), foreign[i]);
+        accepted.set(std::to_string(i + 1), {{"NULL", "NULL"}});
+    }
+    auto group = bppWireGroup(0x80000011u, {bppWireMember()});
+    sync->onMsgRaw(group.header()); pipeline.flush();
+    accepted.set("1073741999", {{"NULL", "NULL"}}); // Crash before public SET.
+    sync = std::make_unique<BindingRouteSync>(&pipeline);
+    sync->beginFpmProtectionReplay();
+    std::vector<FieldValueTuple> row;
+    EXPECT_TRUE(objects.get("2147483649", row));
+    finish();
+    EXPECT_FALSE(objects.get("2147483649", row)); EXPECT_FALSE(objects.get("1073741825", row));
+    EXPECT_FALSE(accepted.get("1073741999", row));
+    for (size_t i = 0; i < foreign.size(); ++i)
+    {
+        ASSERT_TRUE(objects.get(std::to_string(i + 1), row));
+        EXPECT_EQ(row, foreign[i]);
     }
 }
 
-TEST_F(FpmBindingTest, HldRowsAndAcceptedIdsPersistAcrossOrphanGroupRestart)
+TEST_F(FpmBindingTest, RestartRebuildsGroupIdentityWithAnAbsentMember)
 {
     auto bytes = bppWireGroup(0x80000001u, {bppWireMember()});
     sync->onMsgRaw(bytes.header()); pipeline.flush();
-    Table objects(&db, "L2_NEXTHOP_GROUP_TABLE"), accepted(&db, FPM_PROTECTION_ID_TABLE);
+    Table objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME), accepted(&db, FPM_PROTECTION_ID_TABLE);
     std::vector<FieldValueTuple> row;
     ASSERT_TRUE(objects.get("2147483649", row));
-    EXPECT_EQ(row, (std::vector<FieldValueTuple>{{"nexthop_group", "1073741831"}}));
-    EXPECT_TRUE(hasFpmProtectionId(accepted, "2147483649"));
-    ASSERT_TRUE(objects.get("1073741831", row));
-    // A crash may leave an owned Group whose Member publication is absent.
-    objects.del("1073741831"); accepted.del("1073741831");
+    EXPECT_EQ(fvsGetValue(row, "esi", true).get(), esi(0x80000001u));
+    objects.del("1073741825"); accepted.del("1073741825");
     objects.set("200", {{"nexthop_group", "300"}});
     Table queuedBindings(&db, "_EVPN_ES_BACKUP_NHG_TABLE");
-    queuedBindings.set("PortChannel9", {{"nexthop_group","2147483649"}});
+    queuedBindings.set("PortChannel9", {{"nexthop_group", "2147483649"}});
     sync = std::make_unique<BindingRouteSync>(&pipeline);
-    sync->resetFpmProtectionState(db); pipeline.flush();
-    EXPECT_FALSE(objects.get("2147483649", row)); EXPECT_FALSE(accepted.get("2147483649", row));
-    EXPECT_FALSE(queuedBindings.get("PortChannel9", row)); ASSERT_TRUE(objects.get("200", row));
+    sync->beginFpmProtectionReplay();
+    EXPECT_TRUE(objects.get("2147483649", row));
+    sync->onMsgRaw(bytes.header()); finish();
+    ASSERT_TRUE(objects.get("2147483649", row));
+    EXPECT_EQ(fvsGetValue(row, "nexthop_group", true).get(), "1073741826");
+    EXPECT_TRUE(hasFpmProtectionId(accepted, "2147483649"));
+    EXPECT_FALSE(queuedBindings.get("PortChannel9", row));
+    EXPECT_TRUE(objects.get("200", row));
 }
 
-TEST_F(FpmBindingTest, PendingObjectsAreIsolatedAndCanceledBeforeReplay)
+TEST_F(FpmBindingTest, ReplayRetiresOnlyIdentifiablePendingProtectionObjects)
 {
-    Table pending(&db, "_L2_NEXTHOP_GROUP_TABLE"), objects(&db, "L2_NEXTHOP_GROUP_TABLE");
+    Table pending(&db, "_L2_NEXTHOP_GROUP_TABLE"), objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME);
     Table accepted(&db, FPM_PROTECTION_ID_TABLE);
-    auto key = [](uint32_t id) { return std::to_string(bppGroupId(id)); };
-    pending.set(key(200), {{"remote_vtep","10.0.0.1"}});
-    pending.set(key(201), {{"nexthop_group","200"}});
-    pending.set(key(202), {{"nexthop_group",""}}); accepted.set(key(202), {{"NULL","NULL"}});
-    objects.set(key(203), {{"nexthop_group",""}});
-    pending.set(key(203), {{"type","l3"},{"remote_vtep","10.0.0.2"}});
-    accepted.set(key(203), {{"NULL","NULL"}});
-    for (uint32_t id : {200u,201u,203u})
-    {
-        auto bytes = bppWireGroup(bppGroupId(id), {});
-        sync->onMsgRaw(bytes.header()); pipeline.flush();
-        EXPECT_EQ(hasFpmProtectionId(accepted,key(id)), id==203);
-    }
-    sync=std::make_unique<BindingRouteSync>(&pipeline);
-    sync->resetFpmProtectionState(db); pipeline.flush();
+    const std::vector<FieldValueTuple> foreign{{"nexthop_group", "100"}};
+    pending.set("2147483848", foreign); // No ESI or producer provenance.
+    pending.set("1073741825", {{"type", "l3"}, {"family", "AF_INET"},
+        {"remote_vtep", "10.0.0.2"}, {"router_mac", "02:00:00:00:00:03"}});
+    accepted.set("1073741825", {{"NULL", "NULL"}});
+    sync = std::make_unique<BindingRouteSync>(&pipeline);
+    sync->beginFpmProtectionReplay();
     std::vector<FieldValueTuple> row;
-    EXPECT_TRUE(pending.get(key(200),row)); EXPECT_TRUE(pending.get(key(201),row));
-    for (uint32_t id : {202u,203u})
-    {
-        EXPECT_FALSE(pending.get(key(id),row)); EXPECT_FALSE(objects.get(key(id),row));
-        EXPECT_FALSE(accepted.get(key(id),row));
-    }
-    auto bytes = bppWireGroup(bppGroupId(203), {});
-    sync->onMsgRaw(bytes.header()); pipeline.flush();
-    ASSERT_TRUE(objects.get(key(203),row)); EXPECT_EQ(row,(std::vector<FieldValueTuple>{{"nexthop_group",""}}));
+    EXPECT_TRUE(pending.get("1073741825", row));
+    finish();
+    EXPECT_FALSE(pending.get("1073741825", row)); EXPECT_FALSE(objects.get("1073741825", row));
+    EXPECT_FALSE(accepted.get("1073741825", row));
+    ASSERT_TRUE(pending.get("2147483848", row)); EXPECT_EQ(row, foreign);
 }
 
 TEST_F(FpmBindingTest, AcceptedKeyCannotAuthorizeAmbiguousLegacyOrWrongKindWrites)
@@ -1334,20 +1382,25 @@ TEST_F(FpmBindingTest, EveryWrongIdTagIsRejectedForObjectsAndBindings)
     send(frame(40, 0, true)); EXPECT_TRUE(absent("PortChannel0"));
 }
 
-TEST_F(FpmBindingTest, GroupValidatesAllMembersAndOwnershipBeforeAnyPublication)
+TEST_F(FpmBindingTest, GroupValidationIsAtomicAndAllocationSkipsForeignRows)
 {
-    Table objects(&db, "L2_NEXTHOP_GROUP_TABLE");
-    auto first = bppWireMember(0x40000008u), second = bppWireMember(0x40000009u);
+    Table objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME);
+    auto first = bppWireMember(0x40000008u), second = bppWireMember(0x40000009u, "10.0.0.3");
     second.l2nm_family = 0;
-    auto bytes = bppWireGroup(0x80000002u, {first,second});
+    auto bytes = bppWireGroup(0x80000002u, {first, second});
     testing_db::resetOperationCounters(); sync->onMsgRaw(bytes.header()); pipeline.flush();
-    EXPECT_EQ(testing_db::getProducerSetCount("L2_NEXTHOP_GROUP_TABLE"), 0u);
-    objects.set("1073741833", {{"remote_vtep","10.0.0.99"}});
-    second = bppWireMember(0x40000009u); bytes = bppWireGroup(0x80000002u, {first,second});
-    testing_db::resetOperationCounters(); sync->onMsgRaw(bytes.header()); pipeline.flush();
-    EXPECT_EQ(testing_db::getProducerSetCount("L2_NEXTHOP_GROUP_TABLE"), 0u);
-    std::vector<FieldValueTuple> row; EXPECT_FALSE(objects.get("1073741832",row)); EXPECT_FALSE(objects.get("2147483650",row));
-    ASSERT_TRUE(objects.get("1073741833",row)); EXPECT_EQ(row,(std::vector<FieldValueTuple>{{"remote_vtep","10.0.0.99"}}));
+    EXPECT_EQ(testing_db::getProducerSetCount(APP_L2_NEXTHOP_GROUP_TABLE_NAME), 0u);
+    const std::vector<FieldValueTuple> foreign{{"remote_vtep", "10.0.0.99"}};
+    objects.set("1073741825", foreign);
+    second = bppWireMember(0x40000009u, "10.0.0.3");
+    bytes = bppWireGroup(0x80000002u, {first, second});
+    sync->onMsgRaw(bytes.header()); pipeline.flush();
+    std::vector<FieldValueTuple> row;
+    ASSERT_TRUE(objects.get("1073741825", row)); EXPECT_EQ(row, foreign);
+    ASSERT_TRUE(objects.get("2147483649", row));
+    EXPECT_EQ(fvsGetValue(row, "nexthop_group", true).get(), "1073741826,1073741827");
+    EXPECT_EQ(testing_db::getProducerSetKeys(APP_L2_NEXTHOP_GROUP_TABLE_NAME),
+        (std::vector<std::string>{"1073741826", "1073741827", "2147483649"}));
 }
 
 TEST_F(FpmBindingTest, FullGroupSnapshotRefreshesMembersAndRetainsHldRowShape)
@@ -1359,10 +1412,10 @@ TEST_F(FpmBindingTest, FullGroupSnapshotRefreshesMembersAndRetainsHldRowShape)
     bytes = bppWireGroup(0x80000001u, {member,bppWireMember(0x4fffffffu,"2001:db8::9")});
     sync->onMsgRaw(bytes.header()); pipeline.flush();
     std::vector<FieldValueTuple> row;
-    ASSERT_TRUE(objects.get("1073741831",row));
-    EXPECT_EQ(row,(std::vector<FieldValueTuple>{{"remote_vtep","10.0.0.2"},{"type","l3"},{"router_mac","02:00:00:00:00:09"}}));
+    ASSERT_TRUE(objects.get("1073741825",row));
+    EXPECT_EQ(row,(std::vector<FieldValueTuple>{{"family","AF_INET"},{"remote_vtep","10.0.0.2"},{"router_mac","02:00:00:00:00:09"},{"type","l3"}}));
     ASSERT_TRUE(objects.get("2147483649",row));
-    EXPECT_EQ(row,(std::vector<FieldValueTuple>{{"nexthop_group","1073741831,1342177279"}}));
+    EXPECT_EQ(row,(std::vector<FieldValueTuple>{{"esi",esi(0x80000001u)},{"nexthop_group","1073741825,1073741826"}}));
 }
 
 TEST_F(FpmBindingTest, GroupTransportBoundaryAndOldIdOnlyLayoutAreRejectedSafely)
@@ -1386,24 +1439,24 @@ TEST_F(FpmBindingTest, GroupTransportBoundaryAndOldIdOnlyLayoutAreRejectedSafely
     ASSERT_TRUE(objects.get("2147483649",after)); EXPECT_EQ(before,after);
 }
 
-TEST_F(FpmBindingTest, ReplayDoneRequiresEmptyPayloadAndDoesNotGateBindings)
+TEST_F(FpmBindingTest, ReplayDoneRejectsInvalidSnapshotAndRequiresANewSession)
 {
-    FpmLink link(sync.get(),0);
+    send(frame());
+    FpmLink link(sync.get(), 0);
+    send(frame(40, 7000));
+    EXPECT_TRUE(entry("PortChannel0", "5000"));
     struct { nlmsghdr header; uint32_t unexpected; } marker{};
-    marker.header.nlmsg_type=RTM_FPM_EVPN_MH_REPLAY_DONE;
-    marker.header.nlmsg_len=NLMSG_LENGTH(0);
-    EXPECT_TRUE(link.isRawProcessing(&marker.header));
-    send(frame()); ASSERT_TRUE(entry("PortChannel0","5000"));
-    testing_db::resetOperationCounters();
-    for (int i=0;i<2;++i) sync->onMsgRaw(&marker.header);
-    marker.header.nlmsg_len=NLMSG_LENGTH(sizeof(marker.unexpected)); sync->onMsgRaw(&marker.header);
-    marker.header.nlmsg_len=NLMSG_HDRLEN-1; sync->onMsgRaw(&marker.header); pipeline.flush();
-    EXPECT_EQ(testing_db::getProducerSetCount("EVPN_ES_BACKUP_NHG_TABLE"),0u);
-    EXPECT_EQ(testing_db::getProducerDelCount("EVPN_ES_BACKUP_NHG_TABLE"),0u);
-    EXPECT_TRUE(entry("PortChannel0","5000"));
-    sync->resetFpmProtectionState(db); pipeline.flush(); EXPECT_TRUE(absent("PortChannel0"));
-    marker.header.nlmsg_len=NLMSG_LENGTH(0); sync->onMsgRaw(&marker.header); send(frame());
-    EXPECT_TRUE(entry("PortChannel0","5000"));
+    marker.header.nlmsg_type = RTM_FPM_EVPN_MH_REPLAY_DONE;
+    marker.header.nlmsg_len = NLMSG_LENGTH(sizeof(marker.unexpected));
+    sync->onMsgRaw(&marker.header);
+    finish();
+    EXPECT_TRUE(entry("PortChannel0", "5000"));
+    send(frame(40, 8000)); finish();
+    EXPECT_TRUE(entry("PortChannel0", "5000"));
+    sync->onFpmDisconnected(); sync->beginFpmProtectionReplay();
+    send(frame(40, 7000));
+    EXPECT_TRUE(entry("PortChannel0", "5000"));
+    finish(); EXPECT_TRUE(entry("PortChannel0", "7000"));
 }
 
 TEST_F(FpmBindingTest, ReplayDoneTravelsThroughFpmLinkWithoutPublishingState)
@@ -1449,15 +1502,15 @@ TEST_F(FpmBindingTest, NativeAlignedMemberAndGroupIgnorePaddingBytes)
     deliver(RTM_FPM_ADD_L2_NEXTHOP, first);
     Table objects(&db, "L2_NEXTHOP_GROUP_TABLE");
     std::string value;
-    ASSERT_TRUE(objects.hget("1073741831", "remote_vtep", value)); EXPECT_EQ(value, "10.0.0.2");
+    ASSERT_TRUE(objects.hget("1073741825", "remote_vtep", value)); EXPECT_EQ(value, "10.0.0.2");
     std::vector<unsigned char> group(20, 0xa5);
     const uint32_t id = 0x80000001u, count = 2;
     memcpy(group.data(), &id, sizeof(id)); memcpy(group.data() + 4, &count, sizeof(count));
     group.insert(group.end(), first.begin(), first.end()); group.insert(group.end(), second.begin(), second.end());
     deliver(RTM_FPM_ADD_L2_NEXTHOP_GROUP, group);
-    ASSERT_TRUE(objects.hget("2147483649", "nexthop_group", value)); EXPECT_EQ(value, "1073741831,1073741832");
-    ASSERT_TRUE(objects.hget("1073741832", "remote_vtep", value)); EXPECT_EQ(value, "2001:db8::2");
-    ASSERT_TRUE(objects.hget("1073741832", "router_mac", value)); EXPECT_EQ(value, "02:00:00:00:00:03");
+    ASSERT_TRUE(objects.hget("2147483649", "nexthop_group", value)); EXPECT_EQ(value, "1073741825,1073741826");
+    ASSERT_TRUE(objects.hget("1073741826", "remote_vtep", value)); EXPECT_EQ(value, "2001:db8::2");
+    ASSERT_TRUE(objects.hget("1073741826", "router_mac", value)); EXPECT_EQ(value, "02:00:00:00:00:03");
 }
 
 TEST_F(FpmBindingTest, PackedLayoutsCannotReplaceAcceptedNativeRows)
@@ -1471,7 +1524,7 @@ TEST_F(FpmBindingTest, PackedLayoutsCannotReplaceAcceptedNativeRows)
     sync->onMsgRaw(group.header()); pipeline.flush();
     Table objects(&db, "L2_NEXTHOP_GROUP_TABLE");
     std::vector<FieldValueTuple> memberBefore, groupBefore, after;
-    ASSERT_TRUE(objects.get("1073741831", memberBefore)); ASSERT_TRUE(objects.get("2147483649", groupBefore));
+    ASSERT_TRUE(objects.get("1073741825", memberBefore)); ASSERT_TRUE(objects.get("2147483649", groupBefore));
     NetlinkMessage packedMember(NLMSG_SPACE(28));
     nlmsghdr header{}; header.nlmsg_type = RTM_FPM_ADD_L2_NEXTHOP; header.nlmsg_len = NLMSG_LENGTH(28);
     memcpy(packedMember.data(), &header, sizeof(header));
@@ -1484,7 +1537,7 @@ TEST_F(FpmBindingTest, PackedLayoutsCannotReplaceAcceptedNativeRows)
     memcpy(packedGroup.data(), &header, sizeof(header));
     const uint32_t id = 0x80000001u; memcpy(packedGroup.data() + NLMSG_HDRLEN, &id, sizeof(id));
     sync->onMsgRaw(packedGroup.header()); pipeline.flush();
-    ASSERT_TRUE(objects.get("1073741831", after)); EXPECT_EQ(after, memberBefore);
+    ASSERT_TRUE(objects.get("1073741825", after)); EXPECT_EQ(after, memberBefore);
     ASSERT_TRUE(objects.get("2147483649", after)); EXPECT_EQ(after, groupBefore);
 }
 /**
@@ -1583,9 +1636,11 @@ TEST_F(FpmsyncdEvpnMhTest, EvpnDeletesDeferredToOwnTablesDuringWarmRestart)
 TEST_F(FpmBindingTest, UnspecifiedVtepCannotReplaceAnAcceptedMember)
 {
     Table objects(&db, "L2_NEXTHOP_GROUP_TABLE");
+    uint32_t sonicId = 0x40000001u;
     for (const char *ip : {"10.0.0.2", "2001:db8::2"})
     for (const uint8_t type : {uint8_t(L2_NHG_MEMBER_TYPE_L2), uint8_t(L2_NHG_MEMBER_TYPE_L3)})
     {
+        const auto key = std::to_string(sonicId++);
         SCOPED_TRACE(ip);
         SCOPED_TRACE(unsigned(type));
         struct { nlmsghdr header; l2_nhg_member_msg member; } message{};
@@ -1595,17 +1650,17 @@ TEST_F(FpmBindingTest, UnspecifiedVtepCannotReplaceAnAcceptedMember)
         message.member.l2nm_type = type;
         sync->onMsgRaw(&message.header); pipeline.flush();
         std::vector<FieldValueTuple> before, after;
-        ASSERT_TRUE(objects.get("1073741831", before));
+        ASSERT_TRUE(objects.get(key, before));
         memset(&message.member.l2nm_remote_vtep, 0, sizeof(message.member.l2nm_remote_vtep));
         testing_db::resetOperationCounters();
         sync->onMsgRaw(&message.header); pipeline.flush();
-        ASSERT_TRUE(objects.get("1073741831", after));
+        ASSERT_TRUE(objects.get(key, after));
         EXPECT_EQ(after, before);
         EXPECT_EQ(testing_db::getProducerSetCount("L2_NEXTHOP_GROUP_TABLE"), 0u);
         // A withdrawal still requires only the accepted wire ID.
         message.header.nlmsg_type = RTM_FPM_DEL_L2_NEXTHOP;
         sync->onMsgRaw(&message.header); pipeline.flush();
-        EXPECT_FALSE(objects.get("1073741831", after));
+        EXPECT_FALSE(objects.get(key, after));
     }
 }
 
@@ -1619,15 +1674,162 @@ TEST_F(FpmBindingTest, UnspecifiedInlineVtepRejectsTheWholeGroupUpdate)
         auto accepted = bppWireGroup(0x80000001u, {first});
         sync->onMsgRaw(accepted.header()); pipeline.flush();
         std::vector<FieldValueTuple> memberBefore, groupBefore, after;
-        ASSERT_TRUE(objects.get("1073741831", memberBefore));
+        ASSERT_TRUE(objects.get("1073741825", memberBefore));
         ASSERT_TRUE(objects.get("2147483649", groupBefore));
         first.l2nm_router_mac[5] = 9;
         auto rejected = bppWireGroup(0x80000001u, {first, bppWireMember(0x40000008u, ip)});
         testing_db::resetOperationCounters();
         sync->onMsgRaw(rejected.header()); pipeline.flush();
-        ASSERT_TRUE(objects.get("1073741831", after)); EXPECT_EQ(after, memberBefore);
+        ASSERT_TRUE(objects.get("1073741825", after)); EXPECT_EQ(after, memberBefore);
         ASSERT_TRUE(objects.get("2147483649", after)); EXPECT_EQ(after, groupBefore);
-        EXPECT_FALSE(objects.get("1073741832", after));
+        EXPECT_FALSE(objects.get("1073741826", after));
         EXPECT_EQ(testing_db::getProducerSetCount("L2_NEXTHOP_GROUP_TABLE"), 0u);
     }
 }
+
+static std::string protectionKeyByField(Table &table, const std::string &field,
+                                         const std::string &expected)
+{
+    std::vector<std::string> keys;
+    table.getKeys(keys);
+    for (const auto &key : keys)
+    {
+        std::string value;
+        if (table.hget(key, field, value) && value == expected) return key;
+    }
+    return {};
+}
+
+TEST_F(FpmBindingTest, HldMemberIdentitySurvivesWireIdChangeAndPersistsFamily)
+{
+    auto first = bppWireGroup(0x80000005u, {bppWireMember()});
+    sync->onMsgRaw(first.header()); pipeline.flush();
+    Table objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME);
+    const auto original = protectionKeyByField(objects, "remote_vtep", "10.0.0.2");
+    ASSERT_FALSE(original.empty());
+    auto member = bppWireMember(0x40000019u);
+    member.l2nm_router_mac[5] = 9;
+    auto next = bppWireGroup(0x80000019u, {member});
+    auto *oldGroup = static_cast<l2_nhg_group_msg *>(NLMSG_DATA(first.header()));
+    auto *newGroup = static_cast<l2_nhg_group_msg *>(NLMSG_DATA(next.header()));
+    memcpy(newGroup->l2ng_esi, oldGroup->l2ng_esi, L2_NHG_ESI_LEN);
+    sync->onMsgRaw(next.header()); pipeline.flush();
+    std::vector<std::string> keys; objects.getKeys(keys);
+    EXPECT_EQ(keys.size(), 2u);
+    std::string value;
+    ASSERT_TRUE(objects.hget(original, "router_mac", value));
+    EXPECT_EQ(value, "02:00:00:00:00:09");
+    ASSERT_TRUE(objects.hget(original, "family", value));
+    EXPECT_EQ(value, "AF_INET");
+}
+
+TEST_F(FpmBindingTest, HldBindingUsesTranslatedGroupIdentity)
+{
+    auto group = bppWireGroup(bppGroupId(5000), {bppWireMember()});
+    sync->onMsgRaw(group.header()); send(frame()); pipeline.flush();
+    Table objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME), bindings(&db, "EVPN_ES_BACKUP_NHG_TABLE");
+    std::string id, members, esi;
+    ASSERT_TRUE(bindings.hget("PortChannel0", "nexthop_group", id));
+    EXPECT_NE(id, std::to_string(bppGroupId(5000)));
+    ASSERT_TRUE(objects.hget(id, "nexthop_group", members));
+    ASSERT_TRUE(objects.hget(id, "esi", esi));
+    EXPECT_FALSE(esi.empty());
+}
+
+TEST_F(FpmBindingTest, HldReplayStagesUpdatesUntilMarkerAndDiscardsInterruptedSnapshot)
+{
+    auto group = bppWireGroup(0x80000005u, {bppWireMember()});
+    sync->onMsgRaw(group.header()); pipeline.flush();
+    Table objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME);
+    const auto id = protectionKeyByField(objects, "remote_vtep", "10.0.0.2");
+    std::vector<FieldValueTuple> before, after;
+    ASSERT_TRUE(objects.get(id, before));
+    FpmLink session(sync.get(), 0);
+    auto changed = bppWireMember(); changed.l2nm_router_mac[5] = 9;
+    group = bppWireGroup(0x80000005u, {changed});
+    sync->onMsgRaw(group.header()); pipeline.flush();
+    ASSERT_TRUE(objects.get(id, after)); EXPECT_EQ(after, before);
+    sync->onFpmDisconnected(); pipeline.flush();
+    ASSERT_TRUE(objects.get(id, after)); EXPECT_EQ(after, before);
+}
+
+TEST_F(FpmBindingTest, HldEmptyReplaySweepsOnlyProtectionAfterMarker)
+{
+    auto group = bppWireGroup(0x80000005u, {bppWireMember()});
+    sync->onMsgRaw(group.header()); pipeline.flush();
+    Table objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME);
+    objects.set("17", {{"remote_vtep", "192.0.2.17"}});
+    FpmLink session(sync.get(), 0);
+    std::vector<std::string> keys; objects.getKeys(keys);
+    ASSERT_EQ(keys.size(), 3u);
+    nlmsghdr marker{}; marker.nlmsg_type = RTM_FPM_EVPN_MH_REPLAY_DONE;
+    marker.nlmsg_len = NLMSG_LENGTH(0);
+    sync->onMsgRaw(&marker); pipeline.flush();
+    objects.getKeys(keys);
+    EXPECT_EQ(keys, (std::vector<std::string>{"17"}));
+}
+
+TEST_F(FpmBindingTest, HldProcessRestartRebuildsMemberIdentityFromPublicRows)
+{
+    auto group = bppWireGroup(0x80000005u, {bppWireMember()});
+    sync->onMsgRaw(group.header()); pipeline.flush();
+    Table objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME);
+    const auto original = protectionKeyByField(objects, "remote_vtep", "10.0.0.2");
+    ASSERT_FALSE(original.empty());
+    sync = std::make_unique<BindingRouteSync>(&pipeline);
+    group = bppWireGroup(0x80000009u, {bppWireMember(0x40000099u)});
+    sync->onMsgRaw(group.header()); pipeline.flush();
+    std::vector<std::string> keys; objects.getKeys(keys);
+    size_t members = 0;
+    for (const auto &key : keys)
+    {
+        std::string address;
+        if (objects.hget(key, "remote_vtep", address))
+        {
+            ++members;
+            EXPECT_EQ(key, original);
+        }
+    }
+    EXPECT_EQ(members, 1u);
+}
+
+class FpmMemberDiagnosticTest : public FpmBindingTest,
+    public ::testing::WithParamInterface<int> {};
+
+TEST_P(FpmMemberDiagnosticTest, MalformedGroupLogsBothIdsAndSpecificReason)
+{
+    auto member = bppWireMember();
+    std::string reason;
+    switch (GetParam())
+    {
+    case 0: member.l2nm_family = 0; reason = "unsupported address family"; break;
+    case 1: memset(&member.l2nm_remote_vtep, 0, sizeof(member.l2nm_remote_vtep)); reason = "unspecified VTEP"; break;
+    case 2: memset(member.l2nm_router_mac, 0, 6); reason = "missing L3 router MAC"; break;
+    case 3: member.l2nm_router_mac[0] = 1; reason = "multicast L3 router MAC"; break;
+    case 4: member.l2nm_type = 2; reason = "unsupported Member type"; break;
+    case 5: member.l2nm_nh_id = 0x50000007u; reason = "invalid Member ID type"; break;
+    default: reason = "duplicate or unsorted Member ID"; break;
+    }
+    std::vector<l2_nhg_member_msg> members{member};
+    if (GetParam() >= 6)
+    {
+        if (GetParam() == 7) members[0].l2nm_nh_id++;
+        members.push_back(member);
+    }
+    auto group = bppWireGroup(0x80000005u, members);
+    const auto priority = Logger::getMinPrio();
+    Logger::swssOutputNotify("fpmsyncd", "STDOUT");
+    Logger::setMinPrio(Logger::SWSS_WARN);
+    testing::internal::CaptureStdout();
+    testing_db::resetOperationCounters();
+    sync->onMsgRaw(group.header()); pipeline.flush();
+    const auto output = testing::internal::GetCapturedStdout();
+    Logger::setMinPrio(priority);
+    Logger::swssOutputNotify("fpmsyncd", "SYSLOG");
+    EXPECT_NE(output.find("group=2147483653"), std::string::npos) << output;
+    EXPECT_NE(output.find("member=" + std::to_string(member.l2nm_nh_id)), std::string::npos) << output;
+    EXPECT_NE(output.find("reason=" + reason), std::string::npos) << output;
+    EXPECT_EQ(testing_db::getProducerSetCount(APP_L2_NEXTHOP_GROUP_TABLE_NAME), 0u);
+}
+
+INSTANTIATE_TEST_SUITE_P(ValidationReasons, FpmMemberDiagnosticTest, ::testing::Range(0, 8));

@@ -4276,3 +4276,18 @@ TEST_F(BpProtectionFsmTest, CleanupRetryCounterAndDeadlineCannotOverflow)
     bridgeFault.clear(); ++now; protection->doTask(*protection->m_fsmTimer);
     EXPECT_EQ(refs(), 0u);
 }
+
+TEST_F(L2ProtectionTest, PublicEsiRecoversGroupWithoutPrivateOwnershipIndex)
+{
+    member("1073741825");
+    auto consumer = dynamic_cast<Consumer *>(builder->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+    ASSERT_NE(consumer, nullptr);
+    consumer->m_toSync.emplace("2147483649", KeyOpFieldsValuesTuple{
+        "2147483649", SET_COMMAND,
+        {{"nexthop_group", "1073741825"}, {"esi", "00:00:00:00:00:00:00:00:00:01"}}});
+    builder->doL2NhgTask(*consumer);
+    step();
+    EXPECT_EQ(builder->m_protectionGroups.count("2147483649"), 1u);
+    EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649"));
+    EXPECT_EQ(builder->m_nhg_nh.count("2147483649"), 0u);
+}

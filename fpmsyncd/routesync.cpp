@@ -7,10 +7,10 @@
 #include "ipprefix.h"
 #include "dbconnector.h"
 #include "lib/orch_zmq_config.h"
-#include "lib/fpm_protection_ids.h"
 #include "producerstatetable.h"
 #include "fpmsyncd/fpmlink.h"
 #include "fpmsyncd/routesync.h"
+#include "fpmsyncd/protectionstate.h"
 #include "fpmsyncd/macsync.h"
 #include "fpmsyncd/fpm/fpm.h"
 #include "macaddress.h"
@@ -27,49 +27,36 @@ using namespace std;
 using namespace swss;
 
 namespace {
-const string fpmGroupField = "nexthop_group";
-const string fpmTypeField = "type";
-const vector<FieldValueTuple> fpmIdRecord{{"NULL", "NULL"}};
 bool protectionIdType(uint32_t id, fpm_nhg_type type)
 {
     return NHG_ID_TYPE(id) == static_cast<uint32_t>(type);
 }
 
-bool protectionMemberFields(const l2_nhg_member_msg &msg, vector<FieldValueTuple> &fields)
+bool protectionMemberFields(const l2_nhg_member_msg &msg, vector<FieldValueTuple> &fields,
+                            const char *&reason)
 {
     // Dedicated protection IDs stay disjoint from kernel L2 objects. A valid
     // L2 protection Member is accepted but remains inert in L2NhgOrch.
-    if (!protectionIdType(msg.l2nm_nh_id, FPM_NHG_TYPE_L3_BPP_NH) ||
-        (msg.l2nm_type != L2_NHG_MEMBER_TYPE_L2 && msg.l2nm_type != L2_NHG_MEMBER_TYPE_L3) ||
-        (msg.l2nm_family != AF_INET && msg.l2nm_family != AF_INET6)) return false;
+    auto reject = [&](const char *why) { reason = why; return false; };
+    if (!protectionIdType(msg.l2nm_nh_id, FPM_NHG_TYPE_L3_BPP_NH)) return reject("invalid Member ID type");
+    if (msg.l2nm_type != L2_NHG_MEMBER_TYPE_L2 && msg.l2nm_type != L2_NHG_MEMBER_TYPE_L3)
+        return reject("unsupported Member type");
+    if (msg.l2nm_family != AF_INET && msg.l2nm_family != AF_INET6) return reject("unsupported address family");
     const auto *vtep = reinterpret_cast<const uint8_t *>(&msg.l2nm_remote_vtep);
     const auto addressSize = msg.l2nm_family == AF_INET ? sizeof(in_addr) : sizeof(in6_addr);
-    if (all_of(vtep, vtep + addressSize, [](uint8_t byte) { return byte == 0; })) return false;
+    if (all_of(vtep, vtep + addressSize, [](uint8_t byte) { return byte == 0; })) return reject("unspecified VTEP");
     const bool missingMac = all_of(begin(msg.l2nm_router_mac), end(msg.l2nm_router_mac),
                                   [](uint8_t b) { return b == 0; });
     const bool routed = msg.l2nm_type == L2_NHG_MEMBER_TYPE_L3;
-    if (routed && (missingMac || (msg.l2nm_router_mac[0] & 1))) return false;
+    if (routed && missingMac) return reject("missing L3 router MAC");
+    if (routed && (msg.l2nm_router_mac[0] & 1)) return reject("multicast L3 router MAC");
     char address[INET6_ADDRSTRLEN];
-    if (!inet_ntop(msg.l2nm_family, &msg.l2nm_remote_vtep, address, sizeof(address))) return false;
-    // Explicitly clear a preceding routed Member's RMAC on replacement.
+    if (!inet_ntop(msg.l2nm_family, &msg.l2nm_remote_vtep, address, sizeof(address))) return reject("invalid VTEP encoding");
+    // Deferred L2 rows have no routed MAC requirement.
     fields = {{"remote_vtep", address}, {"type", routed ? "l3" : "l2"},
-              {"router_mac", routed ? MacAddress(msg.l2nm_router_mac).to_string() : ""}};
+              {"router_mac", routed ? MacAddress(msg.l2nm_router_mac).to_string() : ""},
+              {"family", msg.l2nm_family == AF_INET ? "AF_INET" : "AF_INET6"}};
     return true;
-}
-enum class FpmRowKind { Invalid, Member, Group };
-FpmRowKind fpmRowKind(const vector<FieldValueTuple> &row)
-{
-    bool group = false, typed = false, member = false;
-    for (const auto &field : row)
-    {
-        if (fvField(field) == fpmGroupField) group = true;
-        if (fvField(field) == fpmTypeField)
-        {
-            typed = true; member = fvValue(field) == "l3" || fvValue(field) == "l2";
-        }
-    }
-    if (group) return typed ? FpmRowKind::Invalid : FpmRowKind::Group;
-    return member ? FpmRowKind::Member : FpmRowKind::Invalid;
 }
 }
 
@@ -227,11 +214,7 @@ RouteSync::RouteSync(RedisPipeline *pipeline) :
     m_evpn_shlTable(pipeline, "EVPN_SPLIT_HORIZON_TABLE", true),
     m_evpn_dfTable(pipeline, "EVPN_DF_TABLE", true),
     m_evpn_esBackupNhgTable(pipeline, "EVPN_ES_BACKUP_NHG_TABLE", true),
-    m_fpmProtectionPipeline(pipeline),
-    m_fpmL2Rows(pipeline->getDBConnector(), APP_L2_NEXTHOP_GROUP_TABLE_NAME),
-    m_fpmL2Ids(pipeline->getDBConnector(), FPM_PROTECTION_ID_TABLE),
-    m_fpmL2Table(pipeline, APP_L2_NEXTHOP_GROUP_TABLE_NAME, true),
-    m_fpmL2Pending(pipeline->getDBConnector(), m_fpmL2Table.getStateHashPrefix() + APP_L2_NEXTHOP_GROUP_TABLE_NAME),
+    m_fpmProtection(new FpmProtectionState(pipeline, m_evpn_esBackupNhgTable)),
     m_warmStartHelper(pipeline, m_routeTable.get(), APP_ROUTE_TABLE_NAME, "bgp", "bgp"),
     m_srv6MySidTable(pipeline, APP_SRV6_MY_SID_TABLE_NAME, true),
     m_srv6SidListTable(pipeline, APP_SRV6_SID_LIST_TABLE_NAME, true),
@@ -241,7 +224,7 @@ RouteSync::RouteSync(RedisPipeline *pipeline) :
     /* EVPN MH entries must be reconciled into their own tables, not into ROUTE_TABLE */
     m_warmStartHelper.registerTable(pipeline, &m_evpn_shlTable, m_evpn_shlTable.getTableName());
     m_warmStartHelper.registerTable(pipeline, &m_evpn_dfTable, m_evpn_dfTable.getTableName());
-    // Protection bindings are flushed/replayed with FPM, not retained by route warm reconciliation.
+    // Protection uses its own complete-snapshot replay, independently of route warm reconciliation.
     m_nl_sock = nl_socket_alloc();
     nl_connect(m_nl_sock, NETLINK_ROUTE);
     rtnl_link_alloc_cache(m_nl_sock, AF_UNSPEC, &m_link_cache);
@@ -2526,72 +2509,17 @@ void RouteSync::onEvpnDfMsg(struct nlmsghdr *h, int len)
     }
 }
 
-void RouteSync::resetFpmProtectionState(DBConnector& db)
+void RouteSync::beginFpmProtectionReplay()
 {
-    m_fpmProtectionPipeline->flush();
-    // This table is exclusively FPM-owned. Read persisted keys as well as the
-    // process cache so restart after a crash cannot retain recycled NHG IDs.
-    Table bindings(&db, "EVPN_ES_BACKUP_NHG_TABLE");
-    Table pendingBindings(&db, m_evpn_esBackupNhgTable.getStateHashPrefix() + "EVPN_ES_BACKUP_NHG_TABLE");
-    vector<string> keys;
-    bindings.getKeys(keys);
-    set<string> stale(keys.begin(), keys.end());
-    pendingBindings.getKeys(keys); stale.insert(keys.begin(), keys.end());
-    for (const auto &binding : m_evpnBackupNhgIndexes)
-        stale.insert(binding.first);
-    for (const auto &key : stale)
-        m_evpn_esBackupNhgTable.del(key);
-    m_fpmProtectionPipeline->flush();
-    for (const auto &key : stale)
-    {
-        bindings.del(key); pendingBindings.del(key);
-    }
+    m_fpmProtection->beginReplay();
     m_evpnBackupNhgInterfaces.clear();
     m_evpnBackupNhgIndexes.clear();
-    vector<string> objects;
-    // Enumerate only keys this producer accepted. Row shape determines kind;
-    // neither Member type nor an unconfirmed FRR mask identifies every orphan
-    // Group after a crash. Kernel/fdbsyncd keys never enter this private index.
-    m_fpmL2Ids.getKeys(objects);
-    const bool kinds[] = {true, false}; // Groups before Members.
-    for (bool groupKind : kinds)
-    {
-        vector<string> withdrawn;
-        for (const auto &key : objects)
-        {
-            if (!hasFpmProtectionId(m_fpmL2Ids, key)) continue;
-            vector<FieldValueTuple> row;
-            if (!readFpmL2Row(key, row))
-            {
-                // Cancel any queued publication before forgetting a record
-                // left by a crash between recording the ID and SET.
-                m_fpmL2Table.del(key); withdrawn.push_back(key); continue;
-            }
-            const auto kind = fpmRowKind(row);
-            if (kind == FpmRowKind::Invalid)
-            {
-                SWSS_LOG_ERROR("Preserve inconsistent FPM object id=%s during reset", key.c_str());
-                continue;
-            }
-            if ((kind == FpmRowKind::Group) == groupKind)
-            {
-                m_fpmL2Table.del(key); withdrawn.push_back(key);
-            }
-        }
-        // Make withdrawal durable before dropping the accepted-key record.
-        // A crash at any point leaves either a retryable key or no object.
-        m_fpmProtectionPipeline->flush();
-        for (const auto &key : withdrawn)
-        {
-            // ProducerStateTable DEL is staged until consumer POP. Remove the
-            // exact owned hash too: replay must not see an old committed row.
-            // The queued DEL still notifies SWSS to retire cached SAI objects.
-            m_fpmL2Rows.del(key);
-            m_fpmL2Pending.del(key);
-            m_fpmL2Ids.del(key);
-        }
-    }
-    SWSS_LOG_NOTICE("Reset FPM protection bindings before session: %zu rows", stale.size());
+}
+
+void RouteSync::onFpmDisconnected()
+{
+    m_fpmInterface = nullptr;
+    m_fpmProtection->discardReplay();
 }
 
 void RouteSync::onEvpnEsBackupNhgMsg(struct nlmsghdr *h, int len)
@@ -2600,11 +2528,13 @@ void RouteSync::onEvpnEsBackupNhgMsg(struct nlmsghdr *h, int len)
     if (h->nlmsg_type != RTM_FPM_ADD_EVPN_ES_BACKUP_NHG &&
         h->nlmsg_type != RTM_FPM_DEL_EVPN_ES_BACKUP_NHG)
     {
+        m_fpmProtection->rejectReplay();
         SWSS_LOG_ERROR("Unexpected FPM backup binding type %u", h->nlmsg_type);
         return;
     }
     if (h->nlmsg_len != NLMSG_LENGTH(sizeof(evpn_backup_nhg_msg)) || len != 0)
     {
+        m_fpmProtection->rejectReplay();
         SWSS_LOG_ERROR("Malformed FPM backup binding length %u (extra %d)", h->nlmsg_len, len);
         return;
     }
@@ -2613,6 +2543,7 @@ void RouteSync::onEvpnEsBackupNhgMsg(struct nlmsghdr *h, int len)
     const bool deleting = h->nlmsg_type == RTM_FPM_DEL_EVPN_ES_BACKUP_NHG;
     if (binding.ebnm_ifindex <= 0 || (!deleting && binding.ebnm_backup_nhg_id == 0))
     {
+        m_fpmProtection->rejectReplay();
         SWSS_LOG_ERROR("Invalid FPM backup binding ifindex=%d nhg=%u", binding.ebnm_ifindex,
                        binding.ebnm_backup_nhg_id);
         return;
@@ -2621,6 +2552,7 @@ void RouteSync::onEvpnEsBackupNhgMsg(struct nlmsghdr *h, int len)
     if (binding.ebnm_backup_nhg_id != 0 &&
         !protectionIdType(binding.ebnm_backup_nhg_id, FPM_NHG_TYPE_L3_BPP))
     {
+        m_fpmProtection->rejectReplay();
         SWSS_LOG_WARN("Reject FPM binding with non-protection Group id=%u", binding.ebnm_backup_nhg_id);
         return;
     }
@@ -2640,6 +2572,7 @@ void RouteSync::onEvpnEsBackupNhgMsg(struct nlmsghdr *h, int len)
     }
     else
     {
+        if (!deleting) m_fpmProtection->rejectReplay();
         SWSS_LOG_WARN("Rejecting unresolved FPM backup binding ifindex=%d type=%u; replay required",
                       binding.ebnm_ifindex, h->nlmsg_type);
         return;
@@ -2653,7 +2586,7 @@ void RouteSync::onEvpnEsBackupNhgMsg(struct nlmsghdr *h, int len)
     }
 
     auto erase = [&](const string &name) {
-        m_evpn_esBackupNhgTable.del(name);
+        m_fpmProtection->binding(name, 0, true);
         SWSS_LOG_NOTICE("FPM backup binding DEL interface=%s", name.c_str());
     };
     if (deleting)
@@ -2676,76 +2609,28 @@ void RouteSync::onEvpnEsBackupNhgMsg(struct nlmsghdr *h, int len)
     {
         m_evpnBackupNhgInterfaces.erase(owner->second);
     }
-    vector<FieldValueTuple> fields{{"nexthop_group", to_string(binding.ebnm_backup_nhg_id)}};
-    m_evpn_esBackupNhgTable.set(key, fields);
+    if (!m_fpmProtection->binding(key, binding.ebnm_backup_nhg_id, false)) return;
     m_evpnBackupNhgInterfaces[binding.ebnm_ifindex] = key;
     m_evpnBackupNhgIndexes[key] = binding.ebnm_ifindex;
     SWSS_LOG_NOTICE("FPM backup binding SET interface=%s nhg=%u", key.c_str(),
                     binding.ebnm_backup_nhg_id);
 }
 
-bool RouteSync::readFpmL2Row(const string &key, vector<FieldValueTuple> &fields)
-{
-    // A producer SET is stored under the state prefix until consumer POP.
-    // Prefer the latest staged complete object; retain the committed fallback.
-    return m_fpmL2Pending.get(key, fields) || m_fpmL2Rows.get(key, fields);
-}
-
-bool RouteSync::canWriteFpmL2Object(uint32_t id, bool group)
-{
-    const string key = to_string(id);
-    vector<FieldValueTuple> existing;
-    if (readFpmL2Row(key, existing))
-    {
-        const auto kind = fpmRowKind(existing);
-        if (!hasFpmProtectionId(m_fpmL2Ids, key) || kind == FpmRowKind::Invalid ||
-            (kind == FpmRowKind::Group) != group)
-        {
-            SWSS_LOG_WARN("Reject FPM L2 %s id=%u: key belongs to another object/producer", group ? "group" : "member", id);
-            return false;
-        }
-    }
-    return true;
-}
-
-bool RouteSync::writeFpmL2Object(uint32_t id, bool group, bool deleting,
-                                 const vector<FieldValueTuple> &fields)
-{
-    const string key = to_string(id);
-    m_fpmProtectionPipeline->flush();
-    if (!canWriteFpmL2Object(id, group)) return false;
-    vector<FieldValueTuple> existing;
-    if (deleting && !readFpmL2Row(key, existing))
-    {
-        m_fpmL2Ids.del(key);
-        return true;
-    }
-    if (deleting)
-    {
-        m_fpmL2Table.del(key);
-        m_fpmProtectionPipeline->flush();
-        m_fpmL2Rows.del(key); m_fpmL2Pending.del(key); m_fpmL2Ids.del(key);
-    }
-    else
-    {
-        // Record before publishing: a crash can leave an empty index entry,
-        // never an untracked successfully published Group. HLD row fields only.
-        m_fpmL2Ids.set(key, fpmIdRecord);
-        m_fpmL2Table.set(key, fields);
-    }
-    return true;
-}
-
 void RouteSync::onL2ProtectionMsg(struct nlmsghdr *h)
 {
     if (h->nlmsg_type < RTM_FPM_ADD_L2_NEXTHOP || h->nlmsg_type > RTM_FPM_DEL_L2_NEXTHOP_GROUP)
-    { SWSS_LOG_WARN("Invalid FPM L2 object operation"); return; }
+    {
+        m_fpmProtection->rejectReplay();
+        SWSS_LOG_WARN("Invalid FPM L2 object operation");
+        return;
+    }
     const bool member = h->nlmsg_type == RTM_FPM_ADD_L2_NEXTHOP || h->nlmsg_type == RTM_FPM_DEL_L2_NEXTHOP;
     const bool deleting = h->nlmsg_type == RTM_FPM_DEL_L2_NEXTHOP || h->nlmsg_type == RTM_FPM_DEL_L2_NEXTHOP_GROUP;
     const size_t payload = member ? sizeof(l2_nhg_member_msg) : sizeof(l2_nhg_group_msg);
     if (h->nlmsg_len < NLMSG_LENGTH(payload) ||
         h->nlmsg_len > FPM_MAX_MSG_LEN - FPM_MSG_HDR_LEN)
     {
+        m_fpmProtection->rejectReplay();
         SWSS_LOG_ERROR("Truncated FPM L2 protection object");
         return;
     }
@@ -2755,23 +2640,31 @@ void RouteSync::onL2ProtectionMsg(struct nlmsghdr *h)
         memcpy(&msg, NLMSG_DATA(h), sizeof(msg));
         if (h->nlmsg_len != NLMSG_LENGTH(sizeof(msg)))
         {
+            m_fpmProtection->rejectReplay();
             SWSS_LOG_ERROR("Invalid FPM member length");
             return;
         }
         if (!protectionIdType(msg.l2nm_nh_id, FPM_NHG_TYPE_L3_BPP_NH))
         {
+            m_fpmProtection->rejectReplay();
             SWSS_LOG_WARN("Reject FPM Member with wrong ID type id=%u", msg.l2nm_nh_id);
             return;
         }
         // Withdrawals need only the valid Member ID, even after a rejected ADD.
-        if (deleting) { writeFpmL2Object(msg.l2nm_nh_id, false, true, {}); return; }
-        vector<FieldValueTuple> fields;
-        if (!protectionMemberFields(msg, fields))
+        if (deleting)
         {
-            SWSS_LOG_WARN("Invalid FPM L3 Member id=%u", msg.l2nm_nh_id);
+            m_fpmProtection->member(msg.l2nm_nh_id, {}, true);
             return;
         }
-        writeFpmL2Object(msg.l2nm_nh_id, false, false, fields);
+        vector<FieldValueTuple> fields;
+        const char *reason = "invalid Member";
+        if (!protectionMemberFields(msg, fields, reason))
+        {
+            m_fpmProtection->rejectReplay();
+            SWSS_LOG_WARN("Reject FPM protection Member member=%u reason=%s", msg.l2nm_nh_id, reason);
+            return;
+        }
+        m_fpmProtection->member(msg.l2nm_nh_id, fields, false);
         return;
     }
     l2_nhg_group_msg header;
@@ -2779,36 +2672,48 @@ void RouteSync::onL2ProtectionMsg(struct nlmsghdr *h)
     if (header.l2ng_count > L2_NHG_MAX_MEMBERS ||
         h->nlmsg_len != NLMSG_LENGTH(L2_NHG_GROUP_MSG_LEN(header.l2ng_count)))
     {
+        m_fpmProtection->rejectReplay();
         SWSS_LOG_ERROR("Invalid FPM group count/length");
         return;
     }
     if (!protectionIdType(header.l2ng_nhg_id, FPM_NHG_TYPE_L3_BPP))
-    { SWSS_LOG_WARN("Reject FPM Group with wrong ID type id=%u", header.l2ng_nhg_id); return; }
-    if (deleting) { writeFpmL2Object(header.l2ng_nhg_id, true, true, {}); return; }
+    {
+        m_fpmProtection->rejectReplay();
+        SWSS_LOG_WARN("Reject FPM Group with wrong ID type id=%u", header.l2ng_nhg_id);
+        return;
+    }
+    if (deleting)
+    {
+        m_fpmProtection->group(header.l2ng_nhg_id, {}, {}, true);
+        return;
+    }
     vector<pair<uint32_t, vector<FieldValueTuple>>> staged;
-    string list;
     uint32_t previous = 0;
     for (uint32_t i = 0; i < header.l2ng_count; ++i)
     {
         l2_nhg_member_msg entry;
         memcpy(&entry, static_cast<const char*>(NLMSG_DATA(h)) + sizeof(header) + i * sizeof(entry), sizeof(entry));
         vector<FieldValueTuple> fields;
-        if (entry.l2nm_nh_id <= previous || !protectionMemberFields(entry, fields))
-        { SWSS_LOG_WARN("Invalid FPM Group Member id=%u", entry.l2nm_nh_id); return; }
-        if (i) list += ",";
-        list += to_string(entry.l2nm_nh_id);
+        const char *reason = "duplicate or unsorted Member ID";
+        if (entry.l2nm_nh_id <= previous || !protectionMemberFields(entry, fields, reason))
+        {
+            m_fpmProtection->rejectReplay();
+            SWSS_LOG_WARN("Reject FPM protection Group group=%u member=%u reason=%s",
+                          header.l2ng_nhg_id, entry.l2nm_nh_id, reason);
+            return;
+        }
         previous = entry.l2nm_nh_id;
         staged.emplace_back(static_cast<uint32_t>(entry.l2nm_nh_id), std::move(fields));
     }
-    // Validate the entire snapshot before publishing any Member or Group row.
-    // ESI is opaque wire context; APPL_DB still joins solely on the supplied ID.
-    m_fpmProtectionPipeline->flush();
-    if (!canWriteFpmL2Object(header.l2ng_nhg_id, true)) return;
-    for (const auto &entry : staged)
-        if (!canWriteFpmL2Object(entry.first, false)) return;
-    for (const auto &entry : staged)
-        if (!writeFpmL2Object(entry.first, false, false, entry.second)) return;
-    writeFpmL2Object(header.l2ng_nhg_id, true, false, {{"nexthop_group", list}});
+    static const char hex[] = "0123456789abcdef";
+    string esi;
+    for (size_t i = 0; i < sizeof(header.l2ng_esi); ++i)
+    {
+        if (i) esi += ':';
+        esi += hex[header.l2ng_esi[i] >> 4];
+        esi += hex[header.l2ng_esi[i] & 0xf];
+    }
+    m_fpmProtection->group(header.l2ng_nhg_id, esi, staged, false);
 }
 
 void RouteSync::onMsgRaw(struct nlmsghdr *h)
@@ -2837,11 +2742,13 @@ void RouteSync::onMsgRaw(struct nlmsghdr *h)
     if (h->nlmsg_type == RTM_FPM_EVPN_MH_REPLAY_DONE)
     {
         if (h->nlmsg_len != NLMSG_LENGTH(0))
+        {
+            m_fpmProtection->rejectReplay();
             SWSS_LOG_ERROR("Invalid FPM protection replay-done length %u", h->nlmsg_len);
+        }
         else
         {
-            m_fpmProtectionPipeline->flush();
-            SWSS_LOG_NOTICE("Received FPM protection replay-done; SAI readiness remains independent");
+            m_fpmProtection->completeReplay();
         }
         return;
     }
@@ -2884,6 +2791,9 @@ void RouteSync::onMsgRaw(struct nlmsghdr *h)
     len = (int)(h->nlmsg_len - NLMSG_LENGTH(hdr_len));
     if (len < 0) 
     {
+        if (h->nlmsg_type == RTM_FPM_ADD_EVPN_ES_BACKUP_NHG ||
+            h->nlmsg_type == RTM_FPM_DEL_EVPN_ES_BACKUP_NHG)
+            m_fpmProtection->rejectReplay();
         SWSS_LOG_ERROR("%s: Message received from netlink is of a broken size %d %zu",
             __PRETTY_FUNCTION__, h->nlmsg_len,
             (size_t)NLMSG_LENGTH(hdr_len));

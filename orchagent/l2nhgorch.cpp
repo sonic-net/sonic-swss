@@ -25,6 +25,18 @@ extern sai_next_hop_api_t*       sai_next_hop_api;
 namespace
 {
 const string protectionTypeField = "type";
+
+bool hasProtectionGroupIdentity(const string &key, const map<string, string> &fields)
+{
+    if (!fields.count("esi")) return false;
+    try
+    {
+        size_t length = 0;
+        const auto id = stoull(key, &length);
+        return length == key.size() && id <= UINT32_MAX && (id >> 28) == 8;
+    }
+    catch (const exception &) { return false; }
+}
 }
 
 #define NHG_DELIMITER ','
@@ -874,7 +886,8 @@ void L2NhgOrch::doL2NhgTask(Consumer &consumer)
         {
             map<string, string> fields;
             for (const auto &fv : kfvFieldsValues(t)) fields[fvField(fv)] = fvValue(fv);
-            const bool typed = fields.count(protectionTypeField) || hasFpmProtectionId(m_fpmL2Ids, key);
+            const bool typed = fields.count(protectionTypeField) || hasProtectionGroupIdentity(key, fields) ||
+                               hasFpmProtectionId(m_fpmL2Ids, key);
             if (typed) status = updateProtectionRow(t);
             else if (m_protectionMembers.count(key) || m_protectionGroups.count(key))
             {
