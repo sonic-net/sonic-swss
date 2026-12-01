@@ -342,7 +342,8 @@ def test_real_kernel_fdbsyncd_members_groups_and_asic_objects_survive_fpm_reset(
                     TUNNEL:{oid:bpp.asic.get_entry(TUNNEL,oid) for oid in tunnel_ids}}
         snapshot=poll(hardware)
         bpp.policy(); install(bpp,bpp_fpm); bpp.path('PRIMARY')
-        # Both FPM object kinds and operations must reject EVERY legacy key.
+        # Tagged wire IDs may be valid FPM inputs, but translation must keep
+        # every legacy numeric APP key and its ASIC objects independent.
         for identifier in ids:
             bpp_fpm.send(member_frame(identifier,bpp.ip))
             bpp_fpm.send(member_frame(identifier,bpp.ip,deleting=True))
