@@ -1105,11 +1105,11 @@ def test_complete_intent_withdrawal_flushes_once_only_if_port_remains_down(bpp,c
     stable(no_duplicate_flush,duration=0.5)
 
 
-def test_fpm_row_flush_and_ordered_replay_with_policy_preserve_primary_entries(bpp):
+def test_explicit_binding_withdrawal_and_restore_keep_primary_entries_during_hold(bpp):
     entries=primary_forwarding_entries(bpp); bpp.start(); bpp.link(False); bpp.path('PROTECTION'); old_group=group_oid(bpp); since=len(bpp.trace())
     bpp.config.update_entry(CONFIG,bpp.po,{'t_binding_hold_ms':'30000'})
-    # Real queued consumer retirement. Full TCP/coalesced replay remains the
-    # separate recovery boundary; this case verifies the protection intent gate.
+    # Explicit withdrawal exercises the bounded pending hold. Connection replay
+    # is tested separately through the real TCP FPM snapshot/marker flow.
     _,old_tunnel=peer(bpp)
     bpp.delete_app(BINDING,bpp.po); bpp.wait_runtime(last_event='binding_pending')
     bpp.delete_app(OBJECTS,str(bpp.group_id)); bpp.delete_app(OBJECTS,str(bpp.member_id))
