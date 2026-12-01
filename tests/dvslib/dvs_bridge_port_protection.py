@@ -558,6 +558,8 @@ def bpp(bpp_instrumented, request):
             path.mkdir(parents=True,exist_ok=True)
             try:
                 snapshot = dict(nodeid=request.node.nodeid,state=instance.state(),
+                    app_objects={key:instance.app_db.get_entry(OBJECTS,key) for key in instance.app_db.get_keys(OBJECTS)},
+                    app_bindings={key:instance.app_db.get_entry(BINDING,key) for key in instance.app_db.get_keys(BINDING)},
                     trace=instance.trace()[trace_start:],events=instance.events()[-50:],
                     fault=run(instance.dvs,['cat',instance.instrumented.control]))
             except Exception as error:
