@@ -370,7 +370,7 @@ tests_fpmsyncd_SOURCES = fpmsyncd/test_fpmlink.cpp \
                          fpmsyncd/receive_srv6_mysids_ut.cpp \
                          fpmsyncd/ut_helpers_fpmsyncd.cpp \
                          fpmsyncd/fpmsyncd_evpn_mh_ut.cpp \
-                  fpmsyncd/protectionstate_ut.cpp \
+                         fpmsyncd/protectionstate_ut.cpp \
                          fpmsyncd/fpm_fdbsyncd_ownership_ut.cpp \
                          fpmsyncd/macsync_ut.cpp \
                          fdbsyncd/fake_warmstartassist.cpp \

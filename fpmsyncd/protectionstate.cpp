@@ -109,7 +109,8 @@ bool FpmProtectionState::readRow(const string &key, Fields &fields)
 
 void FpmProtectionState::rebuildIdentities()
 {
-    m_memberIds.clear(); m_groupIds.clear();
+    m_memberIds.clear();
+    m_groupIds.clear();
     for (const auto &row : m_work.rows)
     {
         const auto identity = groupId(row.first) ? field(row.second, "esi") : memberIdentity(row.second);
@@ -126,8 +127,12 @@ void FpmProtectionState::load()
 {
     m_pipeline->flush();
     m_healthy = true;
-    m_committed = {}; m_orphans.clear(); m_reserved.clear();
-    m_wireMembers.clear(); m_wireGroups.clear(); m_unresolvedBindings.clear();
+    m_committed = {};
+    m_orphans.clear();
+    m_reserved.clear();
+    m_wireMembers.clear();
+    m_wireGroups.clear();
+    m_unresolvedBindings.clear();
     m_next = {};
     for (const auto &counter : vector<pair<string, uint32_t *>>{{"member", &m_next.member}, {"group", &m_next.group}})
     {
@@ -182,7 +187,8 @@ void FpmProtectionState::load()
     for (Table *table : {&m_bindings, &m_pendingBindings})
     {
         table->getKeys(current);
-        keys.insert(current.begin(), current.end()); current.clear();
+        keys.insert(current.begin(), current.end());
+        current.clear();
     }
     for (const auto &key : keys)
     {
@@ -195,7 +201,8 @@ void FpmProtectionState::load()
         }
     }
     m_work = m_committed;
-    m_dirtyRows.clear(); m_dirtyBindings.clear();
+    m_dirtyRows.clear();
+    m_dirtyBindings.clear();
     rebuildIdentities();
 }
 
@@ -203,7 +210,8 @@ void FpmProtectionState::beginReplay()
 {
     load();
     m_work = {};
-    m_replaying = true; m_invalidReplay = false;
+    m_replaying = true;
+    m_invalidReplay = false;
     SWSS_LOG_NOTICE("Stage FPM protection replay; retain committed objects until REPLAY_DONE");
 }
 
@@ -215,7 +223,8 @@ void FpmProtectionState::rejectReplay()
 void FpmProtectionState::discardReplay()
 {
     if (!m_replaying) return;
-    m_replaying = false; m_invalidReplay = false;
+    m_replaying = false;
+    m_invalidReplay = false;
     load();
     SWSS_LOG_NOTICE("Discard incomplete FPM protection replay; committed objects retained");
 }
@@ -285,7 +294,8 @@ bool FpmProtectionState::add(uint32_t wireGroup, const string &esi, const Member
     catch (const exception &e)
     {
         SWSS_LOG_WARN("Reject FPM protection snapshot group=%u reason=%s", wireGroup, e.what());
-        rejectReplay(); return false;
+        rejectReplay();
+        return false;
     }
     m_next = next;
     m_reserved.insert(reserved.begin(), reserved.end());
@@ -296,7 +306,11 @@ bool FpmProtectionState::add(uint32_t wireGroup, const string &esi, const Member
         m_work.rows[row.first] = row.second;
         m_dirtyRows.insert(row.first);
     }
-    if (hasGroup) { m_groupIds[esi] = id; m_wireGroups[wireGroup] = id; }
+    if (hasGroup)
+    {
+        m_groupIds[esi] = id;
+        m_wireGroups[wireGroup] = id;
+    }
     resolveBindings();
     return m_replaying || publish(false);
 }
@@ -338,7 +352,10 @@ void FpmProtectionState::resolveBindings()
         const auto group = m_wireGroups.find(pending->second);
         if (group == m_wireGroups.end() || !m_work.rows.count(group->second) ||
             field(m_work.rows.at(group->second), "nexthop_group").empty())
-        { ++pending; continue; }
+        {
+            ++pending;
+            continue;
+        }
         m_work.bindings[pending->first] = group->second;
         m_dirtyBindings.insert(pending->first);
         pending = m_unresolvedBindings.erase(pending);
@@ -389,7 +406,9 @@ void FpmProtectionState::eraseRows(const vector<uint32_t> &ids)
     for (const auto id : owned)
     {
         const auto key = to_string(id);
-        m_rows.del(key); m_pending.del(key); m_idWriter.del(key);
+        m_rows.del(key);
+        m_pending.del(key);
+        m_idWriter.del(key);
         m_reserved.erase(id);
     }
     m_pipeline->flush();
@@ -420,7 +439,8 @@ bool FpmProtectionState::publish(bool completeSnapshot)
         {
             SWSS_LOG_ERROR("Preserve conflicting protection row SONiC id=%u", id);
             m_healthy = false;
-            rejectReplay(); return false;
+            rejectReplay();
+            return false;
         }
     }
     if (m_next.member != m_persisted.member || m_next.group != m_persisted.group)
@@ -458,7 +478,11 @@ bool FpmProtectionState::publish(bool completeSnapshot)
             deletedBindings.push_back(name);
         }
     m_pipeline->flush();
-    for (const auto &key : deletedBindings) { m_bindings.del(key); m_pendingBindings.del(key); }
+    for (const auto &key : deletedBindings)
+    {
+        m_bindings.del(key);
+        m_pendingBindings.del(key);
+    }
     for (const bool group : {true, false})
     {
         vector<uint32_t> deleted;
@@ -489,7 +513,8 @@ bool FpmProtectionState::publish(bool completeSnapshot)
         if (binding != m_work.bindings.end()) m_committed.bindings[name] = binding->second;
         else m_committed.bindings.erase(name);
     }
-    m_dirtyRows.clear(); m_dirtyBindings.clear();
+    m_dirtyRows.clear();
+    m_dirtyBindings.clear();
     if (completeSnapshot) m_orphans.clear();
     return true;
 }
