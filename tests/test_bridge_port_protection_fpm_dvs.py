@@ -286,13 +286,15 @@ def test_cli_through_fpm_and_swss_show_reports_confirmed_readback(bpp,bpp_fpm):
 
 
 def test_largest_transport_sized_group_is_decoded_without_count_wrap(bpp,bpp_fpm):
-    members=[(0x40000001+i,'10.11.%d.%d'%(i//250,i%250+1),bpp.mac) for i in range(510)]
+    # Distinct deferred Members exercise every record without turning a
+    # transport-boundary test into a 510-peer hardware scale test.
+    members=[(0x40000001+i,'10.11.%d.%d'%(i//250,i%250+1),'00:00:00:00:00:00',0) for i in range(510)]
     data=group_frame(bpp.group_id,members); assert len(data)==16360 and len(data)<=16384
     bpp_fpm.send(data); key=group_key(bpp)
     row=bpp.app_db.get_entry(OBJECTS,key); ids=row['nexthop_group'].split(',')
     assert len(ids)==len(set(ids))==510
     assert ids==sorted(ids,key=int)
-    for identifier,(_,ip,_) in zip(ids,members): exact(bpp,OBJECTS,identifier,member_row(ip))
+    for identifier,(_,ip,_,_) in zip(ids,members): exact(bpp,OBJECTS,identifier,member_row(ip,kind='l2'))
 
 
 @pytest.mark.parametrize('object_kind',['member','group'])
