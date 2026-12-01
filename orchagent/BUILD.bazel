@@ -115,7 +115,6 @@ swss_cc_binary(
         "bpprotattachment.cpp",
         "bpprotevents.cpp",
         "bpprotfsm.cpp",
-
         "port/port_capabilities.cpp",
         "port/porthlpr.cpp",
         "portsorch.cpp",
