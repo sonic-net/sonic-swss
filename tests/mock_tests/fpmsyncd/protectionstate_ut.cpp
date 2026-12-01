@@ -86,18 +86,21 @@ TEST_F(ProtectionStateTest, BindingBeforeGroupAndPendingWithdrawalDoNotResurrect
     EXPECT_TRUE(get(bound, "PortChannel1").empty());
 }
 
-TEST_F(ProtectionStateTest, MissingReferencedGroupRejectsWholeSnapshot)
+TEST_F(ProtectionStateTest, UnknownGroupRemainsParkedAcrossMarkerAndResolvesOnArrival)
 {
     seed(); state->beginReplay(); state->binding("PortChannel0", 99, false);
-    EXPECT_FALSE(state->completeReplay());
-    EXPECT_EQ(get(bound, "PortChannel0").at("nexthop_group"), std::to_string(groupId));
+    ASSERT_TRUE(state->completeReplay());
+    EXPECT_TRUE(get(bound, "PortChannel0").empty());
+    EXPECT_TRUE(get(rows, std::to_string(groupId)).empty());
+    EXPECT_TRUE(state->group(99, esi, {{99, peer()}}, false));
+    EXPECT_EQ(get(bound, "PortChannel0").at("nexthop_group"), std::to_string(groupId+1));
 }
 
-TEST_F(ProtectionStateTest, EmptyGroupDoesNotPublishAnAttachment)
+TEST_F(ProtectionStateTest, KnownEmptyGroupPublishesBindingForOrchReadinessHandling)
 {
     state->beginReplay(); state->binding("PortChannel0", 7, false);
     state->group(7, esi, {}, false); ASSERT_TRUE(state->completeReplay());
-    EXPECT_TRUE(get(bound, "PortChannel0").empty());
+    EXPECT_EQ(get(bound, "PortChannel0").at("nexthop_group"), std::to_string(groupId));
     EXPECT_EQ(get(rows, std::to_string(groupId)).at("nexthop_group"), "");
 }
 
@@ -261,10 +264,12 @@ TEST_F(ProtectionStateTest, PendingRowsRecoverIdentityAndWinOverCommittedHash)
     EXPECT_EQ(get(pending, std::to_string(memberId)).at("remote_vtep"), "10.0.0.2");
 }
 
-TEST_F(ProtectionStateTest, LiveBindingWaitsForNonemptyGroupAndCanBeWithdrawn)
+TEST_F(ProtectionStateTest, LiveBindingWaitsForIdentityAndDoesNotGatePeerReadiness)
 {
-    state->binding("PortChannel0", 7, false); state->group(7, esi, {}, false);
+    state->binding("PortChannel0", 7, false);
     EXPECT_TRUE(get(bound, "PortChannel0").empty());
+    state->group(7, esi, {}, false);
+    EXPECT_EQ(get(bound, "PortChannel0").at("nexthop_group"), std::to_string(groupId));
     state->group(7, esi, {{7, peer()}}, false);
     EXPECT_EQ(get(bound, "PortChannel0").at("nexthop_group"), std::to_string(groupId));
     state->binding("PortChannel0", 0, true);

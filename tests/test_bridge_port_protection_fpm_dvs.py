@@ -533,3 +533,28 @@ def test_replay_same_esi_replaces_member_identity_without_rebuilding_group(bpp,b
         poll(lambda: True if any(bpp.asic.get_entry(NH,key).get('SAI_NEXT_HOP_ATTR_IP')=='10.10.10.3'
                                 for key in bpp.asic.get_keys(NH)) else None)
     finally: replacement.close()
+
+
+def test_known_empty_group_publishes_binding_and_orch_waits_for_usable_peer(bpp,bpp_fpm):
+    bpp.policy(); bpp.link(False)
+    bpp_fpm.send(binding_frame(bpp_fpm.ifindex(),bpp.group_id))
+    bpp_fpm.send(group_frame(bpp.group_id,[])); group=group_key(bpp)
+    exact(bpp,BINDING,bpp.po,{'nexthop_group':group})
+    exact(bpp,OBJECTS,group,group_row(bpp.group_id,[]))
+    bpp_fpm.barrier(); bpp.wait(reconciliation_state='INCONSISTENT')
+    assert bpp.asic.get_entry(BP,bpp.bridge_oid()).get(GROUP_ATTR,'oid:0x0')=='oid:0x0'
+    bpp_fpm.send(group_frame(bpp.group_id,[(bpp.member_id,bpp.ip,bpp.mac)]))
+    bpp.path('PROTECTION')
+    exact(bpp,BINDING,bpp.po,{'nexthop_group':group})
+
+
+def test_unknown_group_binding_stays_parked_after_marker_and_resolves_incrementally(bpp):
+    bpp.policy(); session=FpmSession(bpp,initial_replay=False)
+    try:
+        session.send(binding_frame(session.ifindex(),bpp.group_id))
+        session.finish()
+        assert not bpp.app_db.get_entry(BINDING,bpp.po)
+        session.send(group_frame(bpp.group_id,[(bpp.member_id,bpp.ip,bpp.mac)]))
+        exact(bpp,BINDING,bpp.po,{'nexthop_group':group_key(bpp)})
+        bpp.path('PRIMARY')
+    finally: session.close()

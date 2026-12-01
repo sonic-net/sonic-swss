@@ -350,8 +350,9 @@ void FpmProtectionState::resolveBindings()
     for (auto pending = m_unresolvedBindings.begin(); pending != m_unresolvedBindings.end(); )
     {
         const auto group = m_wireGroups.find(pending->second);
-        if (group == m_wireGroups.end() || !m_work.rows.count(group->second) ||
-            field(m_work.rows.at(group->second), "nexthop_group").empty())
+        // Identity resolution belongs here; peer/SAI readiness belongs to the
+        // orchagents, including a known Group with an empty member list.
+        if (group == m_wireGroups.end() || !m_work.rows.count(group->second))
         {
             ++pending;
             continue;
@@ -522,8 +523,8 @@ bool FpmProtectionState::publish(bool completeSnapshot)
 bool FpmProtectionState::completeReplay()
 {
     if (!m_replaying) return true; // Duplicate marker is harmless.
-    for (const auto &pending : m_unresolvedBindings)
-        if (!m_wireGroups.count(pending.second)) m_invalidReplay = true;
+    // Unknown Group references stay parked across the marker. A later
+    // incremental Group can resolve them without a new FPM connection.
     if (m_invalidReplay || !m_healthy || !publish(true))
     {
         discardReplay();
