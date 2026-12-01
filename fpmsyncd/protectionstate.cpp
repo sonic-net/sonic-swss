@@ -532,6 +532,7 @@ bool FpmProtectionState::completeReplay()
         // Only the next connection starts a new complete replay attempt.
         m_replaying = true;
         m_invalidReplay = true;
+        SWSS_LOG_WARN("Rejected FPM protection replay; waiting for a new FPM session");
         return false;
     }
     m_replaying = false;

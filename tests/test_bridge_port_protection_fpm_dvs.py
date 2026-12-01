@@ -558,3 +558,32 @@ def test_unknown_group_binding_stays_parked_after_marker_and_resolves_incrementa
         exact(bpp,BINDING,bpp.po,{'nexthop_group':group_key(bpp)})
         bpp.path('PRIMARY')
     finally: session.close()
+
+
+def test_rejected_snapshot_requires_new_session_before_replay_can_commit(bpp,bpp_fpm):
+    bpp.policy(); install(bpp,bpp_fpm); bpp.path('PRIMARY')
+    old=group_key(bpp)
+    bpp_fpm.disconnect(); session=FpmSession(bpp,initial_replay=False)
+    new_esi=bytes.fromhex('0000000000000000ffed')
+    try:
+        session.send(frame(147,b'\x00'*4)); session.finish()
+        exact(bpp,BINDING,bpp.po,{'nexthop_group':old})
+        session.send(binding_frame(session.ifindex(),bpp.group_id))
+        session.send(group_frame(bpp.group_id,[(bpp.member_id,bpp.ip,bpp.mac)],esi=new_esi))
+        # No replay-start boundary identifies these as a fresh full snapshot.
+        session.finish()
+        exact(bpp,BINDING,bpp.po,{'nexthop_group':old})
+        assert not any(bpp.app_db.get_entry(OBJECTS,key).get('esi')==new_esi.hex(':')
+                       for key in bpp.app_db.get_keys(OBJECTS))
+        session.disconnect()
+        replacement=FpmSession(bpp,initial_replay=False)
+        try:
+            replacement.send(binding_frame(replacement.ifindex(),bpp.group_id))
+            replacement.send(group_frame(bpp.group_id,[(bpp.member_id,bpp.ip,bpp.mac)],esi=new_esi))
+            replacement.finish()
+            new=group_key(bpp,esi=new_esi); assert new!=old
+            exact(bpp,BINDING,bpp.po,{'nexthop_group':new})
+            bpp.app_db.wait_for_deleted_entry(OBJECTS,old)
+            bpp.path('PRIMARY')
+        finally: replacement.close()
+    finally: session.close()
