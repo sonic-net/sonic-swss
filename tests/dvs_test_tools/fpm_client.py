@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Persistent synthetic FRR peer, run INSIDE the DVS container by its fixture.
 
-One socket is retained across commands: reconnecting per message would flush
-fpmsyncd-owned mappings and defeat dependency-order tests. Control/ack are atomic
+One socket is retained across commands: each connection starts a staged
+protection snapshot, committed only by REPLAY_DONE. Control/ack are atomic
 JSON files; connection or send errors are surfaced to the test, never retried by
 silently establishing a new FPM session.
 """

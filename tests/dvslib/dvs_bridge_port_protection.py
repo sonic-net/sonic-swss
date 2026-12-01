@@ -8,6 +8,7 @@ there are no new production hooks and no direct writes to STATE_DB/ASIC_DB.
 import base64
 import hashlib
 import json
+import ipaddress
 import os
 import re
 from pathlib import Path
@@ -144,7 +145,12 @@ def member_frame(identifier, ip, mac='02:00:00:00:00:02', kind=1, deleting=False
     return frame(150 if deleting else 149, struct.pack('=IBB2x16s6s2x',identifier,kind,family,address,bytes.fromhex(mac.replace(':',''))))
 
 
-def group_frame(identifier, members, deleting=False, count=None, esi=bytes(range(10))):
+def group_esi(identifier):
+    return bytes(6)+int(identifier).to_bytes(4,"big")
+
+
+def group_frame(identifier, members, deleting=False, count=None, esi=None):
+    esi = group_esi(identifier) if esi is None else esi
     if len(esi) != 10:
         raise ValueError('Group ESI must contain exactly ten bytes')
     count = len(members) if count is None else count
@@ -310,13 +316,15 @@ class ProtectionDVS:
     def member(self, identifier=None, ip=None, mac=None, kind='l3'):
         identifier = identifier or self.member_id
         self.record_fpm_id(str(identifier))
-        self.app(OBJECTS,str(identifier),{'type':kind,'remote_vtep':ip or self.ip,'router_mac':self.mac if mac is None else mac})
+        address = ip or self.ip
+        self.app(OBJECTS,str(identifier),{'type':kind,'family':'AF_INET6' if ':' in address else 'AF_INET',
+            'remote_vtep':address,'router_mac':self.mac if mac is None else mac})
 
     def group(self, members=None, identifier=None):
         identifier = identifier or self.group_id
         members = [self.member_id] if members is None else members
         self.record_fpm_id(str(identifier))
-        self.app(OBJECTS,str(identifier),{'nexthop_group':','.join(map(str,members))})
+        self.app(OBJECTS,str(identifier),{'nexthop_group':','.join(map(str,members)),'esi':group_esi(identifier).hex(':')})
 
     def bind(self, group=None):
         self.app(BINDING,self.po,{'nexthop_group':str(group or self.group_id)})
@@ -414,6 +422,10 @@ class ProtectionDVS:
         self.state_db.wait_for_deleted_entry(STATE,self.po)
         # Association must clear before table/resource teardown.
         self.delete_app(BINDING,self.po)
+        for key in self.app_db.get_keys(OBJECTS):
+            row=self.app_db.get_entry(OBJECTS,key)
+            if row.get('type') in ('l2','l3') or 'esi' in row:
+                self.app_rows.add((OBJECTS,key))
         for table,key in list(self.app_rows):
             if table == OBJECTS and 'nexthop_group' in self.app_db.get_entry(table,key):
                 self.delete_app(table,key)
@@ -443,7 +455,7 @@ class ProtectionDVS:
 
 
 class FpmSession:
-    def __init__(self, bpp):
+    def __init__(self, bpp, initial_replay=True):
         self.bpp = bpp; self.dvs = bpp.dvs
         self.directory = bpp.instrumented.directory+'/fpm-'+uuid.uuid4().hex
         self.sequence = 0; self.closed = False
@@ -453,6 +465,33 @@ class FpmSession:
         script = bpp.instrumented.directory+'/fpm_client.py'
         run(self.dvs,['sh','-c',f'python3 {script} {self.directory} >{self.directory}/client.log 2>&1 &'])
         poll(lambda: self.ack().get('connected') or None)
+        if initial_replay:
+            self.replay_current()
+
+    def replay_current(self):
+        # Re-export the fixture's current identities, as a complete FRR snapshot.
+        rows = {key:self.bpp.app_db.get_entry(OBJECTS,key) for key in self.bpp.app_db.get_keys(OBJECTS)}
+        for key, row in rows.items():
+            if row.get('type') in ('l2','l3') and 'remote_vtep' in row:
+                self.send(member_frame(int(key),row['remote_vtep'],row.get('router_mac') or '00:00:00:00:00:00',
+                                       kind=int(row['type']=='l3')))
+        for key, row in rows.items():
+            if 'esi' not in row or 'nexthop_group' not in row: continue
+            members=[]
+            for identifier in filter(None,row['nexthop_group'].split(',')):
+                member=rows.get(identifier)
+                if not member: continue
+                members.append((int(identifier),member['remote_vtep'],member.get('router_mac') or '00:00:00:00:00:00',int(member['type']=='l3')))
+            self.send(group_frame(int(key),members,esi=bytes.fromhex(row['esi'].replace(':',''))))
+        for key in self.bpp.app_db.get_keys(BINDING):
+            rc,index=self.dvs.runcmd(['cat','/sys/class/net/'+key+'/ifindex'])
+            if rc==0:
+                self.send(binding_frame(int(index.strip()),int(self.bpp.app_db.get_entry(BINDING,key)['nexthop_group'])))
+        self.finish()
+
+    def finish(self):
+        self.send(frame(153,b''))
+        self.barrier()
 
     def ack(self):
         rc, output = self.dvs.runcmd(['cat',self.directory+'/ack.json'])
@@ -468,13 +507,16 @@ class FpmSession:
         return subprocess.check_output([str(self.bpp.instrumented.artifacts/'fpm_encoder'),*map(str,arguments)])
 
     def barrier(self):
-        # TCP ordering plus a distinct Group SET/DEL acknowledgement proves
-        # fpmsyncd consumed preceding malformed/no-op frames before asserting.
-        marker=0x800020ff
-        self.send(group_frame(marker,[]))
-        self.bpp.app_db.wait_for_field_match(OBJECTS,str(marker),{'nexthop_group':''})
-        self.send(group_frame(marker,[],deleting=True))
-        self.bpp.app_db.wait_for_deleted_entry(OBJECTS,str(marker))
+        # An unrelated DF row acknowledges TCP processing without committing
+        # the staged protection snapshot or allocating protection identities.
+        key='Vlan4094:unknown'
+        payload=struct.pack('=iH2xi',0,4094,1)
+        self.send(frame(146,payload))
+        self.bpp.app_db.wait_for_deleted_entry('EVPN_DF_TABLE',key)
+        self.send(frame(145,payload))
+        self.bpp.app_db.wait_for_entry('EVPN_DF_TABLE',key)
+        self.send(frame(146,payload))
+        self.bpp.app_db.wait_for_deleted_entry('EVPN_DF_TABLE',key)
 
     def ifindex(self):
         return int(run(self.dvs,['cat','/sys/class/net/'+self.bpp.po+'/ifindex']).strip())

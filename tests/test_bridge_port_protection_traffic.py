@@ -468,20 +468,23 @@ def test_fpm_disconnect_and_ordered_replay_preserve_learned_entries(traffic,down
             traffic.path('PROTECTION')
         since = len(traffic.trace())
         session.disconnect()
-        traffic.app_db.wait_for_deleted_entry(BINDING,traffic.po)
-        traffic.asic.wait_for_deleted_entry(NHG,old)
-        for key in old_peers:
-            traffic.asic.wait_for_deleted_entry('ASIC_STATE:SAI_OBJECT_TYPE_NEXT_HOP',key)
-        for key in old_tunnels:
-            traffic.asic.wait_for_deleted_entry(TUNNEL,key)
-        stable(lambda: traffic.primary_objects_preserved(entry))
+        def retained():
+            assert traffic.group_oid()==old
+            for key in old_peers:
+                assert traffic.asic.get_entry('ASIC_STATE:SAI_OBJECT_TYPE_NEXT_HOP',key)
+            for key in old_tunnels:
+                assert traffic.asic.get_entry(TUNNEL,key)
+            traffic.primary_objects_preserved(entry)
+        stable(retained)
         assert traffic.config.get_entry(CONFIG,traffic.po)
         assert 'AUTO' in traffic.show()
-        # Accepted recovery caveat: wait for observed retirement before
-        # replay; independent-session coalescing is not certified here.
-        replacement = FpmSession(traffic)
+        replacement = FpmSession(traffic,initial_replay=False)
         try:
             replay(replacement)
+            replacement.barrier()
+            retained()
+            replacement.finish()
+            retained()
             if down:
                 traffic.path('PROTECTION')
                 traffic.set_link(True)
