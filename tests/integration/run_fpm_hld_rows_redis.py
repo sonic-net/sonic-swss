@@ -37,11 +37,13 @@ def main():
                             '-Wno-unused-parameter','-Wno-reorder','-UNDEBUG',
                             *[f'-I{x}' for x in includes],'-c',str(Path(__file__).with_name('fpm_hld_rows_redis.cpp')),
                             '-o',str(obj)],check=True)
-            lines=subprocess.check_output(['bash','/dev-tools/make-with-protection-sai.sh','-n','-W','fpmsyncd.cpp','fpmsyncd'],cwd=directory,text=True).splitlines()
+            lines=subprocess.check_output(['make','-n','-W','fpmsyncd.cpp','fpmsyncd'],cwd=directory,text=True).splitlines()
             links=[line for line in lines if '--mode=link' in line and ' -o fpmsyncd ' in line]
             assert len(links)==1, lines
             link=links[0].replace(' -o fpmsyncd ',' -o '+shlex.quote(str(binary))+' ')
             link=link.replace(' fpmsyncd-fpmsyncd.o ',' '+shlex.quote(str(obj))+' ')
+            if any(directory.glob('*.gcno')):
+                link += ' --coverage'
             subprocess.run(link,shell=True,cwd=directory,check=True)
             result=subprocess.run([str(binary),str(config)],
                                   env=dict(os.environ,LD_LIBRARY_PATH=str(args.runtime/'lib')))
