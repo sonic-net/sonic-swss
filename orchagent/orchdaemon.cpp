@@ -1277,14 +1277,42 @@ extern "C" void __gcov_dump(void);
 extern "C" void __gcov_reset(void);
 #endif
 
-void exit_if_graceful_shutdown_requested(void (*exit_fn)(int))
+void terminate_process_on_signal(int signo)
+{
+    /*
+     * Restore the default disposition and unblock the signal, then deliver it
+     * to ourselves. The default action for SIGTERM/SIGINT terminates the
+     * process, so the exit status seen by the parent (supervisord) is
+     * "killed by signal", not a normal exit(0). Only async-signal-safe calls
+     * are used, and no destructors or atexit handlers run.
+     */
+    signal(signo, SIG_DFL);
+
+    sigset_t sigset;
+    sigemptyset(&sigset);
+    sigaddset(&sigset, signo);
+    sigprocmask(SIG_UNBLOCK, &sigset, nullptr);
+
+    raise(signo);
+
+    /*
+     * Not reached unless the signal failed to terminate the process. Use a
+     * non-zero status outside supervisord's default exitcodes (0,2) so the
+     * exit is still reported as unexpected.
+     */
+    _exit(128 + signo);
+}
+
+void exit_if_graceful_shutdown_requested(void (*terminate_fn)(int))
 {
     if (gOrchShutdownRequested == 0)
     {
         return;
     }
 
-    SWSS_LOG_NOTICE("Exiting on graceful shutdown request (signal %d) without running destructors", gOrchShutdownRequested);
+    const int signo = gOrchShutdownRequested;
+
+    SWSS_LOG_NOTICE("Exiting on graceful shutdown request (signal %d) without running destructors", signo);
 
     /*
      * Drain the async swss recorder before exiting: setAsync(false) stops the
@@ -1294,15 +1322,22 @@ void exit_if_graceful_shutdown_requested(void (*exit_fn)(int))
 
 #ifdef GCOV_ENABLED
     /*
-     * _exit() skips libgcov's exit hook, so persist coverage data explicitly.
-     * Reset the counters afterwards so a unit-test caller passing a
-     * non-exiting exit_fn still dumps the remainder of its run at exit.
+     * Terminating via a signal skips libgcov's exit hook, so persist coverage
+     * data explicitly. Reset the counters afterwards so a unit-test caller
+     * passing a non-terminating terminate_fn still dumps the remainder of its
+     * run at exit.
      */
     __gcov_dump();
     __gcov_reset(); // LCOV_EXCL_LINE (resets its own arc counter, so it can never self-report)
 #endif
 
-    exit_fn(0);
+    /*
+     * Do not exit with status 0: supervisord treats exit code 0 as an expected
+     * exit, so supervisor-proc-exit-listener would not restart the container
+     * when this critical process is killed. Die from the original signal
+     * instead so the exit is reported as unexpected.
+     */
+    terminate_fn(signo);
 }
 
 /*

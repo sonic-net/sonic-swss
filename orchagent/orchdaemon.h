@@ -478,13 +478,27 @@ private:
 };
 
 /*
+ * Terminate the process by delivering signo to itself with the default
+ * disposition restored, so the process ends as "killed by signo" rather than
+ * as a normal exit(0). Supervisord reports a signal death as an unexpected
+ * exit, which lets supervisor-proc-exit-listener restart the container when
+ * auto-restart is enabled; a normal exit with status 0 would be treated as an
+ * expected exit and the container would not be restarted.
+ *
+ * Does not run destructors or atexit handlers. Does not return; if the signal
+ * somehow does not terminate the process, falls back to _exit(128 + signo),
+ * which supervisord also reports as unexpected.
+ */
+void terminate_process_on_signal(int signo);
+
+/*
  * If a graceful shutdown was requested (SIGTERM/SIGINT set
  * gOrchShutdownRequested and OrchDaemon::start() returned), drain the async
- * swss recorder so pending records are flushed and terminate the process via
- * exit_fn without running the OrchDaemon destructor chain. No-op when no
- * shutdown was requested. exit_fn is injectable for unit tests; production
- * callers use the default _exit.
+ * swss recorder so pending records are flushed and then terminate the process
+ * via terminate_fn(signo) without running the OrchDaemon destructor chain.
+ * No-op when no shutdown was requested. terminate_fn is injectable for unit
+ * tests; production callers use the default terminate_process_on_signal.
  */
-void exit_if_graceful_shutdown_requested(void (*exit_fn)(int) = _exit);
+void exit_if_graceful_shutdown_requested(void (*terminate_fn)(int) = terminate_process_on_signal);
 
 #endif /* SWSS_ORCHDAEMON_H */

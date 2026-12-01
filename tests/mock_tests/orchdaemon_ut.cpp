@@ -12,6 +12,8 @@
 #include "json.h"
 
 #include <csignal>
+#include <sys/wait.h>
+#include <unistd.h>
 
 extern sai_switch_api_t* sai_switch_api;
 sai_switch_api_t test_sai_switch;
@@ -548,12 +550,12 @@ namespace orchdaemon_test
     }
 
     static int gMockExitCallCount;
-    static int gMockExitStatus;
+    static int gMockExitSignal;
 
-    static void mock_exit_fn(int status)
+    static void mock_exit_fn(int signo)
     {
         gMockExitCallCount++;
-        gMockExitStatus = status;
+        gMockExitSignal = signo;
     }
 
     class GracefulShutdownExitTest : public ::testing::Test
@@ -562,7 +564,7 @@ namespace orchdaemon_test
             void SetUp() override
             {
                 gMockExitCallCount = 0;
-                gMockExitStatus = -1;
+                gMockExitSignal = -1;
                 gOrchShutdownRequested = 0;
             }
 
@@ -592,8 +594,51 @@ namespace orchdaemon_test
         exit_if_graceful_shutdown_requested(mock_exit_fn);
 
         EXPECT_EQ(gMockExitCallCount, 1);
-        EXPECT_EQ(gMockExitStatus, 0);
+        // The terminate hook must receive the signal that requested shutdown so
+        // the process can die from it (not exit with status 0).
+        EXPECT_EQ(gMockExitSignal, SIGTERM);
         EXPECT_FALSE(Recorder::Instance().swss.isAsyncEnabled());
+    }
+
+    TEST_F(GracefulShutdownExitTest, ShutdownRequestPassesSigintToTerminateHook)
+    {
+        gOrchShutdownRequested = SIGINT;
+
+        exit_if_graceful_shutdown_requested(mock_exit_fn);
+
+        EXPECT_EQ(gMockExitCallCount, 1);
+        EXPECT_EQ(gMockExitSignal, SIGINT);
+    }
+
+    // The process must end as "killed by signal", not as a normal exit(0):
+    // supervisord only reports signal deaths as unexpected exits, which is what
+    // lets supervisor-proc-exit-listener restart the container.
+    TEST_F(GracefulShutdownExitTest, TerminateProcessOnSignalDiesFromSignal)
+    {
+        for (int signo : {SIGTERM, SIGINT})
+        {
+            pid_t pid = fork();
+            ASSERT_GE(pid, 0);
+
+            if (pid == 0)
+            {
+                // Mimic orchagent: a handler is installed that would otherwise
+                // swallow the signal; terminate_process_on_signal must restore
+                // the default disposition before re-raising.
+                signal(signo, SIG_IGN);
+                terminate_process_on_signal(signo);
+                _exit(0); // not reached if the signal terminates the child
+            }
+
+            int status = 0;
+            ASSERT_EQ(waitpid(pid, &status, 0), pid);
+            EXPECT_TRUE(WIFSIGNALED(status)) << "signal " << signo;
+            EXPECT_FALSE(WIFEXITED(status)) << "signal " << signo;
+            if (WIFSIGNALED(status))
+            {
+                EXPECT_EQ(WTERMSIG(status), signo);
+            }
+        }
     }
 
     // Recursively free a UT-only redisReply tree allocated with calloc().
