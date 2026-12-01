@@ -207,3 +207,89 @@ TEST_F(ProtectionStateTest, InvalidPublicIdentityCannotAuthorizeRetirement)
     restart(); state->beginReplay(); EXPECT_TRUE(state->completeReplay());
     EXPECT_FALSE(get(rows, std::to_string(memberId)).empty());
 }
+
+TEST_F(ProtectionStateTest, GroupAliasesRetireOnlyAfterLastWireDelete)
+{
+    seed(); state->group(8, esi, {{8, peer()}}, false);
+    EXPECT_TRUE(state->group(7, {}, {}, true));
+    EXPECT_FALSE(get(rows, std::to_string(groupId)).empty());
+    EXPECT_TRUE(state->group(8, {}, {}, true));
+    EXPECT_TRUE(get(rows, std::to_string(groupId)).empty());
+    state->beginReplay(); state->group(10, esi, {{10, peer()}}, false);
+    state->group(10, {}, {}, true); ASSERT_TRUE(state->completeReplay());
+    EXPECT_TRUE(get(rows, std::to_string(groupId)).empty());
+}
+
+TEST_F(ProtectionStateTest, InvalidIdentityRejectsAtomicallyAndLeavesHealthyLiveState)
+{
+    for (const auto &identity : {"", "00:00:00:00:00:00:00:00:00:0z", "00-00-00-00-00-00-00-00-00-01"})
+        EXPECT_FALSE(state->group(1, identity, {{1, peer()}}, false));
+    for (const auto &fields : std::vector<Fields>{
+             {{"type", "unknown"}, {"remote_vtep", "10.0.0.2"}},
+             {{"type", "l3"}, {"remote_vtep", "invalid"}},
+             {{"type", "l3"}, {"remote_vtep", "0.0.0.0"}},
+             {{"type", "l3"}, {"remote_vtep", "10.0.0.2"}, {"nexthop_group", ""}}})
+        EXPECT_FALSE(state->member(1, fields, false));
+    EXPECT_TRUE(get(rows, std::to_string(memberId)).empty());
+    snapshot(); EXPECT_FALSE(get(rows, std::to_string(groupId)).empty());
+}
+
+TEST_F(ProtectionStateTest, IncompleteAcceptedWritesSweepAtMarkerAndAdvanceAllocator)
+{
+    ids.set(std::to_string(memberId), {{"NULL", "NULL"}});
+    ids.set(std::to_string(groupId), {{"NULL", "NULL"}});
+    ids.set("123", {{"NULL", "NULL"}});
+    restart(); state->beginReplay(); EXPECT_FALSE(get(ids, std::to_string(memberId)).empty());
+    ASSERT_TRUE(state->completeReplay());
+    EXPECT_TRUE(get(ids, std::to_string(memberId)).empty());
+    EXPECT_TRUE(get(ids, std::to_string(groupId)).empty());
+    EXPECT_FALSE(get(ids, "123").empty());
+    restart(); snapshot();
+    EXPECT_EQ(get(bound, "PortChannel0").at("nexthop_group"), std::to_string(groupId+1));
+}
+
+TEST_F(ProtectionStateTest, PendingRowsRecoverIdentityAndWinOverCommittedHash)
+{
+    Table pending(&db, "_L2_NEXTHOP_GROUP_TABLE");
+    Table pendingBindings(&db, "_EVPN_ES_BACKUP_NHG_TABLE");
+    pending.set(std::to_string(memberId), peer());
+    pending.set(std::to_string(groupId), {{"esi", esi}, {"nexthop_group", std::to_string(memberId)}});
+    pendingBindings.set("PortChannel0", {{"nexthop_group", std::to_string(groupId)}});
+    rows.set(std::to_string(memberId), {{"remote_vtep", "10.0.0.99"}});
+    restart(); state->beginReplay(); snapshot(80); ASSERT_TRUE(state->completeReplay());
+    EXPECT_TRUE(get(rows, std::to_string(memberId+1)).empty());
+    EXPECT_EQ(get(pending, std::to_string(memberId)).at("remote_vtep"), "10.0.0.2");
+}
+
+TEST_F(ProtectionStateTest, LiveBindingWaitsForNonemptyGroupAndCanBeWithdrawn)
+{
+    state->binding("PortChannel0", 7, false); state->group(7, esi, {}, false);
+    EXPECT_TRUE(get(bound, "PortChannel0").empty());
+    state->group(7, esi, {{7, peer()}}, false);
+    EXPECT_EQ(get(bound, "PortChannel0").at("nexthop_group"), std::to_string(groupId));
+    state->binding("PortChannel0", 0, true);
+    EXPECT_TRUE(get(bound, "PortChannel0").empty());
+    state->discardReplay(); // A disconnect outside replay is a no-op.
+    EXPECT_TRUE(state->completeReplay()); // Duplicate marker is a no-op.
+}
+
+TEST_F(ProtectionStateTest, InvalidPersistedKeysAndGroupShapesNeverAuthorizeCleanup)
+{
+    for (const auto &key : {"-1", "4294967296", "999999999999999999999999999999", "not-an-id"})
+        rows.set(key, peer());
+    rows.set(std::to_string(groupId), {{"nexthop_group", ""}, {"esi", esi}, {"router_mac", "02:00:00:00:00:02"}});
+    rows.set(std::to_string(groupId+1), {{"nexthop_group", ""}, {"esi", "00:00:00:00:00:00:00:00:00:0z"}});
+    restart(); state->beginReplay(); EXPECT_TRUE(state->completeReplay());
+    EXPECT_FALSE(get(rows, std::to_string(groupId)).empty());
+    EXPECT_FALSE(get(rows, std::to_string(groupId+1)).empty());
+    EXPECT_FALSE(get(rows, "4294967296").empty());
+}
+
+TEST_F(ProtectionStateTest, LateForeignSlotIsSkippedBeforeAnyPublication)
+{
+    rows.set(std::to_string(memberId), {{"remote_vtep", "10.0.0.99"}});
+    ids.set(std::to_string(memberId+1), {{"NULL", "NULL"}});
+    snapshot();
+    EXPECT_EQ(get(rows, std::to_string(memberId)).at("remote_vtep"), "10.0.0.99");
+    EXPECT_EQ(get(rows, std::to_string(groupId)).at("nexthop_group"), std::to_string(memberId+2));
+}
