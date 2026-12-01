@@ -1461,6 +1461,66 @@ TEST_P(SharedExportRecoveryTest, WithdrawalSuspendsExistingAndNewMirrorRules)
 
 INSTANTIATE_TEST_SUITE_P(WithdrawalPhases, SharedExportRecoveryTest, ::testing::Bool());
 
+TEST_F(HwsflowSessionTest, RecreatedSessionRecoveryUpdatesTheMonitorPort)
+{
+    auto& session = addSession();
+    const NextHopKey viaB(session.dstIp, "Ethernet8");
+    const NextHopKey viaC(session.dstIp, "Ethernet4");
+    const MacAddress mac("00:11:22:33:44:55");
+    auto routeVia = [&](const NextHopKey* nextHop) {
+        for (const auto& key : {viaB, viaC})
+        {
+            gNeighOrch->m_syncdNeighbors.erase(key);
+            gNeighOrch->m_syncdNextHops.erase(key);
+        }
+        if (nextHop)
+        {
+            session.nexthopInfo.nexthop = *nextHop;
+            gNeighOrch->m_syncdNeighbors[*nextHop].mac = mac;
+            gNeighOrch->m_syncdNextHops[*nextHop] = {SAI_NULL_OBJECT_ID, 0, 0};
+        }
+        gMirrorOrch->updateSession("hws1", session);
+    };
+    MirrorApiOverride api;
+    static vector<sai_object_id_t> monitorPorts;
+    monitorPorts.clear();
+    api.api.set_mirror_session_attribute = [](sai_object_id_t, const sai_attribute_t* attr) -> sai_status_t {
+        if (attr->id == SAI_MIRROR_SESSION_ATTR_MONITOR_PORT)
+        {
+            monitorPorts.push_back(attr->value.oid);
+        }
+        return SAI_STATUS_SUCCESS;
+    };
+    api.api.remove_mirror_session = [](sai_object_id_t) -> sai_status_t { return SAI_STATUS_SUCCESS; };
+
+    routeVia(&viaC);
+    ASSERT_TRUE(session.status);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", hwsflowFields()), task_success);
+    routeVia(&viaB);
+    ASSERT_EQ(monitorPorts.back(), portOid("Ethernet8"));
+
+    // Route lost, then the session is re-created on C.
+    routeVia(nullptr);
+    ASSERT_FALSE(session.status);
+    routeVia(&viaC);
+    ASSERT_TRUE(session.status);
+    ASSERT_EQ(g_mirror_creates.back().find(SAI_MIRROR_SESSION_ATTR_MONITOR_PORT)->value.oid, portOid("Ethernet4"));
+
+    // Route lost again with a failed binding detach, then the route returns to B before the retry.
+    g_fail_samplepacket_enable_set = true;
+    routeVia(nullptr);
+    ASSERT_TRUE(session.status);
+    ASSERT_EQ(gMirrorOrch->m_pendingExportDeactivations.count("hws1"), 1u);
+    g_fail_samplepacket_enable_set = false;
+    monitorPorts.clear();
+    routeVia(&viaB);
+
+    ASSERT_TRUE(session.status);
+    ASSERT_FALSE(monitorPorts.empty());
+    EXPECT_EQ(monitorPorts.back(), portOid("Ethernet8"));
+    EXPECT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+}
+
     class MirrorOrchHwResourcesTest : public MirrorOrchTest
     {
     protected:

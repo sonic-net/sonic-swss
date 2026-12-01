@@ -1273,7 +1273,7 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
         }
     }
 
-    if (session.type == MIRROR_SESSION_ERSPAN)
+    if (session.type == MIRROR_SESSION_ERSPAN || session.type == MIRROR_SESSION_HWSFLOW)
     {
         session.programmedDestination = session.resolvedDestination();
     }
