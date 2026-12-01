@@ -1012,7 +1012,9 @@ bool VxlanTunnel::deleteTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src,
             }
         }
 
-        if (!deleteMapperHw(mapper_list, map_src))
+        // A surviving tunnel still owns its mapper dependencies. Keep those
+        // until tunnel removal succeeds on a later cleanup attempt.
+        if (ids_.tunnel_id == SAI_NULL_OBJECT_ID && !deleteMapperHw(mapper_list, map_src))
         {
             success = false;
         }
@@ -2559,7 +2561,6 @@ bool VxlanVrfMapOrch::addOperation(const Request& request)
     }
 
     auto tunnel_obj = tunnel_orch->getVxlanTunnel(tunnel_name);
-    if (tunnel_obj->del_tnl_hw_pending) return false;
     sai_object_id_t vrf_id;
 
     string vrf_name = request.getAttrString("vrf");
