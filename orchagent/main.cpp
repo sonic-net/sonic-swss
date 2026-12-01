@@ -1062,11 +1062,8 @@ int main(int argc, char **argv)
      * reference, corrupting the heap.
      *
      * Instead, drain the async swss recorder so pending records flush, then
-     * terminate by re-raising the original signal with the default
-     * disposition. The kernel reclaims the rest of the process without the
-     * destructor chain, and supervisord sees the exit as "killed by signal"
-     * (unexpected) rather than a normal exit(0) (expected), so the container
-     * is restarted when auto-restart is enabled.
+     * re-raise the original signal so the kernel reclaims the rest of the
+     * process without the destructor chain (see terminate_process_on_signal()).
      */
     exit_if_graceful_shutdown_requested();
 

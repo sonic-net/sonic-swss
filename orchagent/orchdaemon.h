@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <signal.h>
 #include <unistd.h>
 
 #include "dbconnector.h"
@@ -477,19 +478,38 @@ private:
     DBConnector *m_dpu_appstateDb;
 };
 
+// Function pointers for passing real implementations or test doubles.
+// sigaction() from signal.h
+using OrchSigactionFn = int (*)(int, const struct sigaction *, struct sigaction *);
+// sigprocmask() from signal.h
+using OrchSigprocmaskFn = int (*)(int, const sigset_t *, sigset_t *);
+// raise() from signal.h
+using OrchRaiseFn = int (*)(int);
+// _exit() from unistd.h
+using OrchExitFn = void (*)(int);
+
 /*
  * Terminate the process by delivering signo to itself with the default
- * disposition restored, so the process ends as "killed by signo" rather than
- * as a normal exit(0). Supervisord reports a signal death as an unexpected
- * exit, which lets supervisor-proc-exit-listener restart the container when
- * auto-restart is enabled; a normal exit with status 0 would be treated as an
- * expected exit and the container would not be restarted.
+ * disposition restored and the signal unblocked, so the process ends as
+ * "killed by signo" rather than as a normal exit(0). Supervisord treats exit
+ * status 0 as an expected exit, and supervisor-proc-exit-listener only
+ * restarts the container (when auto-restart is enabled) on an unexpected exit
+ * of a critical process. A signal death is always reported as unexpected.
  *
  * Does not run destructors or atexit handlers. Does not return; if the signal
  * somehow does not terminate the process, falls back to _exit(128 + signo),
- * which supervisord also reports as unexpected.
+ * which is also not an expected exit code.
  */
-void terminate_process_on_signal(int signo);
+[[noreturn]] void terminate_process_on_signal(int signo);
+
+// Testable body of terminate_process_on_signal(). The production wrapper
+// passes ::sigaction, ::sigprocmask, ::raise and ::_exit; unit tests inject
+// doubles.
+void terminate_process_on_signal_impl(int signo,
+                                      OrchSigactionFn sigaction_fn,
+                                      OrchSigprocmaskFn sigprocmask_fn,
+                                      OrchRaiseFn raise_fn,
+                                      OrchExitFn exit_fn);
 
 /*
  * If a graceful shutdown was requested (SIGTERM/SIGINT set

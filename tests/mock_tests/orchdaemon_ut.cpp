@@ -12,8 +12,8 @@
 #include "json.h"
 
 #include <csignal>
-#include <sys/wait.h>
-#include <unistd.h>
+#include <string>
+#include <vector>
 
 extern sai_switch_api_t* sai_switch_api;
 sai_switch_api_t test_sai_switch;
@@ -549,13 +549,13 @@ namespace orchdaemon_test
         orchd->disableRingBuffer();
     }
 
-    static int gMockExitCallCount;
-    static int gMockExitSignal;
+    static int gMockTerminateCallCount;
+    static int gMockTerminateSignal;
 
-    static void mock_exit_fn(int signo)
+    static void mock_terminate_fn(int signo)
     {
-        gMockExitCallCount++;
-        gMockExitSignal = signo;
+        gMockTerminateCallCount++;
+        gMockTerminateSignal = signo;
     }
 
     class GracefulShutdownExitTest : public ::testing::Test
@@ -563,8 +563,8 @@ namespace orchdaemon_test
         protected:
             void SetUp() override
             {
-                gMockExitCallCount = 0;
-                gMockExitSignal = -1;
+                gMockTerminateCallCount = 0;
+                gMockTerminateSignal = -1;
                 gOrchShutdownRequested = 0;
             }
 
@@ -579,9 +579,9 @@ namespace orchdaemon_test
     {
         Recorder::Instance().swss.setAsync(true);
 
-        exit_if_graceful_shutdown_requested(mock_exit_fn);
+        exit_if_graceful_shutdown_requested(mock_terminate_fn);
 
-        EXPECT_EQ(gMockExitCallCount, 0);
+        EXPECT_EQ(gMockTerminateCallCount, 0);
         // The recorder must be left untouched when no shutdown was requested.
         EXPECT_TRUE(Recorder::Instance().swss.isAsyncEnabled());
     }
@@ -591,12 +591,10 @@ namespace orchdaemon_test
         Recorder::Instance().swss.setAsync(true);
         gOrchShutdownRequested = SIGTERM;
 
-        exit_if_graceful_shutdown_requested(mock_exit_fn);
+        exit_if_graceful_shutdown_requested(mock_terminate_fn);
 
-        EXPECT_EQ(gMockExitCallCount, 1);
-        // The terminate hook must receive the signal that requested shutdown so
-        // the process can die from it (not exit with status 0).
-        EXPECT_EQ(gMockExitSignal, SIGTERM);
+        EXPECT_EQ(gMockTerminateCallCount, 1);
+        EXPECT_EQ(gMockTerminateSignal, SIGTERM);
         EXPECT_FALSE(Recorder::Instance().swss.isAsyncEnabled());
     }
 
@@ -604,40 +602,97 @@ namespace orchdaemon_test
     {
         gOrchShutdownRequested = SIGINT;
 
-        exit_if_graceful_shutdown_requested(mock_exit_fn);
+        exit_if_graceful_shutdown_requested(mock_terminate_fn);
 
-        EXPECT_EQ(gMockExitCallCount, 1);
-        EXPECT_EQ(gMockExitSignal, SIGINT);
+        EXPECT_EQ(gMockTerminateCallCount, 1);
+        EXPECT_EQ(gMockTerminateSignal, SIGINT);
     }
 
-    // The process must end as "killed by signal", not as a normal exit(0):
-    // supervisord only reports signal deaths as unexpected exits, which is what
-    // lets supervisor-proc-exit-listener restart the container.
+    // Test doubles for terminate_process_on_signal_impl(). Each records its
+    // arguments and appends to gTerminateCalls so call order can be checked.
+    static std::vector<std::string> gTerminateCalls;
+    static int gSigactionSigno;
+    static sighandler_t gSigactionHandler;
+    static int gSigprocmaskHow;
+    static bool gSigprocmaskHasSigno;
+    static int gSigprocmaskSigno;
+    static int gRaiseSigno;
+    static int gExitStatus;
+
+    static int mock_sigaction(int signo, const struct sigaction *act, struct sigaction *)
+    {
+        gTerminateCalls.push_back("sigaction");
+        gSigactionSigno = signo;
+        gSigactionHandler = act ? act->sa_handler : nullptr;
+        return 0;
+    }
+
+    static int mock_sigprocmask(int how, const sigset_t *set, sigset_t *)
+    {
+        gTerminateCalls.push_back("sigprocmask");
+        gSigprocmaskHow = how;
+        gSigprocmaskHasSigno = set && sigismember(set, gSigprocmaskSigno) == 1;
+        return 0;
+    }
+
+    static int mock_raise(int signo)
+    {
+        gTerminateCalls.push_back("raise");
+        gRaiseSigno = signo;
+        return 0;
+    }
+
+    static void mock_exit(int status)
+    {
+        gTerminateCalls.push_back("exit");
+        gExitStatus = status;
+    }
+
+    TEST_F(GracefulShutdownExitTest, TerminateProcessOnSignalImplRestoresUnblocksRaisesThenExits)
+    {
+        for (int signo : {SIGTERM, SIGINT})
+        {
+            gTerminateCalls.clear();
+            gSigactionSigno = -1;
+            gSigactionHandler = nullptr;
+            gSigprocmaskHow = -1;
+            gSigprocmaskHasSigno = false;
+            gSigprocmaskSigno = signo;
+            gRaiseSigno = -1;
+            gExitStatus = -1;
+
+            terminate_process_on_signal_impl(signo, mock_sigaction, mock_sigprocmask, mock_raise, mock_exit);
+
+            EXPECT_EQ(gTerminateCalls, std::vector<std::string>({"sigaction", "sigprocmask", "raise", "exit"}))
+                << "signal " << signo;
+            EXPECT_EQ(gSigactionSigno, signo);
+            EXPECT_EQ(gSigactionHandler, SIG_DFL);
+            EXPECT_EQ(gSigprocmaskHow, SIG_UNBLOCK);
+            EXPECT_TRUE(gSigprocmaskHasSigno) << "signal " << signo;
+            EXPECT_EQ(gRaiseSigno, signo);
+            // Fallback when raise() does not terminate the process.
+            EXPECT_EQ(gExitStatus, 128 + signo);
+        }
+    }
+
     TEST_F(GracefulShutdownExitTest, TerminateProcessOnSignalDiesFromSignal)
     {
         for (int signo : {SIGTERM, SIGINT})
         {
-            pid_t pid = fork();
-            ASSERT_GE(pid, 0);
-
-            if (pid == 0)
-            {
-                // Mimic orchagent: a handler is installed that would otherwise
-                // swallow the signal; terminate_process_on_signal must restore
-                // the default disposition before re-raising.
-                signal(signo, SIG_IGN);
-                terminate_process_on_signal(signo);
-                _exit(0); // not reached if the signal terminates the child
-            }
-
-            int status = 0;
-            ASSERT_EQ(waitpid(pid, &status, 0), pid);
-            EXPECT_TRUE(WIFSIGNALED(status)) << "signal " << signo;
-            EXPECT_FALSE(WIFEXITED(status)) << "signal " << signo;
-            if (WIFSIGNALED(status))
-            {
-                EXPECT_EQ(WTERMSIG(status), signo);
-            }
+            // The child ignores and blocks signo first, so the test fails if
+            // terminate_process_on_signal() skips restoring SIG_DFL or
+            // unblocking the signal.
+            EXPECT_EXIT(
+                {
+                    signal(signo, SIG_IGN);
+                    sigset_t sigset;
+                    sigemptyset(&sigset);
+                    sigaddset(&sigset, signo);
+                    sigprocmask(SIG_BLOCK, &sigset, nullptr);
+                    terminate_process_on_signal(signo);
+                },
+                ::testing::KilledBySignal(signo), "")
+                << "signal " << signo;
         }
     }
 
