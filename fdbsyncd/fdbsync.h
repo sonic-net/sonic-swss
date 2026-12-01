@@ -99,6 +99,9 @@ public:
         return &m_stateFdbSyncTable;
     }
 
+    SubscriberStateTable *getCfgVxlanMapTable() { return &m_cfgVxlanMapTable; }
+    void processCfgVxlanMap();
+
     void processStateFdb();
 
     void processStateMclagRemoteFdb();
@@ -145,8 +148,10 @@ private:
     bool m_macSyncModePending = false;
     std::string m_pendingMacSyncMode;
 
+    RedisPipeline *m_appPipeline;
     ProducerStateTable m_fdbTable;
     Table m_fdbTableRead;
+    Table m_fdbPendingRead;
     ProducerStateTable m_imetTable;
     ProducerStateTable m_l2NhgTable;
     SubscriberStateTable m_fdbStateTable;
@@ -158,6 +163,10 @@ private:
     Table m_cfgFdbSyncTableRead;
     Table m_cfgPortChannelRead, m_cfgVlanRead, m_cfgVlanMemberRead;
     Table m_fdbStateTableRead, m_mclagStateRead, m_cfgVxlanMapRead;
+    SubscriberStateTable m_cfgVxlanMapTable;
+    std::unordered_map<std::string, std::string> m_l2VniMaps;
+    std::unordered_map<std::string, size_t> m_l2VniVlans;
+    void processCfgVxlanMapEntry(const KeyOpFieldsValuesTuple &entry);
 
     struct KernelL3Link { std::string name, kind; int master; };
     enum class KernelL3Stage { Peer, Local };

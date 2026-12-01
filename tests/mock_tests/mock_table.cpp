@@ -16,6 +16,7 @@ namespace testing_db
     std::map<int, TablesT> gDB;
     std::map<std::string, std::size_t> gProducerSetCounts;
     std::map<std::string, std::size_t> gProducerDelCounts;
+    std::map<std::string, std::size_t> gTableGetKeysCounts;
 
     void reset()
     {
@@ -27,6 +28,7 @@ namespace testing_db
     {
         gProducerSetCounts.clear();
         gProducerDelCounts.clear();
+        gTableGetKeysCounts.clear();
     }
 
     std::size_t getProducerSetCount(const std::string &tableName)
@@ -37,6 +39,11 @@ namespace testing_db
     std::size_t getProducerDelCount(const std::string &tableName)
     {
         return gProducerDelCounts[tableName];
+    }
+
+    std::size_t getTableGetKeysCount(const std::string &tableName)
+    {
+        return gTableGetKeysCounts[tableName];
     }
 }
 
@@ -130,6 +137,7 @@ namespace swss
 
     void Table::getKeys(std::vector<std::string> &keys)
     {
+        ++gTableGetKeysCounts[getTableName()];
         keys.clear();
         auto table = gDB[m_pipe->getDbId()][getTableName()];
         for (const auto &it : table)

@@ -79,7 +79,14 @@ public:
     }
 };
 
-class FdbSyncdTest : public ::testing::Test
+// Consumers read their CONFIG snapshot in the constructor, before SetUp().
+class FreshFdbMockDatabase : public ::testing::Test
+{
+public:
+    FreshFdbMockDatabase() { ::testing_db::reset(); }
+};
+
+class FdbSyncdTest : public FreshFdbMockDatabase
 {
 public:
     void SetUp() override
@@ -1310,7 +1317,7 @@ public:
     }
 };
 
-class FdbSyncdEvpnMhTest : public ::testing::Test
+class FdbSyncdEvpnMhTest : public FreshFdbMockDatabase
 {
 public:
     void SetUp() override
@@ -3539,6 +3546,7 @@ TEST_F(FdbSyncdEvpnMhTest,L3KernelOwnerRejectsActiveMclagAndL2VniEvenWithZebraPr
     std::vector<FieldValueTuple> fields;EXPECT_FALSE(getFdbTable().get(key,fields));
     mclag.del(key);
     Table map(m_configDb.get(),"VXLAN_TUNNEL_MAP");map.set("vtep|Vlan3101",{{"vlan","Vlan3101"},{"vni","103101"}});
+    m_mockFdbSync.processCfgVxlanMapEntry({"vtep|Vlan3101", SET_COMMAND, {{"vlan", "Vlan3101"}}});
     p=capturedKernelPin(true);m_mockFdbSync.onMsgRaw(p);free(p);
     EXPECT_FALSE(getFdbTable().get(key,fields));
 }
@@ -3560,9 +3568,8 @@ TEST_F(FdbSyncdEvpnMhTest,L3KernelOwnerFpmHandoffClearsAuthorityAndDoesNotAdoptS
     configureKernelOwnerFixture(*this);const std::string key="Vlan3101:02:31:00:00:00:01";
     auto *p=capturedKernelPin(true);m_mockFdbSync.onMsgRaw(p);free(p);
     m_mockFdbSync.setMacSyncMode("fpm");
-    std::vector<FieldValueTuple> fields;ASSERT_TRUE(getFdbTable().get(key,fields));
-    EXPECT_FALSE(fvsGetValue(fields,"kernel_l3vni_sync",true));
-    EXPECT_FALSE(fvsGetValue(fields,"l3vni_neigh_sync",true));
+    // Without an FPM replacement, no producer owns the old kernel row.
+    std::vector<FieldValueTuple> fields;EXPECT_FALSE(getFdbTable().get(key,fields));
     EXPECT_TRUE(m_mockFdbSync.m_kernelL3Pins.empty());
     m_mockFdbSync.setMacSyncMode("kernel");
     EXPECT_FALSE(getFdbTable().get(key,fields));
@@ -4164,4 +4171,134 @@ TEST_F(FdbSyncdEvpnMhTest, L3KernelLinkChangePreservesOtherAccessPortLeases)
     EXPECT_EQ(after, before);
     EXPECT_EQ(m_mockFdbSync.m_kernelL3Pins.count(first), 0u);
     EXPECT_EQ(m_mockFdbSync.m_kernelL3Pins.count(other), 1u);
+}
+
+TEST_F(FdbSyncdEvpnMhTest, L3KernelWithdrawalCancelsUncommittedProducerSet)
+{
+    configureKernelOwnerFixture(*this);
+    const std::string key = "Vlan3101:02:31:00:00:00:01";
+    auto *message = capturedKernelPin(true);
+    m_mockFdbSync.onMsgRaw(message); free(message);
+    std::vector<FieldValueTuple> published;
+    ASSERT_TRUE(getFdbTable().get(key, published));
+    // Model producer SET before orchagent POP; the fake normally commits it.
+    Table pending(m_appDb.get(), "_VXLAN_FDB_TABLE");
+    pending.set(key, published);
+    getFdbTable().del(key);
+    testing_db::resetOperationCounters();
+    message = capturedKernelPin(false, 11, NUD_REACHABLE);
+    m_mockFdbSync.onMsgRaw(message); free(message);
+    EXPECT_EQ(testing_db::getProducerDelCount(APP_VXLAN_FDB_TABLE_NAME), 1u);
+    EXPECT_TRUE(m_mockFdbSync.m_kernelL3Pins.empty());
+}
+
+TEST_F(FdbSyncdEvpnMhTest, L3KernelWithdrawalReplacesOwnPendingSetWithNewOwner)
+{
+    configureKernelOwnerFixture(*this);
+    const std::string key = "Vlan3101:02:31:00:00:00:01";
+    auto *message = capturedKernelPin(true);
+    m_mockFdbSync.onMsgRaw(message); free(message);
+    std::vector<FieldValueTuple> published;
+    ASSERT_TRUE(getFdbTable().get(key, published));
+    Table pending(m_appDb.get(), "_VXLAN_FDB_TABLE");
+    pending.set(key, published);
+    const std::vector<FieldValueTuple> replacement{{"remote_vtep", "192.0.2.99"},
+        {"vni", "103101"}, {"type", "dynamic"}};
+    getFdbTable().del(key); getFdbTable().set(key, replacement);
+    testing_db::resetOperationCounters();
+    message = capturedKernelPin(false, 11, NUD_REACHABLE);
+    m_mockFdbSync.onMsgRaw(message); free(message);
+    std::vector<FieldValueTuple> actual;
+    ASSERT_TRUE(getFdbTable().get(key, actual));
+    EXPECT_EQ(actual, replacement);
+    EXPECT_EQ(testing_db::getProducerDelCount(APP_VXLAN_FDB_TABLE_NAME), 1u);
+    EXPECT_EQ(testing_db::getProducerSetCount(APP_VXLAN_FDB_TABLE_NAME), 1u);
+}
+
+class KernelPinDestinationChangeTest : public FdbSyncdEvpnMhTest,
+    public ::testing::WithParamInterface<FdbDest> {};
+
+TEST_P(KernelPinDestinationChangeTest, ReplacementRetiresPinFieldsAndLateDelete)
+{
+    configureKernelOwnerFixture(*this);
+    const std::string key = "Vlan3101:02:31:00:00:00:01";
+    auto *message = capturedKernelPin(true);
+    m_mockFdbSync.onMsgRaw(message); free(message);
+    const auto address = inet_addr("192.0.2.99");
+    auto *vtep = nl_addr_build(AF_INET, &address, sizeof(address));
+    ASSERT_NE(vtep, nullptr);
+    m_mockFdbSync.macAddVxlan(key, vtep, "dynamic", 103101, "vxlan-3101", "123", GetParam());
+    nl_addr_put(vtep);
+    std::vector<FieldValueTuple> before, after;
+    ASSERT_TRUE(getFdbTable().get(key, before));
+    EXPECT_EQ(before.size(), 3u);
+    EXPECT_FALSE(fvsGetValue(before, "kernel_l3vni_sync", true));
+    EXPECT_FALSE(fvsGetValue(before, "l3vni_neigh_sync", true));
+    EXPECT_FALSE(fvsGetValue(before, "ifname", true));
+    EXPECT_TRUE(m_mockFdbSync.m_kernelL3Pins.empty());
+    message = capturedKernelPin(false, 11, NUD_REACHABLE);
+    m_mockFdbSync.onMsgRaw(message); free(message);
+    ASSERT_TRUE(getFdbTable().get(key, after));
+    EXPECT_EQ(after, before);
+}
+
+INSTANTIATE_TEST_SUITE_P(RemoteDestinations, KernelPinDestinationChangeTest,
+    ::testing::Values(FdbDest::VTEP, FdbDest::NEXTHOPGROUP));
+
+TEST_F(FdbSyncdEvpnMhTest, L3KernelModeHandoffWithdrawsUnclaimedRows)
+{
+    configureKernelOwnerFixture(*this);
+    const std::string key = "Vlan3101:02:31:00:00:00:01";
+    auto *message = capturedKernelPin(true);
+    m_mockFdbSync.onMsgRaw(message); free(message);
+    m_mockFdbSync.setMacSyncMode("fpm");
+    std::vector<FieldValueTuple> fields;
+    EXPECT_FALSE(getFdbTable().get(key, fields));
+    EXPECT_TRUE(m_mockFdbSync.m_kernelL3Pins.empty());
+    EXPECT_EQ(countBridgeFdbCmds(), 0u);
+}
+
+TEST_F(FdbSyncdEvpnMhTest, L3KernelMapNotificationsInvalidatePinsAndRespectSharedMappings)
+{
+    configureKernelOwnerFixture(*this);
+    const std::string key = "Vlan3101:02:31:00:00:00:01";
+    auto sendPin = [&] {
+        auto *message = capturedKernelPin(true);
+        m_mockFdbSync.onMsgRaw(message); free(message);
+    };
+    sendPin();
+    m_mockFdbSync.processCfgVxlanMapEntry({"vtep|first", SET_COMMAND, {{"vlan", "Vlan3101"}}});
+    std::vector<FieldValueTuple> fields;
+    EXPECT_FALSE(getFdbTable().get(key, fields));
+    sendPin(); EXPECT_FALSE(getFdbTable().get(key, fields));
+    m_mockFdbSync.processCfgVxlanMapEntry({"vtep|second", SET_COMMAND, {{"vlan", "Vlan3101"}}});
+    m_mockFdbSync.processCfgVxlanMapEntry({"vtep|first", DEL_COMMAND, {}});
+    sendPin(); EXPECT_FALSE(getFdbTable().get(key, fields));
+    m_mockFdbSync.processCfgVxlanMapEntry({"vtep|second", SET_COMMAND, {{"vlan", "Vlan200"}}});
+    sendPin(); EXPECT_TRUE(getFdbTable().get(key, fields));
+    m_mockFdbSync.processCfgVxlanMapEntry({"vtep|second", DEL_COMMAND, {}});
+    m_mockFdbSync.processCfgVxlanMapEntry({"absent", DEL_COMMAND, {}});
+}
+
+TEST_F(FdbSyncdEvpnMhTest, L3KernelCandidateDoesNotEnumerateTunnelMaps)
+{
+    configureKernelOwnerFixture(*this);
+    m_mockFdbSync.processCfgVxlanMapEntry({"unrelated", SET_COMMAND, {{"vlan", "Vlan200"}}});
+    m_mockFdbSync.processCfgVxlanMapEntry({"empty", SET_COMMAND, {{"vni", "1000"}}});
+    testing_db::resetOperationCounters();
+    for (int i = 0; i < 20; ++i)
+        EXPECT_TRUE(m_mockFdbSync.validKernelL3Port(301, 229, "Vlan3101"));
+    EXPECT_EQ(testing_db::getTableGetKeysCount("VXLAN_TUNNEL_MAP"), 0u);
+}
+
+TEST_F(FdbSyncdEvpnMhTest, L3KernelMapCacheRestoresExistingConfiguration)
+{
+    configureKernelOwnerFixture(*this);
+    Table maps(m_configDb.get(), "VXLAN_TUNNEL_MAP");
+    maps.set("vtep|startup", {{"vlan", "Vlan3101"}, {"vni", "103101"}});
+    MockFdbSyncEvpnMh restored(m_pipeline.get(), m_stateDb.get(), m_configDb.get());
+    restored.m_kernelL3Links = m_mockFdbSync.m_kernelL3Links;
+    EXPECT_FALSE(restored.validKernelL3Port(301, 229, "Vlan3101"));
+    restored.processCfgVxlanMapEntry({"vtep|startup", DEL_COMMAND, {}});
+    EXPECT_TRUE(restored.validKernelL3Port(301, 229, "Vlan3101"));
 }

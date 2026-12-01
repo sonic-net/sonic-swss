@@ -105,8 +105,10 @@ bool FdbSync::parseFdbStateKey(const string &key, string &vlanName, string &macA
 }
 
 FdbSync::FdbSync(RedisPipeline *pipelineAppDB, DBConnector *stateDb, DBConnector *config_db) :
+    m_appPipeline(pipelineAppDB),
     m_fdbTable(pipelineAppDB, APP_VXLAN_FDB_TABLE_NAME),
     m_fdbTableRead(pipelineAppDB, APP_VXLAN_FDB_TABLE_NAME, false),
+    m_fdbPendingRead(pipelineAppDB->getDBConnector(), m_fdbTable.getStateHashPrefix() + APP_VXLAN_FDB_TABLE_NAME),
     m_imetTable(pipelineAppDB, APP_VXLAN_REMOTE_VNI_TABLE_NAME),
     m_l2NhgTable(pipelineAppDB, APP_L2_NEXTHOP_GROUP_TABLE_NAME),
     m_fdbStateTable(stateDb, STATE_FDB_TABLE_NAME),
@@ -121,8 +123,17 @@ FdbSync::FdbSync(RedisPipeline *pipelineAppDB, DBConnector *stateDb, DBConnector
     m_fdbStateTableRead(stateDb, STATE_FDB_TABLE_NAME),
     m_mclagStateRead(stateDb, STATE_MCLAG_REMOTE_FDB_TABLE_NAME),
     m_cfgVxlanMapRead(config_db, "VXLAN_TUNNEL_MAP"),
+    m_cfgVxlanMapTable(config_db, "VXLAN_TUNNEL_MAP"),
     m_stateVlanMemberTable(stateDb, STATE_VLAN_MEMBER_TABLE_NAME)
 {
+    vector<string> maps;
+    m_cfgVxlanMapRead.getKeys(maps);
+    for (const auto &key : maps)
+    {
+        vector<FieldValueTuple> fields;
+        if (m_cfgVxlanMapRead.get(key, fields))
+            processCfgVxlanMapEntry({key, SET_COMMAND, fields});
+    }
     string subtype;
     Table deviceMetadata(config_db, CFG_DEVICE_METADATA_TABLE_NAME);
 
@@ -187,6 +198,14 @@ void FdbSync::setMacSyncMode(const string& mode)
         return;
     }
 
+    // Retire this producer's leases while it still has authority to withdraw
+    // them. An FPM replay may never claim a particular old kernel pin.
+    if (fpmMacSync)
+    {
+        while (!m_kernelL3Pins.empty())
+            releaseKernelL3Pin(m_kernelL3Pins.begin()->first);
+        m_appPipeline->flush();
+    }
     m_fpmMacSync = fpmMacSync;
     SWSS_LOG_NOTICE("FdbSync: mac_sync_mode is now %s", m_fpmMacSync ? "fpm" : "kernel");
 
@@ -197,13 +216,6 @@ void FdbSync::setMacSyncMode(const string& mode)
     }
     else
     {
-        /* HSET writers merge fields: never leave kernel-only authority on
-         * a row subsequently owned by fpmsyncd. Do not rewrite its MAC data. */
-        for (const auto &pin : m_kernelL3Pins)
-        {
-            m_fdbTableRead.hdel(pin.first, "kernel_l3vni_sync");
-            m_fdbTableRead.hdel(pin.first, "l3vni_neigh_sync");
-        }
         /* A mode transition is not kernel evidence for future re-adoption.
          * A new kernel pin/dump must establish ownership again. */
         m_kernelL3Pins.clear();
@@ -1393,6 +1405,12 @@ void FdbSync::macAddVxlan(string key, struct nl_addr *vtep, string type, uint32_
                    existing->second.nhtype != dest_type &&
                    !(m_AppRestartAssist && m_AppRestartAssist->isWarmStartInProgress());
 
+    // The new destination takes ownership through the normal complete-row
+    // replacement below (or the warm reconciliation cache). A late peer DEL
+    // must not retain authority over that replacement.
+    m_kernelL3Pins.erase(key);
+    m_kernelL3WarmBaseline.erase(key);
+
     /* Update the DB with Vxlan MAC */
     m_mac[key].type = type;
     m_mac[key].vni = vni;
@@ -1458,6 +1476,9 @@ void FdbSync::macAddVxlan(string key, struct nl_addr *vtep, string type, uint32_
 
 void FdbSync::macDelVxlan(string key)
 {
+    // A remote/VXLAN DEL is not withdrawal of a local pure-L3 peer lease.
+    // That path validates its original ifindex/master before releasing it.
+    if (m_kernelL3Pins.count(key)) return;
     if (m_mac.find(key) != m_mac.end())
     {
         if (m_mac[key].nhtype == FdbDest::VTEP)
@@ -1491,6 +1512,43 @@ void FdbSync::macDelVxlan(string key)
 }
 
 
+void FdbSync::processCfgVxlanMapEntry(const KeyOpFieldsValuesTuple &entry)
+{
+    const auto &key = kfvKey(entry);
+    auto old = m_l2VniMaps.find(key);
+    if (old != m_l2VniMaps.end())
+    {
+        auto count = m_l2VniVlans.find(old->second);
+        if (count != m_l2VniVlans.end() && --count->second == 0)
+            m_l2VniVlans.erase(count);
+        m_l2VniMaps.erase(old);
+    }
+    if (kfvOp(entry) != SET_COMMAND) return;
+    for (const auto &field : kfvFieldsValues(entry))
+    {
+        if (fvField(field) != "vlan" || fvValue(field).empty()) continue;
+        const auto &vlan = fvValue(field);
+        m_l2VniMaps[key] = vlan;
+        ++m_l2VniVlans[vlan];
+        // L2 EVPN now owns this VLAN. Do not retain pure-L3 peer authority.
+        for (auto pin = m_kernelL3Pins.begin(); pin != m_kernelL3Pins.end(); )
+        {
+            const string pinKey = pin->first;
+            ++pin;
+            if (pinKey.compare(0, vlan.size() + 1, vlan + ":") == 0)
+                releaseKernelL3Pin(pinKey);
+        }
+        break;
+    }
+}
+
+void FdbSync::processCfgVxlanMap()
+{
+    deque<KeyOpFieldsValuesTuple> entries;
+    m_cfgVxlanMapTable.pops(entries);
+    for (const auto &entry : entries) processCfgVxlanMapEntry(entry);
+}
+
 bool FdbSync::validKernelL3Port(int ifindex, int master, const string &vlan)
 {
     auto port = m_kernelL3Links.find(ifindex), bridge = m_kernelL3Links.find(master);
@@ -1498,14 +1556,7 @@ bool FdbSync::validKernelL3Port(int ifindex, int master, const string &vlan)
         (port->second.kind != "team" && port->second.kind != "bond") ||
         port->second.master != master || bridge->second.kind != "bridge")
         return false;
-    vector<string> maps;
-    m_cfgVxlanMapRead.getKeys(maps);
-    for (const auto &map : maps)
-    {
-        string mappedVlan;
-        if (m_cfgVxlanMapRead.hget(map, "vlan", mappedVlan) && mappedVlan == vlan)
-            return false; // Ordinary L2VNI FDB ownership is a separate path.
-    }
+    if (m_l2VniVlans.count(vlan)) return false;
     vector<FieldValueTuple> fields;
     return m_cfgPortChannelRead.get(port->second.name, fields) &&
         m_cfgVlanRead.get(vlan, fields) &&
@@ -1540,6 +1591,8 @@ void FdbSync::publishKernelL3Pin(const string &key, const KernelL3Pin &pin)
     vector<FieldValueTuple> fields{{"ifname", pin.port}, {"vni", "0"},
         {"type", pin.stage == KernelL3Stage::Peer ? "static" : "dynamic"},
         {"kernel_l3vni_sync", "true"}, {"l3vni_neigh_sync", pin.stage == KernelL3Stage::Peer ? "peer" : "local"}};
+    m_mac[key] = {FdbDest::IFNAME, pin.stage == KernelL3Stage::Peer ? "static" : "dynamic",
+                  0, pin.port, pin.port};
     if (m_AppRestartAssist && m_AppRestartAssist->isWarmStartInProgress())
     {
         if (!m_kernelL3WarmBaseline.count(key))
@@ -1556,17 +1609,20 @@ void FdbSync::releaseKernelL3Pin(const string &key)
     if (pin == m_kernelL3Pins.end()) return;
     if (!m_fpmMacSync)
     {
+        m_appPipeline->flush();
         // A cached lease is not authority over a row another producer or a
         // newer stage has replaced. Revalidate the current APP identity.
         string owner, stage, port, type, vni, remote;
-        bool owned = m_fdbTableRead.hget(key, "kernel_l3vni_sync", owner) && owner == "true" &&
-            m_fdbTableRead.hget(key, "l3vni_neigh_sync", stage) && stage == (pin->second.stage == KernelL3Stage::Peer ? "peer" : "local") &&
-            m_fdbTableRead.hget(key, "ifname", port) && port == pin->second.port &&
-            m_fdbTableRead.hget(key, "type", type) &&
-            type == (stage == "peer" ? "static" : "dynamic") &&
-            m_fdbTableRead.hget(key, "vni", vni) && vni == "0" &&
-            !m_fdbTableRead.hget(key, "remote_vtep", remote) &&
-            !m_fdbTableRead.hget(key, "nexthop_group", remote);
+        auto owns = [&](Table &table) {
+            return table.hget(key, "kernel_l3vni_sync", owner) && owner == "true" &&
+                table.hget(key, "l3vni_neigh_sync", stage) &&
+                stage == (pin->second.stage == KernelL3Stage::Peer ? "peer" : "local") &&
+                table.hget(key, "ifname", port) && port == pin->second.port &&
+                table.hget(key, "type", type) && type == (stage == "peer" ? "static" : "dynamic") &&
+                table.hget(key, "vni", vni) && vni == "0" &&
+                !table.hget(key, "remote_vtep", remote) && !table.hget(key, "nexthop_group", remote);
+        };
+        const bool owned = owns(m_fdbTableRead);
         if (m_AppRestartAssist && m_AppRestartAssist->isWarmStartInProgress())
         {
             vector<FieldValueTuple> current;
@@ -1588,9 +1644,26 @@ void FdbSync::releaseKernelL3Pin(const string &key)
                 // Preserve exactly the replacement already present in APP.
                 m_AppRestartAssist->insertToMap(APP_VXLAN_FDB_TABLE_NAME, key, current, false);
         }
-        else if (owned)
-            m_fdbTable.del(key);
+        else
+        {
+            const bool queued = owns(m_fdbPendingRead);
+            vector<FieldValueTuple> pending, current;
+            const bool pendingExists = m_fdbPendingRead.get(key, pending);
+            const bool exists = m_fdbTableRead.get(key, current);
+            // A newer pending producer row takes precedence over our old APP
+            // lease. Conversely, cancel our own queued SET even before POP.
+            if ((!pendingExists || queued) && (owned || queued))
+            {
+                m_fdbTable.del(key);
+                if (!owned && exists && !restoreKernelL3Owner(key, pin->second))
+                    m_fdbTable.set(key, current);
+            }
+        }
     }
+    auto cached = m_mac.find(key);
+    if (cached != m_mac.end() && cached->second.nhtype == FdbDest::IFNAME &&
+        cached->second.vni == 0 && cached->second.nexthop_value == pin->second.port)
+        m_mac.erase(cached);
     m_kernelL3WarmBaseline.erase(key);
     m_kernelL3Pins.erase(pin);
 }

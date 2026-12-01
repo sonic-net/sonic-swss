@@ -100,6 +100,7 @@ int main(int argc, char **argv)
             s.addSelectable(sync.getMclagRemoteFdbStateTable());
             s.addSelectable(sync.getCfgEvpnNvoTable());
             s.addSelectable(sync.getStateFdbSyncTable());
+            s.addSelectable(sync.getCfgVxlanMapTable());
             while (true)
             {
                 s.select(&temps);
@@ -119,6 +120,10 @@ int main(int argc, char **argv)
                 else if (temps == (Selectable *)sync.getStateFdbSyncTable())
                 {
                     sync.processStateFdbSync();
+                }
+                else if (temps == (Selectable *)sync.getCfgVxlanMapTable())
+                {
+                    sync.processCfgVxlanMap();
                 }
                 else if (temps == &replayCheckTimer)
                 {
