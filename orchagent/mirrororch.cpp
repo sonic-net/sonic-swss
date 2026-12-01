@@ -213,7 +213,10 @@ void MirrorOrch::update(SubjectType type, void *cntx)
             for (const auto *direction : {"|rx", "|tx"})
             {
                 auto it = m_sampleBindings.find(update.port.m_alias + direction);
-                if (it != m_sampleBindings.end()) syncSampleBinding(it->first, it->second);
+                if (it != m_sampleBindings.end())
+                {
+                    syncSampleBinding(it->first, it->second);
+                }
             }
         }
         break;
@@ -537,7 +540,10 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
     if (!entry.isSampleExport() && hasSampleBindingForSession(key))
     {
         SWSS_LOG_ERROR("Export %s is referenced by a sampled binding", key.c_str());
-        if (!entry.policer.empty()) m_policerOrch->decreaseRefCount(entry.policer);
+        if (!entry.policer.empty())
+        {
+            m_policerOrch->decreaseRefCount(entry.policer);
+        }
         return task_invalid_entry;
     }
 
@@ -582,7 +588,10 @@ task_process_status MirrorOrch::deleteEntry(const string& name, bool replacingFo
 
     auto& session = sessionIter->second;
 
-    if (hasSampleBindingForSession(name, !replacingForNewBinding)) return task_need_retry;
+    if (hasSampleBindingForSession(name, !replacingForNewBinding))
+    {
+        return task_need_retry;
+    }
 
     if (session.refCount)
     {
@@ -817,7 +826,10 @@ bool MirrorOrch::updateSession(const string& name, MirrorEntry& session)
 {
     SWSS_LOG_ENTER();
 
-    if (isRemovingExport(name) && !deactivateSession(name, session)) return false;
+    if (isRemovingExport(name) && !deactivateSession(name, session))
+    {
+        return false;
+    }
 
     bool ret = true;
     const bool recovering = m_pendingExportDeactivations.count(name) != 0;
@@ -856,7 +868,10 @@ bool MirrorOrch::updateSession(const string& name, MirrorEntry& session)
                 }
                 for (auto& item : m_sampleBindings)
                 {
-                    if (item.second.session == name) syncSampleBinding(item.first, item.second);
+                    if (item.second.session == name)
+                    {
+                        syncSampleBinding(item.first, item.second);
+                    }
                 }
             }
         }
@@ -1160,7 +1175,10 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
         }
     }
 
-    if (session.type == MIRROR_SESSION_ERSPAN) session.programmedDestination = session.resolvedDestination();
+    if (session.type == MIRROR_SESSION_ERSPAN)
+    {
+        session.programmedDestination = session.resolvedDestination();
+    }
     session.waitingFdbVlan = SAI_NULL_OBJECT_ID;
     setSessionState(name, session);
 
@@ -1193,10 +1211,18 @@ bool MirrorOrch::deactivateSession(const string& name, MirrorEntry& session)
     {
         for (const auto& item : m_sampleBindings)
         {
-            if (item.second.session != name) continue;
+            if (item.second.session != name)
+            {
+                continue;
+            }
             if (pending == m_pendingExportDeactivations.end())
+            {
                 pending = m_pendingExportDeactivations.emplace(name, ExportDeactivation::DETACH_BINDINGS).first;
-            if (item.second.samplepacketId != SAI_NULL_OBJECT_ID) --aclRefs;
+            }
+            if (item.second.samplepacketId != SAI_NULL_OBJECT_ID)
+            {
+                --aclRefs;
+            }
         }
     }
 
@@ -1211,11 +1237,17 @@ bool MirrorOrch::deactivateSession(const string& name, MirrorEntry& session)
         bool bindingsCleared = true;
         for (auto& item : m_sampleBindings)
         {
-            if (item.second.session != name) continue;
+            if (item.second.session != name)
+            {
+                continue;
+            }
             bindingsCleared &= clearSampleBinding(item.first, item.second);
             m_sampleRetries.erase(item.first);
         }
-        if (!bindingsCleared) return false;
+        if (!bindingsCleared)
+        {
+            return false;
+        }
         pending->second = ExportDeactivation::REMOVE_SESSION;
     }
 
@@ -1232,7 +1264,10 @@ bool MirrorOrch::deactivateSession(const string& name, MirrorEntry& session)
         SWSS_LOG_ERROR("Failed to deactivate mirroring session %s", name.c_str());
         task_process_status handle_status =  handleSaiRemoveStatus(SAI_API_MIRROR, status);
         if (pending != m_pendingExportDeactivations.end() && status != SAI_STATUS_ITEM_NOT_FOUND &&
-            status != SAI_STATUS_ADDR_NOT_FOUND) return false;
+            status != SAI_STATUS_ADDR_NOT_FOUND)
+        {
+            return false;
+        }
         if (handle_status != task_success)
         {
             return parseHandleSaiStatusFailure(handle_status);
@@ -1273,7 +1308,10 @@ bool MirrorOrch::updateSessionDstMac(const string& name, MirrorEntry& session)
         SWSS_LOG_ERROR("Failed to update mirror session %s destination MAC to %s, rv:%d",
                 name.c_str(), sai_serialize_mac(attr.value.mac).c_str(), status);
         task_process_status handle_status =  handleSaiSetStatus(SAI_API_MIRROR, status);
-        if (m_pendingExportDeactivations.count(name)) return false;
+        if (m_pendingExportDeactivations.count(name))
+        {
+            return false;
+        }
         if (handle_status != task_success)
         {
             return parseHandleSaiStatusFailure(handle_status);
@@ -1283,7 +1321,10 @@ bool MirrorOrch::updateSessionDstMac(const string& name, MirrorEntry& session)
     SWSS_LOG_NOTICE("Update mirror session %s destination MAC to %s",
             name.c_str(), sai_serialize_mac(attr.value.mac).c_str());
 
-    if (status == SAI_STATUS_SUCCESS) session.programmedDestination.mac = session.neighborInfo.mac;
+    if (status == SAI_STATUS_SUCCESS)
+    {
+        session.programmedDestination.mac = session.neighborInfo.mac;
+    }
     setSessionState(name, session, MIRROR_SESSION_DST_MAC_ADDRESS);
 
     return true;
@@ -1293,7 +1334,12 @@ bool MirrorOrch::updateSessionDstMac(const string& name, MirrorEntry& session)
 bool MirrorOrch::hasSampleBindingForSession(const string& name, bool includeConfig)
 {
     for (const auto& binding : m_sampleBindings)
-        if (binding.second.session == name) return true;
+    {
+        if (binding.second.session == name)
+        {
+            return true;
+        }
+    }
     return includeConfig && hasConfiguredSampleBinding(name);
 }
 
@@ -1304,11 +1350,20 @@ bool MirrorOrch::hasConfiguredSampleBinding(const string& name, bool onlyNew)
     string referenced;
     for (const auto& key : keys)
     {
-        if (!m_sampleConfigTable.hget(key, "mirror_session", referenced) || referenced != name) continue;
-        if (!onlyNew) return true;
+        if (!m_sampleConfigTable.hget(key, "mirror_session", referenced) || referenced != name)
+        {
+            continue;
+        }
+        if (!onlyNew)
+        {
+            return true;
+        }
         const auto binding = m_sampleBindings.find(key);
         if (binding == m_sampleBindings.end() || binding->second.deleting ||
-            hasQueuedReplacement(PORT_MIRROR_SAMPLE_TABLE, key)) return true;
+            hasQueuedReplacement(PORT_MIRROR_SAMPLE_TABLE, key))
+        {
+            return true;
+        }
     }
     return false;
 }
@@ -1316,7 +1371,10 @@ bool MirrorOrch::hasConfiguredSampleBinding(const string& name, bool onlyNew)
 bool MirrorOrch::hasQueuedReplacement(const string& table, const string& key)
 {
     auto* consumer = static_cast<Consumer*>(getExecutor(table));
-    if (consumer->getConsumerTable()->hasData()) consumer->refillToSync();
+    if (consumer->getConsumerTable()->hasData())
+    {
+        consumer->refillToSync();
+    }
     return consumer->m_toSync.count(key) > 1;
 }
 
@@ -1335,7 +1393,10 @@ MirrorOrch::SamplingMode MirrorOrch::configuredSamplingMode() const
     {
         for (const auto& ns : swss::SonicDBConfig::getNamespaces())
         {
-            if (ns == m_configDb.getNamespace()) continue;
+            if (ns == m_configDb.getNamespace())
+            {
+                continue;
+            }
             swss::DBConnector db("CONFIG_DB", 1000, false, ns);
             readConfig(db);
         }
@@ -1345,8 +1406,14 @@ MirrorOrch::SamplingMode MirrorOrch::configuredSamplingMode() const
         SWSS_LOG_ERROR("Both SFLOW|global and PORT_MIRROR_SAMPLE are configured; remove the conflict and restart orchagent");
         return SamplingMode::CONFLICT;
     }
-    if (sflow) return SamplingMode::SFLOW;
-    if (mirror) return SamplingMode::SAMPLED_MIRROR;
+    if (sflow)
+    {
+        return SamplingMode::SFLOW;
+    }
+    if (mirror)
+    {
+        return SamplingMode::SAMPLED_MIRROR;
+    }
     return SamplingMode::NONE;
 }
 
@@ -1355,7 +1422,10 @@ bool MirrorOrch::claimSamplingMode(SamplingMode requested)
     if (m_samplingMode == SamplingMode::NONE)
     {
         m_samplingMode = configuredSamplingMode();
-        if (m_samplingMode == SamplingMode::NONE) m_samplingMode = requested;
+        if (m_samplingMode == SamplingMode::NONE)
+        {
+            m_samplingMode = requested;
+        }
     }
     return m_samplingMode == requested;
 }
@@ -1369,7 +1439,10 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
 {
     const auto existing = m_sampleBindings.find(key);
     SampleBinding* const current = existing == m_sampleBindings.end() ? nullptr : &existing->second;
-    if (current && current->deleting) return task_need_retry;
+    if (current && current->deleting)
+    {
+        return task_need_retry;
+    }
 
     SampleBinding binding;
     try
@@ -1385,17 +1458,30 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
                 throw invalid_argument(name + " cannot be negative: " + value);
             }
 
-            if (name == "mirror_session") binding.session = value;
+            if (name == "mirror_session")
+            {
+                binding.session = value;
+            }
             else if (name == "admin_state")
             {
-                if (value != "up" && value != "down") return task_invalid_entry;
+                if (value != "up" && value != "down")
+                {
+                    return task_invalid_entry;
+                }
                 binding.enabled = value == "up";
             }
             else if (name == "sample_rate")
+            {
                 binding.rate = to_uint<uint32_t>(value, 2);
+            }
             else if (name == "truncate_size")
+            {
                 binding.truncate = to_uint<uint32_t>(value, TRUNCATE_SIZE_MIN, TRUNCATE_SIZE_MAX);
-            else return task_invalid_entry;
+            }
+            else
+            {
+                return task_invalid_entry;
+            }
         }
     }
     catch (const exception& error)
@@ -1403,7 +1489,10 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
         SWSS_LOG_ERROR("Invalid sampled binding %s: %s", key.c_str(), error.what());
         return task_invalid_entry;
     }
-    if (binding.rate == 0 || binding.session.empty()) return task_invalid_entry;
+    if (binding.rate == 0 || binding.session.empty())
+    {
+        return task_invalid_entry;
+    }
     if (current)
     {
         if (binding.session != current->session || binding.rate != current->rate ||
@@ -1413,7 +1502,9 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
             return task_invalid_entry;
         }
         if (binding.enabled == current->enabled)
+        {
             return task_duplicated;
+        }
         current->enabled = binding.enabled;
         current->programmingRejected = false;
         syncSampleBinding(key, *current);
@@ -1421,21 +1512,35 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
     }
 
     const auto separator = key.find('|');
-    if (separator == string::npos || separator == 0) return task_invalid_entry;
+    if (separator == string::npos || separator == 0)
+    {
+        return task_invalid_entry;
+    }
     const auto direction = key.substr(separator + 1);
-    if (direction != "rx" && direction != "tx") return task_invalid_entry;
+    if (direction != "rx" && direction != "tx")
+    {
+        return task_invalid_entry;
+    }
     binding.port = key.substr(0, separator);
     binding.ingress = direction == "rx";
 
     auto session = m_syncdMirrors.find(binding.session);
     if (session != m_syncdMirrors.end())
     {
-        if (hasQueuedReplacement(CFG_MIRROR_SESSION_TABLE_NAME, binding.session)) return task_need_retry;
-        if (!session->second.isSampleExport()) return task_invalid_entry;
+        if (hasQueuedReplacement(CFG_MIRROR_SESSION_TABLE_NAME, binding.session))
+        {
+            return task_need_retry;
+        }
+        if (!session->second.isSampleExport())
+        {
+            return task_invalid_entry;
+        }
     }
     Port port;
     if (m_portsOrch->getPort(binding.port, port) && port.m_type != Port::PHY && port.m_type != Port::LAG)
+    {
         return task_invalid_entry;
+    }
     if (!claimSamplingMode(SamplingMode::SAMPLED_MIRROR))
     {
         SWSS_LOG_ERROR("Cannot configure sampled binding %s in the current sampling mode; remove the conflicting configuration and restart orchagent", key.c_str());
@@ -1448,7 +1553,10 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
 
 sai_status_t MirrorOrch::createSamplePacket(const string& name, SampleBinding& binding)
 {
-    if (binding.samplepacketId != SAI_NULL_OBJECT_ID) return SAI_STATUS_SUCCESS;
+    if (binding.samplepacketId != SAI_NULL_OBJECT_ID)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
     vector<sai_attribute_t> attrs;
     sai_attribute_t attr{};
     attr.id = SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE;
@@ -1474,7 +1582,10 @@ sai_status_t MirrorOrch::createSamplePacket(const string& name, SampleBinding& b
         SWSS_LOG_ERROR("Failed to create SamplePacket for binding %s: %d", name.c_str(), status);
         return status;
     }
-    if (oid == SAI_NULL_OBJECT_ID) return SAI_STATUS_FAILURE;
+    if (oid == SAI_NULL_OBJECT_ID)
+    {
+        return SAI_STATUS_FAILURE;
+    }
     binding.samplepacketId = oid;
     increaseRefCount(binding.session);
     return SAI_STATUS_SUCCESS;
@@ -1497,7 +1608,10 @@ bool MirrorOrch::clearSampleAttachment(const string& key, SampleBinding& binding
                                    SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION;
         attr.value.objlist.count = 0;
         attr.value.objlist.list = nullptr;
-        if (sai_port_api->set_port_attribute(port, &attr) != SAI_STATUS_SUCCESS) return false;
+        if (sai_port_api->set_port_attribute(port, &attr) != SAI_STATUS_SUCCESS)
+        {
+            return false;
+        }
         attachment.mirrorSet = false;
     }
     if (attachment.sampleSet)
@@ -1505,7 +1619,10 @@ bool MirrorOrch::clearSampleAttachment(const string& key, SampleBinding& binding
         attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE :
                                    SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
         attr.value.oid = SAI_NULL_OBJECT_ID;
-        if (sai_port_api->set_port_attribute(port, &attr) != SAI_STATUS_SUCCESS) return false;
+        if (sai_port_api->set_port_attribute(port, &attr) != SAI_STATUS_SUCCESS)
+        {
+            return false;
+        }
         attachment.sampleSet = false;
     }
     m_portsOrch->decreasePortRefCount(attachment.alias);
@@ -1522,7 +1639,10 @@ bool MirrorOrch::clearSampleBinding(const string& key, SampleBinding& binding)
         const auto oid = (it++)->first;
         clearSampleAttachment(key, binding, oid);
     }
-    if (!binding.attachments.empty()) return false;
+    if (!binding.attachments.empty())
+    {
+        return false;
+    }
     if (binding.samplepacketId != SAI_NULL_OBJECT_ID)
     {
         auto status = sai_samplepacket_api->remove_samplepacket(binding.samplepacketId);
@@ -1543,7 +1663,10 @@ MirrorOrch::SamplePorts MirrorOrch::resolveSamplePorts(const string& alias) cons
 {
     SamplePorts desired;
     Port source;
-    if (!m_portsOrch->getPort(alias, source)) return desired;
+    if (!m_portsOrch->getPort(alias, source))
+    {
+        return desired;
+    }
 
     if (source.m_type == Port::PHY)
     {
@@ -1554,7 +1677,12 @@ MirrorOrch::SamplePorts MirrorOrch::resolveSamplePorts(const string& alias) cons
         vector<Port> members;
         m_portsOrch->getLagMember(source, members);
         for (const auto& port : members)
-            if (port.m_type == Port::PHY) desired.emplace(port.m_port_id, port.m_alias);
+        {
+            if (port.m_type == Port::PHY)
+            {
+                desired.emplace(port.m_port_id, port.m_alias);
+            }
+        }
     }
     return desired;
 }
@@ -1564,13 +1692,22 @@ bool MirrorOrch::samplePortsAvailable(const string& key, const SampleBinding& bi
     for (const auto& port : ports)
     {
         const auto owner = m_sampleOwners.find({port.first, binding.ingress});
-        if (owner != m_sampleOwners.end() && owner->second != key) return false;
-        if (binding.attachments.count(port.first) || m_isWarmRestoreStage) continue;
+        if (owner != m_sampleOwners.end() && owner->second != key)
+        {
+            return false;
+        }
+        if (binding.attachments.count(port.first) || m_isWarmRestoreStage)
+        {
+            continue;
+        }
 
         sai_attribute_t attr{};
         attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
         if (sai_port_api->get_port_attribute(port.first, 1, &attr) == SAI_STATUS_SUCCESS &&
-            attr.value.oid != SAI_NULL_OBJECT_ID && attr.value.oid != binding.samplepacketId) return false;
+            attr.value.oid != SAI_NULL_OBJECT_ID && attr.value.oid != binding.samplepacketId)
+        {
+            return false;
+        }
     }
     return true;
 }
@@ -1587,14 +1724,20 @@ sai_status_t MirrorOrch::attachSamplePort(const string& key, SampleBinding& bind
     attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
     attr.value.oid = binding.samplepacketId;
     auto status = sai_port_api->set_port_attribute(oid, &attr);
-    if (status != SAI_STATUS_SUCCESS) return status;
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        return status;
+    }
     attachment.sampleSet = true;
 
     attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLE_MIRROR_SESSION : SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION;
     attr.value.objlist.count = 1;
     attr.value.objlist.list = &sessionId;
     status = sai_port_api->set_port_attribute(oid, &attr);
-    if (status != SAI_STATUS_SUCCESS) return status;
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        return status;
+    }
     attachment.mirrorSet = true;
     return SAI_STATUS_SUCCESS;
 }
@@ -1607,14 +1750,19 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
     {
         return clearSampleBinding(key, binding);
     }
-    if (binding.cleanupPending && !clearSampleBinding(key, binding)) return false;
+    if (binding.cleanupPending && !clearSampleBinding(key, binding))
+    {
+        return false;
+    }
 
     if ((binding.ingress && !m_switchOrch->isPortIngressSampleMirrorSupported()) ||
         (!binding.ingress && !m_switchOrch->isPortEgressSampleMirrorSupported()) ||
         (binding.truncate && !m_switchOrch->isSamplepacketTruncationSupported()))
     {
         if (!binding.unsupportedLogged)
+        {
             SWSS_LOG_ERROR("Unsupported sampling capability for binding %s", key.c_str());
+        }
         binding.unsupportedLogged = true;
         return true;
     }
@@ -1628,9 +1776,14 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
     {
         const auto oid = (it++)->first;
         if (!desired.count(oid) && !clearSampleAttachment(key, binding, oid))
+        {
             binding.cleanupPending = true;
+        }
     }
-    if (binding.cleanupPending || !samplePortsAvailable(key, binding, desired)) return false;
+    if (binding.cleanupPending || !samplePortsAvailable(key, binding, desired))
+    {
+        return false;
+    }
 
     auto status = createSamplePacket(key, binding);
     if (status != SAI_STATUS_SUCCESS)
@@ -1640,7 +1793,10 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
     }
     for (const auto& port : desired)
     {
-        if (binding.attachments.count(port.first)) continue;
+        if (binding.attachments.count(port.first))
+        {
+            continue;
+        }
         status = attachSamplePort(key, binding, port.first, port.second, session->second.sessionId);
         if (status != SAI_STATUS_SUCCESS)
         {
@@ -1657,9 +1813,13 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
 void MirrorOrch::syncSampleBinding(const string& key, SampleBinding& binding)
 {
     if (!reconcileSampleBinding(key, binding) && !binding.deleting)
+    {
         m_sampleRetries.insert(key);
+    }
     else
+    {
         m_sampleRetries.erase(key);
+    }
 }
 
 void MirrorOrch::syncSampleBindings()
@@ -1669,23 +1829,36 @@ void MirrorOrch::syncSampleBindings()
         auto& binding = it->second;
         syncSampleBinding(it->first, binding);
         if (binding.deleting && !binding.cleanupPending)
+        {
             it = m_sampleBindings.erase(it);
+        }
         else
+        {
             ++it;
+        }
     }
 }
 
 void MirrorOrch::doTask()
 {
     Orch::doTask();
-    if ((m_pendingExportDeactivations.empty() && m_sampleRetries.empty()) || !m_portsOrch->allPortsReady()) return;
+    if ((m_pendingExportDeactivations.empty() && m_sampleRetries.empty()) || !m_portsOrch->allPortsReady())
+    {
+        return;
+    }
 
     for (auto it = m_pendingExportDeactivations.begin(); it != m_pendingExportDeactivations.end();)
     {
         const auto pending = it++;
         auto session = m_syncdMirrors.find(pending->first);
-        if (session == m_syncdMirrors.end()) m_pendingExportDeactivations.erase(pending);
-        else updateSession(session->first, session->second);
+        if (session == m_syncdMirrors.end())
+        {
+            m_pendingExportDeactivations.erase(pending);
+        }
+        else
+        {
+            updateSession(session->first, session->second);
+        }
     }
 
     for (auto it = m_sampleRetries.begin(); it != m_sampleRetries.end();)
@@ -1693,9 +1866,13 @@ void MirrorOrch::doTask()
         const auto& key = *it;
         auto binding = m_sampleBindings.find(key);
         if (binding == m_sampleBindings.end() || reconcileSampleBinding(key, binding->second))
+        {
             it = m_sampleRetries.erase(it);
+        }
         else
+        {
             ++it;
+        }
     }
 }
 
@@ -1703,7 +1880,10 @@ bool MirrorOrch::updateSessionDstPort(const string& name, MirrorEntry& session)
 {
     SWSS_LOG_ENTER();
 
-    if (isRemovingExport(name)) return false;
+    if (isRemovingExport(name))
+    {
+        return false;
+    }
     assert(session.sessionId != SAI_NULL_OBJECT_ID);
 
     Port port;
@@ -1733,7 +1913,10 @@ bool MirrorOrch::updateSessionDstPort(const string& name, MirrorEntry& session)
         SWSS_LOG_ERROR("Failed to update mirror session %s monitor port to %s, rv:%d",
                 name.c_str(), port.m_alias.c_str(), status);
         task_process_status handle_status =  handleSaiSetStatus(SAI_API_MIRROR, status);
-        if (m_pendingExportDeactivations.count(name)) return false;
+        if (m_pendingExportDeactivations.count(name))
+        {
+            return false;
+        }
         if (handle_status != task_success)
         {
             return parseHandleSaiStatusFailure(handle_status);
@@ -1743,7 +1926,10 @@ bool MirrorOrch::updateSessionDstPort(const string& name, MirrorEntry& session)
     SWSS_LOG_NOTICE("Update mirror session %s monitor port to %s",
             name.c_str(), port.m_alias.c_str());
 
-    if (status == SAI_STATUS_SUCCESS) session.programmedDestination.portId = session.neighborInfo.portId;
+    if (status == SAI_STATUS_SUCCESS)
+    {
+        session.programmedDestination.portId = session.neighborInfo.portId;
+    }
     setSessionState(name, session, MIRROR_SESSION_MONITOR_PORT);
 
     return true;
@@ -1799,7 +1985,10 @@ bool MirrorOrch::updateSessionType(const string& name, MirrorEntry& session)
             SWSS_LOG_ERROR("Failed to update mirror session %s VLAN to %s, rv:%d",
                     name.c_str(), session.neighborInfo.port.m_alias.c_str(), status);
             task_process_status handle_status =  handleSaiSetStatus(SAI_API_MIRROR, status);
-            if (m_pendingExportDeactivations.count(name)) return false;
+            if (m_pendingExportDeactivations.count(name))
+            {
+                return false;
+            }
             if (handle_status != task_success)
             {
                 return parseHandleSaiStatusFailure(handle_status);
@@ -1810,7 +1999,10 @@ bool MirrorOrch::updateSessionType(const string& name, MirrorEntry& session)
     SWSS_LOG_NOTICE("Update mirror session %s VLAN to %s",
             name.c_str(), session.neighborInfo.port.m_alias.c_str());
 
-    if (allApplied) session.programmedDestination.vlan = session.resolvedDestination().vlan;
+    if (allApplied)
+    {
+        session.programmedDestination.vlan = session.resolvedDestination().vlan;
+    }
     setSessionState(name, session, MIRROR_SESSION_VLAN_ID);
 
     return true;
@@ -2135,12 +2327,24 @@ void MirrorOrch::doTask(Consumer& consumer)
                 {
                     binding->second.deleting = true;
                     m_sampleRetries.erase(key);
-                    if (clearSampleBinding(key, binding->second)) m_sampleBindings.erase(binding);
-                    else result = task_need_retry;
+                    if (clearSampleBinding(key, binding->second))
+                    {
+                        m_sampleBindings.erase(binding);
+                    }
+                    else
+                    {
+                        result = task_need_retry;
+                    }
                 }
             }
-            if (result == task_need_retry) ++it;
-            else it = consumer.m_toSync.erase(it);
+            if (result == task_need_retry)
+            {
+                ++it;
+            }
+            else
+            {
+                it = consumer.m_toSync.erase(it);
+            }
         }
         return;
     }
@@ -2163,8 +2367,9 @@ void MirrorOrch::doTask(Consumer& consumer)
             const bool replacingForNewBinding = consumer.m_toSync.count(key) > 1 &&
                                                 hasConfiguredSampleBinding(key, true);
             task_status = deleteEntry(key, replacingForNewBinding);
-            if ((replacingForNewBinding || m_pendingExportDeactivations.count(key)) &&
-                (task_status == task_need_retry || task_status == task_failed))
+            if (task_status == task_need_retry ||
+                (task_status == task_failed &&
+                 (replacingForNewBinding || m_pendingExportDeactivations.count(key))))
             {
                 it = consumer.m_toSync.upper_bound(key);
                 continue;

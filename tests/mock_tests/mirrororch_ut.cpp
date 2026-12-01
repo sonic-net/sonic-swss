@@ -86,8 +86,14 @@ protected:
     vector<FieldValueTuple> fields(string rate = "5000", string admin = "up", string truncate = "")
     {
         vector<FieldValueTuple> values{{"mirror_session", "export1"}, {"sample_rate", rate}};
-        if (!admin.empty()) values.emplace_back("admin_state", admin);
-        if (!truncate.empty()) values.emplace_back("truncate_size", truncate);
+        if (!admin.empty())
+        {
+            values.emplace_back("admin_state", admin);
+        }
+        if (!truncate.empty())
+        {
+            values.emplace_back("truncate_size", truncate);
+        }
         return values;
     }
     sai_object_id_t portOid(const string& name)
