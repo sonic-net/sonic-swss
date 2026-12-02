@@ -227,6 +227,7 @@ public:
     std::vector<sai_object_id_t> m_priority_group_ids;
     sai_port_priority_flow_control_mode_t m_pfc_asym = SAI_PORT_PRIORITY_FLOW_CONTROL_MODE_COMBINED;
     uint8_t   m_pfc_bitmask = 0;        // PFC enable bit mask
+    uint8_t   m_pfcwd_mute_bitmask = 0; // PFC held off by the software watchdog during a storm
     uint8_t   m_pfcwd_sw_bitmask = 0;   // PFC software watchdog enable
     uint8_t   m_host_tx_queue = 0;
     bool      m_host_tx_queue_configured = false;
