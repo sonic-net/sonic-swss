@@ -237,6 +237,9 @@ void BpProtOrch::consumeBinding(Consumer &consumer)
     {
         const auto &ifname = kfvKey(it->second);
         const auto &op = kfvOp(it->second);
+        const auto previous = m_bindings.find(ifname);
+        const bool hadBinding = previous != m_bindings.end();
+        const uint32_t previousId = hadBinding ? previous->second : 0;
         bool accepted = false;
         if (op == DEL_COMMAND)
         {
@@ -259,6 +262,12 @@ void BpProtOrch::consumeBinding(Consumer &consumer)
         }
         if (accepted)
         {
+            const auto current = m_bindings.find(ifname);
+            const bool hasBinding = current != m_bindings.end();
+            // A new Binding transition owns a new bounded dependency wait.
+            // Duplicate notifications and periodic retries cannot renew it.
+            if (hadBinding != hasBinding || (hasBinding && previousId != current->second))
+                m_fdbPendingSince.erase(ifname);
             auto attachment = m_attachments.find(ifname);
             if (attachment != m_attachments.end())
             {

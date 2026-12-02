@@ -527,6 +527,13 @@ class FpmSession:
         poll(lambda: self.ack().get('closed') or None)
         self.closed = True
 
+    def expect_disconnect(self):
+        self.sequence += 1
+        atomic_file(self.dvs,self.directory+'/command.json',json.dumps({'sequence':self.sequence,'expect_disconnect':True}))
+        result = poll(lambda: value if (value:=self.ack()).get('sequence')==self.sequence else None)
+        assert result.get('closed'), result
+        self.closed = True
+
     def close(self):
         self.disconnect()
         _, status = self.dvs.runcmd(['supervisorctl','status','zebra'])

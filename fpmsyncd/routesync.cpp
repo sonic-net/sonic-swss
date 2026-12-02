@@ -2748,7 +2748,11 @@ void RouteSync::onMsgRaw(struct nlmsghdr *h)
         }
         else
         {
-            m_fpmProtection->completeReplay();
+            if (!m_fpmProtection->completeReplay())
+            {
+                SWSS_LOG_WARN("Protection replay rejected; closing FPM session for a fresh replay");
+                throw FpmLink::FpmConnectionClosedException();
+            }
         }
         return;
     }

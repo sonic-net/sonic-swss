@@ -230,6 +230,8 @@ public:
     int getDipTunnelCnt();
     bool createDynamicDIPTunnel(const string dip, tunnel_user_t usr);
     bool deleteDynamicDIPTunnel(const string dip, tunnel_user_t usr, bool update_refcnt = true);
+    bool deleteDynamicDIPTunnel(const string dip, tunnel_user_t usr, bool update_refcnt,
+                               bool defer_cleanup);
     void cleanupDynamicDIPTunnel(const std::string remote_vtep);
     bool isTunnelReferenced(void);
     void updateRemoteEndPointIpRef(const std::string remote_vtep, bool inc);
@@ -383,6 +385,7 @@ public:
 
     unordered_set<string> generateTunnelCounterStats();
     void generateTunnelCounterMap();
+    void deferDIPTunnelCleanup(const std::string &source, const std::string &dip);
     void addTunnelToFlexCounter(sai_object_id_t oid, const std::string &name);
     void removeTunnelFromFlexCounter(sai_object_id_t oid, const std::string &name);
     bool isDipTunnelsSupported(void)
@@ -412,6 +415,7 @@ private:
     shared_ptr<DBConnector> m_asic_db;
     SelectableTimer* m_FlexCounterUpdTimer = nullptr;
     bool is_dip_tunnel_supported;
+    std::set<std::pair<std::string, std::string>> m_pendingDIPCleanup;
 };
 
 const request_description_t vxlan_tunnel_map_request_description = {

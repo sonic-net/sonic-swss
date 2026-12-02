@@ -1069,7 +1069,9 @@ TEST_F(FpmBindingTest, ActualProducerFramesThroughFpmLink)
     finish();
     auto dependency = bppWireGroup(0x80000001u, {bppWireMember()});
     sync->onMsgRaw(dependency.header()); pipeline.flush();
-    for (uint32_t group : {5000u, static_cast<uint32_t>(INT_MAX), 0x80000001u, UINT32_MAX, 0u, 0u})
+    dependency = bppWireGroup(0x8fffffffu, {bppWireMember()});
+    sync->onMsgRaw(dependency.header()); pipeline.flush();
+    for (uint32_t group : {5000u, static_cast<uint32_t>(INT_MAX), 0x80000001u, UINT32_MAX, 0x8fffffffu, 0u, 0u})
     {
         alignas(nlmsghdr) unsigned char buffer[28]{};
         ASSERT_TRUE(input.read(reinterpret_cast<char *>(buffer), sizeof(buffer)));
@@ -1077,8 +1079,7 @@ TEST_F(FpmBindingTest, ActualProducerFramesThroughFpmLink)
         EXPECT_EQ(fpm->version, FPM_PROTO_VERSION);
         EXPECT_EQ(fpm_msg_len(fpm), sizeof(buffer));
         link.processFpmMessage(fpm); pipeline.flush();
-        if (group == 0) EXPECT_TRUE(absent("PortChannel0"));
-        else if (group == 0x80000001u || group == UINT32_MAX) EXPECT_TRUE(entry("PortChannel0", "2147483649"));
+        if ((group >> 28) == 8) EXPECT_TRUE(entry("PortChannel0", std::to_string(group)));
         else EXPECT_TRUE(absent("PortChannel0"));
     }
     EXPECT_EQ(input.peek(), std::ifstream::traits_type::eof());
@@ -1092,11 +1093,55 @@ TEST_F(FpmBindingTest, FpmPayloadBoundaryRejectsTruncatedBinding)
     message.netlink = frame();
     FpmLink link(sync.get(), 0);
     message.fpm.msg_len = htons(24); // Only 20 payload bytes; netlink needs 24.
-    link.processFpmMessage(&message.fpm);
+    EXPECT_THROW(link.processFpmMessage(&message.fpm), FpmLink::FpmConnectionClosedException);
     EXPECT_TRUE(absent("PortChannel0"));
     message.fpm.msg_len = htons(0);
     link.processFpmMessage(&message.fpm);
     EXPECT_TRUE(absent("PortChannel0"));
+}
+
+TEST_F(FpmBindingTest, MalformedEnvelopeCannotCommitReplayMarker)
+{
+    send(frame()); finish();
+    ASSERT_TRUE(entry("PortChannel0", "5000"));
+    sync->beginFpmProtectionReplay();
+    FpmLink link(sync.get(), 0);
+    // A valid marker followed by an incomplete netlink header must not be
+    // dispatched before the remainder of its envelope has been validated.
+    struct { fpm_msg_hdr_t fpm; nlmsghdr marker; uint32_t truncated; } message{};
+    message.fpm = {FPM_PROTO_VERSION, FPM_MSG_TYPE_NETLINK, htons(sizeof(message))};
+    message.marker.nlmsg_type = RTM_FPM_EVPN_MH_REPLAY_DONE;
+    message.marker.nlmsg_len = NLMSG_LENGTH(0);
+    EXPECT_THROW(link.processFpmMessage(&message.fpm), FpmLink::FpmConnectionClosedException);
+    pipeline.flush();
+    EXPECT_TRUE(entry("PortChannel0", "5000"));
+    sync->onFpmDisconnected();
+    EXPECT_TRUE(entry("PortChannel0", "5000"));
+}
+
+TEST_F(FpmBindingTest, EnvelopeRejectsNetlinkLengthsShorterThanHeader)
+{
+    FpmLink link(sync.get(), 0);
+    struct { fpm_msg_hdr_t fpm; nlmsghdr header; } message{};
+    message.fpm = {FPM_PROTO_VERSION, FPM_MSG_TYPE_NETLINK, htons(sizeof(message))};
+    for (uint32_t length : {0u, static_cast<uint32_t>(NLMSG_HDRLEN - 1)})
+    {
+        message.header.nlmsg_len = length;
+        EXPECT_THROW(link.processFpmMessage(&message.fpm), FpmLink::FpmConnectionClosedException);
+    }
+}
+
+TEST_F(FpmBindingTest, MalformedEnvelopeCannotDispatchEarlierBindingDelete)
+{
+    send(frame()); finish();
+    FpmLink link(sync.get(), 0);
+    struct { fpm_msg_hdr_t fpm; Frame binding; nlmsghdr truncated; } message{};
+    message.fpm = {FPM_PROTO_VERSION, FPM_MSG_TYPE_NETLINK, htons(sizeof(message))};
+    message.binding = frame(40, 0, true);
+    message.truncated.nlmsg_len = NLMSG_LENGTH(8); // Body is missing.
+    EXPECT_THROW(link.processFpmMessage(&message.fpm), FpmLink::FpmConnectionClosedException);
+    pipeline.flush();
+    EXPECT_TRUE(entry("PortChannel0", "5000"));
 }
 TEST_F(FpmBindingTest, MemberValidationAndReplacement)
 {
@@ -1449,9 +1494,9 @@ TEST_F(FpmBindingTest, ReplayDoneRejectsInvalidSnapshotAndRequiresANewSession)
     marker.header.nlmsg_type = RTM_FPM_EVPN_MH_REPLAY_DONE;
     marker.header.nlmsg_len = NLMSG_LENGTH(sizeof(marker.unexpected));
     sync->onMsgRaw(&marker.header);
-    finish();
+    EXPECT_THROW(finish(), FpmLink::FpmConnectionClosedException);
     EXPECT_TRUE(entry("PortChannel0", "5000"));
-    send(frame(40, 8000)); finish();
+    send(frame(40, 8000)); EXPECT_THROW(finish(), FpmLink::FpmConnectionClosedException);
     EXPECT_TRUE(entry("PortChannel0", "5000"));
     sync->onFpmDisconnected(); sync->beginFpmProtectionReplay();
     send(frame(40, 7000));

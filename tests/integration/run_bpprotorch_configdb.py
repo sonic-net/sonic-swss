@@ -61,7 +61,7 @@ with tempfile.TemporaryDirectory(prefix="bp-configdb-") as directory:
         subprocess.run(['objcopy', '--redefine-sym', 'main=unused_orchagent_main',
                         str(orch_dir / 'orchagent-main.o'), str(renamed_main)], check=True)
         commands = subprocess.check_output(
-            ['bash', '/dev-tools/make-with-protection-sai.sh', '-n', '-W', 'main.cpp', 'orchagent'],
+            ['make', '-n', '-W', 'main.cpp', 'orchagent'],
             cwd=orch_dir, text=True).splitlines()
         links = [line for line in commands if '--mode=link' in line and ' -o orchagent ' in line]
         if len(links) != 1:

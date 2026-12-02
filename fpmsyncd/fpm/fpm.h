@@ -178,7 +178,7 @@ typedef enum {
   RTM_FPM_DEL_L2_NEXTHOP = 150,
   RTM_FPM_ADD_L2_NEXTHOP_GROUP = 151,
   RTM_FPM_DEL_L2_NEXTHOP_GROUP = 152,
-  /* End of the producer's protection replay; no payload or activation gate. */
+  /* End of the producer's protection replay; no payload. */
   RTM_FPM_EVPN_MH_REPLAY_DONE = 153,
   RTM_FPM_LAST = RTM_FPM_EVPN_MH_REPLAY_DONE,
   RTM_FPM_MAX = RTM_FPM_LAST

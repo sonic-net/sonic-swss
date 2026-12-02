@@ -3858,10 +3858,45 @@ TEST_F(BpProtectionFdbTest, BindingHoldExpiryDoesNotDiscardLateBinding)
     tick(5000); EXPECT_EQ(status(), BpProtectionStatus::PROTECTED); expectNormal();
 }
 
+TEST_F(BpProtectionFdbTest, LateUnreadyBindingStartsFreshHoldAfterEnableHoldExpired)
+{
+    config(); tick(5000); EXPECT_EQ(status(), BpProtectionStatus::NONE);
+    bind("2147483650"); down();
+    EXPECT_EQ(status(), BpProtectionStatus::PENDING); expectPreserved();
+    tick(4999); EXPECT_EQ(status(), BpProtectionStatus::PENDING); expectPreserved();
+    bind("2147483650"); // A duplicate cannot extend the new transition.
+    tick(1); EXPECT_EQ(status(), BpProtectionStatus::NONE); expectNormal();
+}
+
+TEST_F(BpProtectionFdbTest, ChangedUnreadyBindingStartsNewHoldButDuplicateDoesNot)
+{
+    config(); bind("2147483650"); down(); tick(4000);
+    bind("2147483651"); tick(1000);
+    EXPECT_EQ(status(), BpProtectionStatus::PENDING); expectPreserved();
+    bind("2147483651"); tick(3999);
+    EXPECT_EQ(status(), BpProtectionStatus::PENDING); expectPreserved();
+    tick(1); EXPECT_EQ(status(), BpProtectionStatus::NONE); expectNormal();
+}
+
 TEST_F(BpProtectionFdbTest, BindingHoldSuccessfulAttachmentCancelsDeadline)
 {
     config(); down(); tick(4999); bind(); path("PROTECTION");
     tick(60000); EXPECT_EQ(status(), BpProtectionStatus::PROTECTED); expectPreserved();
+}
+
+TEST_F(BpProtectionFdbTest, RetainedBackupSurvivesReplacementHoldDeadline)
+{
+    start("AUTO", false); down();
+    bind("2147483650");
+    EXPECT_EQ(status(), BpProtectionStatus::PROTECTED);
+    tick(6000);
+    EXPECT_EQ(status(), BpProtectionStatus::PROTECTED);
+    EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+    expectPreserved();
+    group("2147483650", "1073741825"); step();
+    EXPECT_EQ(status(), BpProtectionStatus::PROTECTED);
+    EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
+    expectPreserved();
 }
 
 TEST_F(BpProtectionFdbTest, BindingHoldWithdrawalStartsFreshBoundedWindow)

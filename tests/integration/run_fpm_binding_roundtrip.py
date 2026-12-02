@@ -23,6 +23,7 @@ def main():
     parser.add_argument('--binary', required=True, type=Path)
     parser.add_argument('--report-dir', required=True, type=Path)
     args = parser.parse_args()
+    args.report_dir = args.report_dir.resolve()
     source = args.buildimage / 'src/sonic-frr/dplane_fpm_sonic/dplane_fpm_sonic.c'
     patch = args.buildimage / 'src/sonic-frr/patch/0077-zebra-Add-FPM-EVPN-MH-message-types-and-structures.patch'
     text = source.read_text()
@@ -47,8 +48,17 @@ def main():
         header.write_bytes(framing)
         contract = directory / 'zebra' / 'kernel_netlink.h'
         contract.parent.mkdir()
-        contract.write_text('#include <stddef.h>\n#include <stdint.h>\n'
-                            '#include <linux/netlink.h>\n' + additions + '\n')
+        contract.write_text('#ifndef BPP_TEST_KERNEL_NETLINK_H\n'
+                            '#define BPP_TEST_KERNEL_NETLINK_H\n'
+                            '#define HAVE_NETLINK 1\n\n#ifdef HAVE_NETLINK\n\n'
+                            '#include <stddef.h>\n#include <stdbool.h>\n#include <stdint.h>\n'
+                            '#include <linux/netlink.h>\n' + additions + '\n#endif\n#endif\n')
+        extensions = list(patch.parent.glob('*-zebra-Add-bridge-port-protection-FPM-contract.patch'))
+        if len(extensions) != 1:
+            raise ValueError('Expected one production bridge protection FPM contract patch')
+        extension = extensions[0]
+        subprocess.run(['patch', '--batch', '--fuzz=0', '-p1', '-d', str(directory),
+                        '-i', str(extension.resolve())], check=True)
         program = directory / 'encoder.c'
         prelude = r'''
 #include <arpa/inet.h>
@@ -90,16 +100,17 @@ int main(int argc, char **argv) {
     assert(dplane_fpm_nl_send_br_port_backup_nhg(&ctx, buffer.bytes, sizeof(buffer)) == 24);
     ctx.index = 40;
     FILE *output = fopen(argv[1], "wb"); assert(output);
-    uint32_t groups[] = {5000, INT_MAX, 0x80000001u, UINT32_MAX, 0, 0};
+    uint32_t groups[] = {5000, INT_MAX, 0x80000001u, UINT32_MAX, 0x8fffffffu, 0, 0};
     for (unsigned i = 0; i < sizeof(groups)/sizeof(groups[0]); ++i) {
         ctx.group = groups[i];
         ssize_t size = dplane_fpm_nl_send_br_port_backup_nhg(&ctx, buffer.bytes, 24);
         assert(size == 24);
         struct nlmsghdr *n = (void *)buffer.bytes;
         struct evpn_backup_nhg_msg *payload = NLMSG_DATA(n);
-        assert(n->nlmsg_type == (ctx.group > 0 ? RTM_FPM_ADD_EVPN_ES_BACKUP_NHG : RTM_FPM_DEL_EVPN_ES_BACKUP_NHG));
+        uint32_t expected_group = (ctx.group >> 28) == 8 ? ctx.group : 0;
+        assert(n->nlmsg_type == (expected_group ? RTM_FPM_ADD_EVPN_ES_BACKUP_NHG : RTM_FPM_DEL_EVPN_ES_BACKUP_NHG));
         assert(n->nlmsg_flags == (NLM_F_CREATE | NLM_F_REQUEST));
-        assert(payload->ebnm_ifindex == (int)ctx.index && payload->ebnm_backup_nhg_id == ctx.group);
+        assert(payload->ebnm_ifindex == (int)ctx.index && payload->ebnm_backup_nhg_id == expected_group);
         fpm_msg_hdr_t hdr = {FPM_PROTO_VERSION, FPM_MSG_TYPE_NETLINK, htons(sizeof(hdr) + size)};
         assert(fwrite(&hdr, sizeof(hdr), 1, output) == 1);
         assert(fwrite(buffer.bytes, size, 1, output) == 1);
@@ -130,6 +141,7 @@ int main(int argc, char **argv) {
             'adapter_sha256': hashlib.sha256(adapter.read_bytes()).hexdigest(),
             'encoder_sha256': hashlib.sha256(encoder.encode()).hexdigest(),
             'contract_patch_sha256': hashlib.sha256(patch.read_bytes()).hexdigest(),
+            'contract_extension_sha256': hashlib.sha256(extension.read_bytes()).hexdigest(),
             'framing_revision': 'f8c0b08dcb0c78f9e42b9b86ae70b049e4e617c1',
             'framing_sha256': framing_sha,
             'scope': 'Actual binding adapter/port wrapper with synthetic context getters; FPM header wrapper; actual FpmLink/RouteSync decoder. Full FRR module/live zebra not run.'

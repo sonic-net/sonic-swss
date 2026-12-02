@@ -1024,6 +1024,10 @@ namespace vxlanorch_test
     static sai_status_t g_tunnelVlanMemberFailStatus = SAI_STATUS_INSUFFICIENT_RESOURCES;
     static int g_tunnelVlanMemberCreates = 0;
     static bool g_failP2pTunnel = false;
+    static bool g_failRemoveTunnel = false;
+    static decltype(sai_tunnel_api->remove_tunnel) g_savedRemoveTunnel = nullptr;
+    static bool g_failRemoveBridgePort = false;
+    static decltype(sai_bridge_api->remove_bridge_port) g_savedRemoveBridgePort = nullptr;
     static bool g_failL2mcGroupMember = false;
     static int g_l2mcGroupMemberCreates = 0;
     static decltype(sai_vlan_api->create_vlan_member) g_savedCreateVlanMember = nullptr;
@@ -1066,6 +1070,16 @@ namespace vxlanorch_test
         return g_savedCreateTunnel(id, sw, n, attrs);
     }
 
+    static sai_status_t stubRemoveTunnel(sai_object_id_t id)
+    {
+        return g_failRemoveTunnel ? SAI_STATUS_OBJECT_IN_USE : g_savedRemoveTunnel(id);
+    }
+
+    static sai_status_t stubRemoveBridgePort(sai_object_id_t id)
+    {
+        return g_failRemoveBridgePort ? SAI_STATUS_OBJECT_IN_USE : g_savedRemoveBridgePort(id);
+    }
+
     class EvpnRemoteVniTest : public MockOrchTest
     {
     protected:
@@ -1096,6 +1110,12 @@ namespace vxlanorch_test
             g_tunnelVlanMemberFailStatus = SAI_STATUS_INSUFFICIENT_RESOURCES;
             g_tunnelVlanMemberCreates = 0;
             g_failP2pTunnel = false;
+            g_failRemoveTunnel = false;
+            g_failRemoveBridgePort = false;
+            g_savedRemoveBridgePort = sai_bridge_api->remove_bridge_port;
+            sai_bridge_api->remove_bridge_port = stubRemoveBridgePort;
+            g_savedRemoveTunnel = sai_tunnel_api->remove_tunnel;
+            sai_tunnel_api->remove_tunnel = stubRemoveTunnel;
             g_failL2mcGroupMember = false;
             g_l2mcGroupMemberCreates = 0;
             g_savedCreateVlanMember = sai_vlan_api->create_vlan_member;
@@ -1162,6 +1182,8 @@ namespace vxlanorch_test
 
             sai_vlan_api->create_vlan_member = g_savedCreateVlanMember;
             sai_tunnel_api->create_tunnel = g_savedCreateTunnel;
+            sai_tunnel_api->remove_tunnel = g_savedRemoveTunnel;
+            sai_bridge_api->remove_bridge_port = g_savedRemoveBridgePort;
             sai_l2mc_group_api->create_l2mc_group_member = g_savedCreateL2mcGroupMember;
             // A non-retryable SAI failure in a test marks orchagent unhealthy.
             setSaiFailureStatus(false);
@@ -1238,6 +1260,82 @@ namespace vxlanorch_test
         EXPECT_FALSE(tunnelPortExists());
         EXPECT_FALSE(dipTunnelExists());
         EXPECT_EQ(imrRefCount(), -1);
+    }
+
+    TEST_F(EvpnRemoteVniTest, LastImrWithdrawalRetriesTunnelCleanupWithoutPhantomUser)
+    {
+        setRemoteVni();
+        g_failRemoveTunnel = true;
+        delRemoteVni();
+        EXPECT_TRUE(remoteVniConsumer()->m_toSync.empty());
+        EXPECT_EQ(imrRefCount(), 0);
+        EXPECT_TRUE(dipTunnelExists());
+        const auto counters = m_VxlanTunnelOrch->m_pendingAddToFlexCntr.size();
+        ASSERT_GT(counters, 0u);
+        const bool traditional = gTraditionalFlexCounter;
+        gTraditionalFlexCounter = false;
+        m_VxlanTunnelOrch->doTask(*m_VxlanTunnelOrch->m_FlexCounterUpdTimer);
+        gTraditionalFlexCounter = traditional;
+        EXPECT_EQ(m_VxlanTunnelOrch->m_pendingAddToFlexCntr.size(), counters);
+        EXPECT_TRUE(dipTunnelExists());
+        EXPECT_EQ(imrRefCount(), 0); // Repeated failure must not recreate a user.
+        g_failRemoveTunnel = false;
+        m_VxlanTunnelOrch->doTask(*m_VxlanTunnelOrch->m_FlexCounterUpdTimer);
+        EXPECT_FALSE(dipTunnelExists());
+        EXPECT_EQ(imrRefCount(), -1);
+    }
+
+    TEST_F(EvpnRemoteVniTest, LastIpWithdrawalCleanupDoesNotConsumeNewUser)
+    {
+        ASSERT_TRUE(m_VxlanTunnelOrch->addTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
+        auto source = m_nvoOrch->getEVPNVtep();
+        g_failRemoveTunnel = true;
+        EXPECT_TRUE(m_VxlanTunnelOrch->delTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
+        EXPECT_EQ(source->getRemoteEndPointIPRefCnt(m_remoteVtep), 0);
+        ASSERT_TRUE(m_VxlanTunnelOrch->addTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
+        g_failRemoveTunnel = false;
+        m_VxlanTunnelOrch->doTask(*m_VxlanTunnelOrch->m_FlexCounterUpdTimer);
+        EXPECT_TRUE(dipTunnelExists());
+        EXPECT_EQ(source->getRemoteEndPointIPRefCnt(m_remoteVtep), 1);
+        EXPECT_TRUE(m_VxlanTunnelOrch->delTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
+        EXPECT_FALSE(dipTunnelExists());
+    }
+
+    TEST_F(EvpnRemoteVniTest, LastIpWithdrawalRetriesBridgePortBeforeTunnelCleanup)
+    {
+        ASSERT_TRUE(m_VxlanTunnelOrch->addTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
+        g_failRemoveBridgePort = true;
+        EXPECT_TRUE(m_VxlanTunnelOrch->delTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
+        EXPECT_EQ(m_nvoOrch->getEVPNVtep()->getRemoteEndPointIPRefCnt(m_remoteVtep), 0);
+        EXPECT_TRUE(tunnelPortExists());
+        g_failRemoveBridgePort = false;
+        const auto clock = gPortsOrch->m_bridgePortRemovalNow;
+        // The cleanup timer fires after the existing PortsOrch retry delay.
+        gPortsOrch->m_bridgePortRemovalNow = [clock] { return clock() + 1000; };
+        EXPECT_NO_THROW(m_VxlanTunnelOrch->doTask(*m_VxlanTunnelOrch->m_FlexCounterUpdTimer));
+        gPortsOrch->m_bridgePortRemovalNow = clock;
+        EXPECT_FALSE(tunnelPortExists());
+        EXPECT_FALSE(dipTunnelExists());
+    }
+
+    TEST_F(EvpnRemoteVniTest, DeferredCleanupToleratesSourceRemovedBeforeTimer)
+    {
+        m_VxlanTunnelOrch->deferDIPTunnelCleanup("removed-source", m_remoteVtep);
+        m_VxlanTunnelOrch->deferDIPTunnelCleanup("another-removed-source", m_remoteVtep);
+        EXPECT_NO_THROW(m_VxlanTunnelOrch->doTask(*m_VxlanTunnelOrch->m_FlexCounterUpdTimer));
+        EXPECT_TRUE(m_VxlanTunnelOrch->m_pendingDIPCleanup.empty());
+    }
+
+    TEST_F(EvpnRemoteVniTest, SharedCleanupTimerStillHonorsCounterEnable)
+    {
+        m_VxlanTunnelOrch->generateTunnelCounterMap();
+        const bool traditional = gTraditionalFlexCounter;
+        gTraditionalFlexCounter = false;
+        m_VxlanTunnelOrch->doTask(*m_VxlanTunnelOrch->m_FlexCounterUpdTimer);
+        gTraditionalFlexCounter = traditional;
+        string value;
+        EXPECT_TRUE(m_VxlanTunnelOrch->m_tunnelNameTable->hget("", "vtep1", value));
+        EXPECT_FALSE(value.empty());
     }
 
     // A refused VLAN member keeps the request queued for retry. The retry adds

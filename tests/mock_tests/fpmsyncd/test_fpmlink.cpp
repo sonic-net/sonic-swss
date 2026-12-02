@@ -91,6 +91,40 @@ TEST_F(FpmLinkLifecycleTest, PeerEofTeardownClosesAcceptedSocket)
     EXPECT_EQ(recv(m_client, &byte, sizeof(byte), 0), 0);
 }
 
+TEST_F(FpmLinkLifecycleTest, RejectedReplayClosesSessionAndNextConnectionCanReplay)
+{
+    {
+        FpmLink fpm(&m_routeSync);
+        ASSERT_EQ(connectClient(), 0);
+        fpm.accept();
+        struct { fpm_msg_hdr_t fpm; nlmsghdr header; evpn_backup_nhg_msg binding; } bad{};
+        bad.fpm = {FPM_PROTO_VERSION, FPM_MSG_TYPE_NETLINK, htons(sizeof(bad))};
+        bad.header.nlmsg_type = RTM_FPM_ADD_EVPN_ES_BACKUP_NHG;
+        bad.header.nlmsg_len = NLMSG_LENGTH(sizeof(bad.binding));
+        bad.binding = {0, 0x80000001u}; // Invalid interface rejects the snapshot.
+        ASSERT_EQ(::send(m_client, &bad, sizeof(bad), 0), static_cast<ssize_t>(sizeof(bad)));
+        EXPECT_NO_THROW(fpm.readData());
+        struct { fpm_msg_hdr_t fpm; nlmsghdr header; } marker{};
+        marker.fpm = {FPM_PROTO_VERSION, FPM_MSG_TYPE_NETLINK, htons(sizeof(marker))};
+        marker.header.nlmsg_type = RTM_FPM_EVPN_MH_REPLAY_DONE;
+        marker.header.nlmsg_len = NLMSG_LENGTH(0);
+        ASSERT_EQ(::send(m_client, &marker, sizeof(marker), 0), static_cast<ssize_t>(sizeof(marker)));
+        EXPECT_THROW(fpm.readData(), FpmLink::FpmConnectionClosedException);
+    }
+    char byte;
+    EXPECT_EQ(recv(m_client, &byte, sizeof(byte), 0), 0);
+    close(m_client); m_client = -1;
+    FpmLink next(&m_routeSync);
+    ASSERT_EQ(connectClient(), 0);
+    next.accept();
+    struct { fpm_msg_hdr_t fpm; nlmsghdr header; } marker{};
+    marker.fpm = {FPM_PROTO_VERSION, FPM_MSG_TYPE_NETLINK, htons(sizeof(marker))};
+    marker.header.nlmsg_type = RTM_FPM_EVPN_MH_REPLAY_DONE;
+    marker.header.nlmsg_len = NLMSG_LENGTH(0);
+    ASSERT_EQ(::send(m_client, &marker, sizeof(marker), 0), static_cast<ssize_t>(sizeof(marker)));
+    EXPECT_NO_THROW(next.readData());
+}
+
 class MockMsgHandler : public NetMsg
 {
 public:

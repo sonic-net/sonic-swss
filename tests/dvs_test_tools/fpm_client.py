@@ -55,6 +55,11 @@ def main():
                 if data.get('close'):
                     atomic(directory/'ack.json', {'sequence': sequence, 'closed': True})
                     return
+                if data.get('expect_disconnect'):
+                    if connection.recv(1) != b'':
+                        raise ValueError('Expected FPM peer EOF')
+                    atomic(directory/'ack.json', {'sequence': sequence, 'closed': True})
+                    return
                 connection.sendall(base64.b64decode(data['frame'], validate=True))
                 atomic(directory/'ack.json', {'sequence': sequence, 'sent': True})
             except (OSError, ValueError) as error:

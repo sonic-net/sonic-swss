@@ -43,10 +43,12 @@ BpProtectionStatus BpProtOrch::isProtectedBridgePort(const std::string &ifname)
     swss::Port current;
     sai_object_id_t group = SAI_NULL_OBJECT_ID;
     if (!installed.active || installed.removing || !installed.reference.token ||
-        binding->second != installed.reference.nhg_id ||
         !m_ports->getPort(ifname, current) || current.m_bridge_port_id != installed.port ||
-        current.m_bridge_port_generation != installed.generation ||
-        !m_groups->getNhgOid(binding->second, group) || group != installed.reference.oid)
+        current.m_bridge_port_generation != installed.generation)
+        return pendingProtectionStatus(ifname);
+    const bool retained = getRetainedGroup(ifname, installed, group);
+    if (!retained && (binding->second != installed.reference.nhg_id ||
+        !m_groups->getNhgOid(binding->second, group) || group != installed.reference.oid))
         return pendingProtectionStatus(ifname);
     m_fdbPendingSince.erase(ifname);
     m_fdbProtectionIntent.insert(ifname);

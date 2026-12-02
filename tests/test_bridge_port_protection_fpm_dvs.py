@@ -471,9 +471,12 @@ def test_incomplete_snapshot_preserves_objects_until_a_new_valid_session(bpp,bpp
     bpp_fpm.disconnect(); replacement=FpmSession(bpp,initial_replay=False)
     try:
         replacement.send(group_frame(0x8ffffffe,[(0x4ffffffe,'10.10.10.3',bpp.mac)]))
-        if interruption=='invalid_marker': replacement.send(frame(153,b'\x00'*4)); replacement.finish()
-        elif interruption=='malformed_binding': replacement.send(frame(147,b'\x00'*4)); replacement.finish()
-        replacement.barrier()
+        if interruption=='invalid_marker': replacement.send(frame(153,b'\x00'*4))
+        elif interruption=='malformed_binding': replacement.send(frame(147,b'\x00'*4))
+        if interruption!='disconnect':
+            replacement.send(frame(153,b'')); replacement.expect_disconnect()
+        else:
+            replacement.barrier()
         exact(bpp,BINDING,bpp.po,{'nexthop_group':key})
         assert bpp.asic.get_entry(BP,bpp.bridge_oid())[GROUP_ATTR]==oid
         replacement.disconnect()
@@ -560,18 +563,14 @@ def test_unknown_group_binding_stays_parked_after_marker_and_resolves_incrementa
     finally: session.close()
 
 
-def test_rejected_snapshot_requires_new_session_before_replay_can_commit(bpp,bpp_fpm):
+def test_rejected_snapshot_disconnects_and_new_session_can_commit(bpp,bpp_fpm):
     bpp.policy(); install(bpp,bpp_fpm); bpp.path('PRIMARY')
     old=group_key(bpp)
     bpp_fpm.disconnect(); session=FpmSession(bpp,initial_replay=False)
     new_esi=bytes.fromhex('0000000000000000ffed')
     try:
-        session.send(frame(147,b'\x00'*4)); session.finish()
-        exact(bpp,BINDING,bpp.po,{'nexthop_group':old})
-        session.send(binding_frame(session.ifindex(),bpp.group_id))
-        session.send(group_frame(bpp.group_id,[(bpp.member_id,bpp.ip,bpp.mac)],esi=new_esi))
-        # No replay-start boundary identifies these as a fresh full snapshot.
-        session.finish()
+        session.send(frame(147,b'\x00'*4)); session.send(frame(153,b''))
+        session.expect_disconnect()
         exact(bpp,BINDING,bpp.po,{'nexthop_group':old})
         assert not any(bpp.app_db.get_entry(OBJECTS,key).get('esi')==new_esi.hex(':')
                        for key in bpp.app_db.get_keys(OBJECTS))

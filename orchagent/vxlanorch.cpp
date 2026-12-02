@@ -1366,8 +1366,14 @@ bool VxlanTunnel::createDynamicDIPTunnel(const std::string dip, tunnel_user_t us
     return true;
 }
 
-bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t usr, 
-                                                                bool update_refcnt)
+bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t usr,
+                                       bool update_refcnt)
+{
+    return deleteDynamicDIPTunnel(dip, usr, update_refcnt, false);
+}
+
+bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t usr,
+                                       bool update_refcnt, bool defer_cleanup)
 {
     uint8_t mapper_list = 0;
     tunnel_refcnt_t tnl_refcnts;
@@ -1400,6 +1406,7 @@ bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t us
         {
             SWSS_LOG_NOTICE("DIP = %s Not deleting tunnel from HW as tunnelPort is not yet deleted. fdbcount = %d",
                            dip.c_str(),tunnelPort.m_fdb_count);
+            if (defer_cleanup) tunnel_orch->deferDIPTunnelCleanup(tunnel_name_, dip);
             return true;
         }
  
@@ -1415,6 +1422,14 @@ bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t us
         TUNNELMAP_SET_VRF(mapper_list);
         if (!dip_tunnel->deleteTunnelHw(mapper_list,TUNNEL_MAP_USE_COMMON_ENCAP_DECAP, false))
         {
+            if (defer_cleanup)
+            {
+                // Legacy callers have already retired their route/flood-list
+                // ownership. Keep zero logical users and retry HW cleanup
+                // independently instead of manufacturing a surviving user.
+                tunnel_orch->deferDIPTunnelCleanup(tunnel_name_, dip);
+                return true;
+            }
             // A failed removal must retain the object and the original user
             // count so retry does not decrement the same user twice.
             tnl_users_[dip] = original_refcnts;
@@ -1533,6 +1548,30 @@ void VxlanTunnelOrch::doTask(SelectableTimer &timer)
 {
     SWSS_LOG_ENTER();
 
+    // Snapshot keys: cleanup may remove a DIP and its pending source tunnel.
+    const auto pending = m_pendingDIPCleanup;
+    for (const auto &key : pending)
+    {
+        m_pendingDIPCleanup.erase(key);
+        if (!isTunnelExists(key.first)) continue;
+        auto source = getVxlanTunnel(key.first);
+        // A new owner supersedes deferred deletion. Its later withdrawal
+        // will perform cleanup; never decrement its reference on this retry.
+        if (source->getRemoteEndPointRefCnt(key.second) != 0) continue;
+        source->cleanupDynamicDIPTunnel(key.second);
+        if (!isTunnelExists(key.first)) continue;
+        source = getVxlanTunnel(key.first);
+        if (source->getRemoteEndPointRefCnt(key.second) == 0)
+            m_pendingDIPCleanup.insert(key);
+        source->deletePendingSIPTunnel();
+    }
+
+    if (!m_isTunnelCounterMapGenerated)
+    {
+        if (m_pendingDIPCleanup.empty()) m_FlexCounterUpdTimer->stop();
+        return;
+    }
+
     for (auto it = m_pendingAddToFlexCntr.begin(); it != m_pendingAddToFlexCntr.end(); )
     {
         string value;
@@ -1561,6 +1600,12 @@ void VxlanTunnelOrch::doTask(SelectableTimer &timer)
             ++it;
         }
     }
+}
+void VxlanTunnelOrch::deferDIPTunnelCleanup(const string &source, const string &dip)
+{
+    // Do not postpone an outstanding cleanup on every new withdrawal.
+    if (m_pendingDIPCleanup.empty()) m_FlexCounterUpdTimer->start();
+    m_pendingDIPCleanup.emplace(source, dip);
 }
 void VxlanTunnelOrch::addTunnelToFlexCounter(sai_object_id_t oid, const string &name)
 {
@@ -2099,13 +2144,14 @@ bool  VxlanTunnelOrch::delTunnelUser(const std::string remote_vtep, uint32_t vni
         {
             SWSS_LOG_ERROR("Remove Bridge port failed for remote = %s fdbcount = %d", 
                         remote_vtep.c_str(), tunnelPort.m_fdb_count);
-            return true;
         }
-    
-        gPortsOrch->removeTunnel(tunnelPort);
+        else
+        {
+            gPortsOrch->removeTunnel(tunnelPort);
+        }
     }
 
-    vtep_ptr->deleteDynamicDIPTunnel(remote_vtep, usr);
+    vtep_ptr->deleteDynamicDIPTunnel(remote_vtep, usr, true, true);
     SWSS_LOG_NOTICE("diprefcnt for remote %s = %d",
                      remote_vtep.c_str(), vtep_ptr->getRemoteEndPointRefCnt(remote_vtep));
 
