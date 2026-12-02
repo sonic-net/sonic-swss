@@ -992,6 +992,8 @@ def test_failed_rmac_update_retains_path_and_retries_latest_value_without_bridge
     snapshot=rmac_snapshot(bpp); tunnel=snapshot[1]; bpp.fault(fail='rmac',tunnel_oid=tunnel)
     since=len(bpp.trace()); bpp.member(mac='02:00:00:00:00:22')
     poll(lambda: True if any(e['operation']=='rmac_set' and e['status']!=0 for e in bpp.trace()[since:]) else None)
+    bpp.wait_runtime(reconciliation_state='INCONSISTENT',last_event='rmac_update_pending')
+    assert bpp.state()['protection_state']==('PRIMARY' if up else 'PROTECTION')
     stable(lambda: assert_rmac_objects_stable(bpp,snapshot))
     assert bpp.asic.get_entry(TUNNEL,tunnel)['SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC']==bpp.mac
     assert_no_bridge_churn(bpp,since)
@@ -1006,6 +1008,7 @@ def test_failed_rmac_update_retains_path_and_retries_latest_value_without_bridge
                             for e in bpp.trace()[since:]) else None)
     bpp.fault(tunnel_oid=tunnel)
     bpp.asic.wait_for_field_match(TUNNEL,tunnel,{'SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC':'02:00:00:00:00:33'})
+    bpp.wait(reconciliation_state='STEADY',protection_state='PRIMARY' if up else 'PROTECTION')
     stable(lambda: assert_rmac_objects_stable(bpp,snapshot)); assert_no_bridge_churn(bpp,since)
     successful=[e for e in bpp.trace()[since:] if e['operation']=='rmac_set' and e['status']==0]
     assert successful and all(e['mac']=='02:00:00:00:00:33' for e in successful)

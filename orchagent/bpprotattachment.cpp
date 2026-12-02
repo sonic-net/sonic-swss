@@ -78,7 +78,10 @@ void BpProtOrch::publishRuntime(const std::string &ifname, const std::string &st
     auto found = m_attachments.find(ifname);
     Attachment *attachment = found == m_attachments.end() ? nullptr : &found->second;
     std::string cached = attachment ? attachment->lastConfirmedPath : "UNKNOWN";
-    const std::string health = state == "STEADY" ? "STEADY" : "INCONSISTENT";
+    const bool pendingRmac = state == "STEADY" && attachment && attachment->reference.token &&
+        m_groups && m_groups->hasPendingRmacUpdate(attachment->reference.nhg_id);
+    const std::string health = state == "STEADY" && !pendingRmac ? "STEADY" : "INCONSISTENT";
+    const std::string reportedReason = pendingRmac ? "rmac_update_pending" : reason;
     auto policy = m_entries.find(ifname);
     const char *admin = policy == m_entries.end() || policy->second.adminMode == BpProtAdminMode::AUTO ? "AUTO" :
         policy->second.adminMode == BpProtAdminMode::PRIMARY ? "PRIMARY" : "PROTECTION";
@@ -93,10 +96,10 @@ void BpProtOrch::publishRuntime(const std::string &ifname, const std::string &st
     std::vector<FieldValueTuple> previousFields;
     m_stateTable.get(ifname, previousFields);
     std::map<std::string, std::string> previous(previousFields.begin(), previousFields.end());
-    const bool reasonChanged = attachment && attachment->lastReason != reason;
+    const bool reasonChanged = attachment && attachment->lastReason != reportedReason;
     const std::string dependencies = m_bindingTable ? pendingDependencies(ifname) : "";
     std::ostringstream diagnosticStream;
-    diagnosticStream << reason << '|' << observed << '|' << programmed << '|' << dependencies;
+    diagnosticStream << reportedReason << '|' << observed << '|' << programmed << '|' << dependencies;
     if (attachment)
         diagnosticStream << '|' << attachment->wtrDeadline << '|' << attachment->retryAttempts
                          << '|' << attachment->retryAt << '|' << attachment->selected;
@@ -105,11 +108,11 @@ void BpProtOrch::publishRuntime(const std::string &ifname, const std::string &st
     bool changed = previous.size() != fields.size();
     for (const auto &field : fields)
         if (previous[fvField(field)] != fvValue(field)) changed = true;
-    if (attachment) { attachment->lastReason = reason; attachment->lastDiagnostic = diagnostic; }
+    if (attachment) { attachment->lastReason = reportedReason; attachment->lastDiagnostic = diagnostic; }
     if (changed) writeState(ifname, fields);
     if (changed || reasonChanged || diagnosticChanged)
         BP_PROT_LOG(SWSS_NOTICE, "event=%s ifname=%s reconciliation_state=%s protection_state=%s read_back=%s programmed_admin=%s dependencies=%s desired_admin=%s wtr_state=%s wtr_deadline_monotonic_ms=%llu retry_attempts=%u retry_at_monotonic_ms=%llu retry_backoff_capped=%s",
-            reason.c_str(), ifname.c_str(), health.c_str(), cached.c_str(), observed.c_str(), programmed.c_str(),
+            reportedReason.c_str(), ifname.c_str(), health.c_str(), cached.c_str(), observed.c_str(), programmed.c_str(),
             dependencies.c_str(),
             attachment && attachment->inputsKnown ? adminName(attachment->selected) : "UNKNOWN",
             attachment && attachment->wtrRunning ? "WAIT_TO_RESTORE" : "IDLE",

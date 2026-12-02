@@ -3631,6 +3631,29 @@ TEST_F(L2ProtectionRefTest, FailedRmacSetKeepsInstalledPathAndOwnersAndRetriesOn
     fault.clear(); builder->doTask(); EXPECT_EQ(rmacs.at(tunnel),target); EXPECT_EQ(nhTunnels,hops); EXPECT_EQ(gmHops,members);
     gPortsOrch->m_initDone=initialized; gPortsOrch->m_pendingPortSet=std::move(pending);
 }
+TEST_F(L2ProtectionRefTest, RmacHealthDistinguishesFailedUpdatesFromUnresolvedPeers)
+{
+    EXPECT_FALSE(builder->hasPendingRmacUpdate(2147483649u));
+    install();
+    member("1073741826", "10.0.0.3", "", "l2");
+    member("1073741827", "10.0.0.4");
+    member("1073741828", "10.0.0.5", "");
+    group("2147483649", "1073741825,1073741826,1073741827,1073741828,1073741829");
+    fault = "tunnel-create"; step();
+    EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649"));
+    EXPECT_FALSE(builder->hasPendingRmacUpdate(2147483649u));
+    fault = "rmac-set";
+    member("1073741825", "10.0.0.2", "02:00:00:00:00:22"); step();
+    EXPECT_TRUE(builder->hasPendingRmacUpdate(2147483649u));
+    member("1073741825"); step(); // Cancel back to the installed MAC.
+    EXPECT_FALSE(builder->hasPendingRmacUpdate(2147483649u));
+    builder->deleteProtectionRow("1073741825");
+    EXPECT_FALSE(builder->hasPendingRmacUpdate(2147483649u));
+    builder->deleteProtectionRow("2147483649");
+    EXPECT_FALSE(builder->hasPendingRmacUpdate(2147483649u));
+    fault.clear();
+}
+
 TEST_F(L2ProtectionRefTest, PendingRmacUsesLatestIntentAndReturningToInstalledMacCancelsWrite)
 {
     install(); const auto tunnel=*tunnels.begin(); const auto hops=nhTunnels;
@@ -3741,6 +3764,33 @@ TEST_F(BpProtectionFsmTest, RmacOnlyChangeAndFailedSetNeverDetachOrReprogramTheB
         member("1073741825"); step();
     }
 }
+TEST_F(BpProtectionFsmTest, FailedRmacProgrammingReportsHealthWithoutDetachingTheObservedPath)
+{
+    for (const bool up : {true, false})
+    {
+        start("AUTO", false); link(up);
+        const auto observed = state().at("protection_state");
+        const auto bridge = runtime().port, groupOid = runtime().reference.oid;
+        const auto writes = bridgeWrites.size();
+        const auto reads = bridgeReads;
+        const auto tunnel = *tunnels.begin();
+        fault = "rmac-set";
+        member("1073741825", "10.0.0.2", "02:00:00:00:00:22");
+        step(); protection->doTask();
+        EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+        EXPECT_EQ(state().at("protection_state"), observed);
+        EXPECT_EQ(runtime().port, bridge); EXPECT_EQ(runtime().reference.oid, groupOid);
+        EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads);
+        EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649")); EXPECT_EQ(refs(), 1u);
+        fault.clear(); step(); protection->doTask();
+        EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
+        EXPECT_EQ(state().at("protection_state"), observed);
+        EXPECT_EQ(rmacs.at(tunnel), MacAddress("02:00:00:00:00:22"));
+        EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads);
+        member("1073741825"); step();
+    }
+}
+
 TEST_F(BpProtectionFsmTest, SharedRmacMigrationDoesNotRestartPolicyWtr)
 {
     start("AUTO",true,1000); link(false); link(true); const auto deadline=runtime().wtrDeadline;

@@ -52,6 +52,8 @@ public:
     bool isBridgePortNhgSupported();
 
     bool getNhgOid(uint32_t nhg_id, sai_object_id_t &oid) const;
+    // Programming convergence is separate from the retained group's usability.
+    bool hasPendingRmacUpdate(uint32_t nhg_id) const;
     // Counted compatibility API for synchronous callers. Protection attachment
     // should use the identity-safe reservation API below.
     bool refNhg(uint32_t nhg_id);

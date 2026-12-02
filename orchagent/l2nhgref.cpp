@@ -16,6 +16,22 @@ bool L2NhgOrch::getNhgOid(uint32_t nhg_id, sai_object_id_t &oid) const
     return oid != SAI_NULL_OBJECT_ID;
 }
 
+bool L2NhgOrch::hasPendingRmacUpdate(uint32_t nhg_id) const
+{
+    const auto group = m_protectionGroups.find(std::to_string(nhg_id));
+    if (group == m_protectionGroups.end() || group->second.deleted) return false;
+    for (const auto &key : group->second.desired)
+    {
+        const auto member = m_protectionMembers.find(key);
+        if (member == m_protectionMembers.end() || member->second.deleted ||
+            !member->second.l3 || !member->second.mac) continue;
+        const auto peer = m_protectionPeers.find(member->second.ip);
+        if (peer != m_protectionPeers.end() && peer->second.nh != SAI_NULL_OBJECT_ID &&
+            peer->second.mac != member->second.mac) return true;
+    }
+    return false;
+}
+
 bool L2NhgOrch::refNhg(uint32_t nhg_id)
 {
     sai_object_id_t oid;
