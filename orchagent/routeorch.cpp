@@ -714,7 +714,15 @@ void RouteOrch::doTask(ConsumerBase& consumer)
 
                 if (!m_vrfOrch->isVRFexists(vrf_name))
                 {
-                    it++;
+                    if (op == DEL_COMMAND)
+                    {
+                        SWSS_LOG_INFO("VRF %s does not exist, drop route DEL %s", vrf_name.c_str(), key.c_str());
+                        it = consumer.m_toSync.erase(it);
+                    }
+                    else
+                    {
+                        it++;
+                    }
                     continue;
                 }
                 vrf_id = m_vrfOrch->getVRFid(vrf_name);
