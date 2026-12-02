@@ -19,6 +19,7 @@
 #include "converter.h"
 #include "tokenize.h"
 #include "portsorch.h"
+#include <set>
 
 extern sai_object_id_t gSwitchId;
 extern PortsOrch *gPortsOrch;
@@ -52,6 +53,14 @@ IsoGrpOrch::getIsolationGroup(string name)
     }
 
     return ret;
+}
+
+void IsoGrpOrch::doTask()
+{
+    // Consume withdrawals first so a retry cannot resurrect removed policy.
+    Orch::doTask();
+    if (!gPortsOrch->allPortsReady()) return;
+    for (const auto &entry : m_isolationGrps) entry.second->retryPending();
 }
 
 void
@@ -729,6 +738,21 @@ IsolationGroup::prepareBridgePortRemoval(Port &port)
         if (find(m_bind_ports.begin(), m_bind_ports.end(), port.m_alias) != m_bind_ports.end()) return false;
     }
     return !m_members.count(port.m_alias) || delMember(port, true) == ISO_GRP_STATUS_SUCCESS;
+}
+
+void IsolationGroup::retryPending()
+{
+    // Resolve the live port on every pass; the old bridge may have been replaced.
+    std::set<string> pending(m_pending_members.begin(), m_pending_members.end());
+    pending.insert(m_pending_bind_ports.begin(), m_pending_bind_ports.end());
+    for (const auto &name : pending)
+    {
+        Port port;
+        if (!gPortsOrch->getPort(name, port) ||
+            (m_type == ISOLATION_GROUP_TYPE_BRIDGE_PORT && !port.m_bridge_port_id)) continue;
+        PortUpdate restore{port, true};
+        update(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &restore);
+    }
 }
 
 void

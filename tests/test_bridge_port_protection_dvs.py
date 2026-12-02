@@ -260,6 +260,37 @@ def test_bridge_pre_remove_failure_defers_effects_then_removes_and_recreates(bpp
     assert bpp.bridge_oid()!=old
 
 
+def test_cancelled_bridge_removal_retries_failed_isolation_restore_without_new_events(bpp):
+    bpp.start(); bridge=bpp.bridge_oid()
+    member_table='ASIC_STATE:SAI_OBJECT_TYPE_ISOLATION_GROUP_MEMBER'
+    isolation_attr='SAI_BRIDGE_PORT_ATTR_ISOLATION_GROUP'
+    name='BppRestore'
+    def members():
+        return [key for key in bpp.asic.get_keys(member_table)
+                if bpp.asic.get_entry(member_table,key).get('SAI_ISOLATION_GROUP_MEMBER_ATTR_ISOLATION_OBJECT')==bridge]
+    try:
+        bpp.app('ISOLATION_GROUP_TABLE',name,{'type':'bridge-port','ports':bpp.po,'members':bpp.po})
+        poll(lambda: True if members() and bpp.asic.get_entry(BP,bridge).get(isolation_attr,'oid:0x0')!='oid:0x0' else None)
+        isolation=bpp.asic.get_entry(BP,bridge)[isolation_attr]
+        bpp.fault(fail='bridge_remove,isolation_member,isolation_bind')
+        bpp.bridge(False)
+        poll(lambda: True if any(e['operation']=='bridge_remove' and e['status']!=0 for e in bpp.trace()) else None)
+        bpp.bridge(True)
+        assert bpp.bridge_oid()==bridge
+        poll(lambda: True if any(e['operation']=='isolation_member_create' and e['status']!=0 for e in bpp.trace()) else None)
+        assert not members()
+        bpp.fault()
+        # No more port/config events: ordinary orch task retries must restore it.
+        bpp.asic.wait_for_field_match(BP,bridge,{isolation_attr:isolation})
+        poll(lambda: True if len(members())==1 else None)
+        assert bpp.bridge_oid()==bridge
+        bpp.path('PRIMARY')
+    finally:
+        bpp.fault()
+        bpp.delete_app('ISOLATION_GROUP_TABLE',name)
+        poll(lambda: True if not members() else None)
+
+
 def test_config_deletion_clear_failure_keeps_resources_until_retry(bpp):
     bpp.start(); oid=group_oid(bpp)
     bpp.fault(fail='clear_get'); bpp.config.delete_entry(CONFIG,bpp.po)

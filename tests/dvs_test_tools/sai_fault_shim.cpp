@@ -19,6 +19,7 @@ sai_next_hop_group_api_t originalGroup{}, wrappedGroup{};
 sai_switch_api_t originalSwitch{}, wrappedSwitch{};
 sai_tunnel_api_t originalTunnel{}, wrappedTunnel{};
 sai_fdb_api_t originalFdb{}, wrappedFdb{};
+sai_isolation_group_api_t originalIsolation{}, wrappedIsolation{};
 std::mutex apiMutex, traceMutex;
 struct Rule {
     sai_object_id_t target = 0, group = 0, member = 0, tunnel = 0, nextHop = 0;
@@ -75,13 +76,15 @@ sai_status_t set(sai_object_id_t oid, const sai_attribute_t *attr) {
     const bool group = attr->id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
     const bool clear = group && attr->value.oid == SAI_NULL_OBJECT_ID;
     const bool mode = attr->id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE;
+    const bool isolation = attr->id == SAI_BRIDGE_PORT_ATTR_ISOLATION_GROUP;
     const bool reject = target && ((admin && fault.rejects("admin")) ||
         (clear && fault.rejects("clear")) || (group && !clear && fault.rejects("group")) ||
-        (mode && fault.rejects("mode")));
+        (mode && fault.rejects("mode")) ||
+        (isolation && attr->value.oid && fault.rejects("isolation_bind")));
     auto status = reject ? fault.status : original.set_bridge_port_attribute(oid,attr);
     const bool adminState = attr->id == SAI_BRIDGE_PORT_ATTR_ADMIN_STATE;
-    if (target && (admin || group || mode || adminState))
-        trace("set",oid,attr->id,group ? static_cast<int64_t>(attr->value.oid) : adminState ? attr->value.booldata : attr->value.s32,status);
+    if (target && (admin || group || mode || adminState || isolation))
+        trace("set",oid,attr->id,group || isolation ? static_cast<int64_t>(attr->value.oid) : adminState ? attr->value.booldata : attr->value.s32,status);
     return status;
 }
 sai_status_t get(sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs) {
@@ -114,8 +117,21 @@ sai_status_t get(sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs) {
     return status;
 }
 sai_status_t removeBridge(sai_object_id_t oid) {
-    auto status = original.remove_bridge_port(oid);
-    if (rule().target == oid) trace("bridge_remove",oid,0,0,status);
+    const auto fault = rule();
+    auto status = fault.target == oid && fault.rejects("bridge_remove") ? fault.status : original.remove_bridge_port(oid);
+    if (fault.target == oid) trace("bridge_remove",oid,0,0,status);
+    return status;
+}
+sai_status_t createIsolationMember(sai_object_id_t *oid, sai_object_id_t switchId,
+                                  uint32_t count, const sai_attribute_t *attrs) {
+    const auto fault = rule();
+    sai_object_id_t object = SAI_NULL_OBJECT_ID;
+    for (uint32_t i=0;i<count;++i)
+        if (attrs[i].id == SAI_ISOLATION_GROUP_MEMBER_ATTR_ISOLATION_OBJECT) object = attrs[i].value.oid;
+    const bool target = fault.target && fault.target == object;
+    const auto status = target && fault.rejects("isolation_member") ? fault.status :
+        originalIsolation.create_isolation_group_member(oid,switchId,count,attrs);
+    if (target) trace("isolation_member_create",object,0,0,status);
     return status;
 }
 sai_status_t removeGroup(sai_object_id_t oid) {
@@ -221,6 +237,12 @@ extern "C" sai_status_t sai_api_query(sai_api_t api, void **methods) {
         std::lock_guard<std::mutex> lock(apiMutex);
         originalFdb = *static_cast<sai_fdb_api_t *>(*methods);
         wrappedFdb = originalFdb; wrappedFdb.flush_fdb_entries = flushFdb; *methods = &wrappedFdb;
+    }
+    if (status == SAI_STATUS_SUCCESS && api == SAI_API_ISOLATION_GROUP) {
+        std::lock_guard<std::mutex> lock(apiMutex);
+        originalIsolation = *static_cast<sai_isolation_group_api_t *>(*methods);
+        wrappedIsolation = originalIsolation; wrappedIsolation.create_isolation_group_member = createIsolationMember;
+        *methods = &wrappedIsolation;
     }
     return status;
 }

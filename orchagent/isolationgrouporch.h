@@ -83,6 +83,7 @@ public:
     isolation_group_status_t setBindPorts(string ports);
 
     void update(SubjectType, void *);
+    void retryPending();
 
     isolation_group_type_t
     getType()
@@ -108,6 +109,7 @@ protected:
 class IsoGrpOrch : public Orch, public Observer
 {
 public:
+    void doTask() override;
     IsoGrpOrch(vector<TableConnector> &connectors);
 
     ~IsoGrpOrch();

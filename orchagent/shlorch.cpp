@@ -4,6 +4,7 @@
 #include "portsorch.h"
 #include "vxlanorch.h"
 #include "directory.h"
+#include <set>
 
 extern sai_object_id_t gSwitchId;
 extern PortsOrch *gPortsOrch;
@@ -51,6 +52,13 @@ long unsigned int ShlOrch::getVtepsListCount()
     SWSS_LOG_ENTER();
 
     return m_vtep_list.size();
+}
+
+void ShlOrch::doTask()
+{
+    Orch::doTask();
+    if (!gPortsOrch->allPortsReady()) return;
+    for (const auto &entry : m_isolationGrps) entry.second->retryPending();
 }
 
 void
@@ -625,6 +633,19 @@ ShlIsolationGroup::prepareBridgePortRemoval(Port &port)
         if (find(m_bind_ports.begin(), m_bind_ports.end(), port.m_alias) != m_bind_ports.end()) return false;
     }
     return !m_members.count(port.m_alias) || delMember(port, true) == SHL_ISO_GRP_STATUS_SUCCESS;
+}
+
+void ShlIsolationGroup::retryPending()
+{
+    std::set<string> pending(m_pending_members.begin(), m_pending_members.end());
+    pending.insert(m_pending_bind_ports.begin(), m_pending_bind_ports.end());
+    for (const auto &name : pending)
+    {
+        Port port;
+        if (!gPortsOrch->getPort(name, port) || !port.m_bridge_port_id) continue;
+        PortUpdate restore{port, true};
+        update(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &restore);
+    }
 }
 
 void

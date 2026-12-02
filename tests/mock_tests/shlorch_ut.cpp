@@ -1153,6 +1153,7 @@ namespace shlorch_test
     static bool refuseIsolationRemoval = false;
     static bool refuseAdminDown = false;
     static bool refuseHostTag = false;
+    static vector<sai_object_id_t> restoredBridgeObjects;
     sai_status_t recordRetirementMemberRemoval(sai_object_id_t oid)
     {
         retirementOrder.push_back("member_remove");
@@ -1162,6 +1163,9 @@ namespace shlorch_test
         uint32_t count, const sai_attribute_t *attrs)
     {
         retirementOrder.push_back("member_create");
+        for (uint32_t i = 0; i < count; ++i)
+            if (attrs[i].id == SAI_ISOLATION_GROUP_MEMBER_ATTR_ISOLATION_OBJECT)
+                restoredBridgeObjects.push_back(attrs[i].value.oid);
         return _ut_stub_sai_create_isolation_group_member(oid, sid, count, attrs);
     }
     sai_status_t recordBridgeRetirement(sai_object_id_t)
@@ -1331,6 +1335,125 @@ namespace shlorch_test
         auto consumer = dynamic_cast<Consumer *>(gShlOrch->getExecutor(APP_EVPN_SPLIT_HORIZON_TABLE_NAME));
         consumer->addToSync(KeyOpFieldsValuesTuple{"Vlan10:Ethernet4", DEL_COMMAND, {}});
         static_cast<Orch *>(gShlOrch)->doTask();
+    }
+
+    TEST_F(ShlOrchTest, ShlRestoreRetriesOnNormalTasksWithoutAnotherPortEvent)
+    {
+        Table table(m_app_db.get(), APP_EVPN_SPLIT_HORIZON_TABLE_NAME);
+        table.set("Vlan10:Ethernet4", {{"vteps", VTEP_REMOTE_IP_2}});
+        alloc_index = 0; oid_values[0] = isolation_group_ids[VTEP_REMOTE_IP_2];
+        gShlOrch->addExistingData(&table); static_cast<Orch *>(gShlOrch)->doTask();
+        auto group = gShlOrch->getIsolationGroup(VTEP_REMOTE_IP_2);
+        ASSERT_NE(group, nullptr);
+        Port member, tunnel;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", member));
+        ASSERT_TRUE(gPortsOrch->getPort(group->getBindPorts().front(), tunnel));
+        BridgePortRemovalUpdate removeMember{member}, removeTunnel{tunnel};
+        gShlOrch->update(SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE, &removeMember);
+        gShlOrch->update(SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE, &removeTunnel);
+        ASSERT_TRUE(removeMember.ready); ASSERT_TRUE(removeTunnel.ready);
+        simulate_sai_failure = true; simulate_bridge_failure = true;
+        PortUpdate restoreMember{member, true}, restoreTunnel{tunnel, true};
+        // The final cancellation notifications are delivered only once.
+        gShlOrch->update(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &restoreMember);
+        gShlOrch->update(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &restoreTunnel);
+        EXPECT_TRUE(group->getMemberPorts().empty()); EXPECT_TRUE(group->getBindPorts().empty());
+        simulate_sai_failure = false; simulate_bridge_failure = false;
+        static_cast<Orch *>(gShlOrch)->doTask();
+        EXPECT_EQ(group->getMemberPorts().size(), 1u); EXPECT_EQ(group->getBindPorts().size(), 1u);
+        const auto members = group->getMemberPorts();
+        static_cast<Orch *>(gShlOrch)->doTask();
+        EXPECT_EQ(group->getMemberPorts(), members);
+        auto consumer = dynamic_cast<Consumer *>(gShlOrch->getExecutor(APP_EVPN_SPLIT_HORIZON_TABLE_NAME));
+        consumer->addToSync(KeyOpFieldsValuesTuple{"Vlan10:Ethernet4", DEL_COMMAND, {}});
+        static_cast<Orch *>(gShlOrch)->doTask();
+    }
+
+    TEST_F(ShlOrchTest, IsolationRestoreRetriesOnNormalTasksWithoutAnotherPortEvent)
+    {
+        Port port; ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", port));
+        vector<TableConnector> connectors{{m_app_db.get(), APP_ISOLATION_GROUP_TABLE_NAME}};
+        IsoGrpOrch isolation(connectors);
+        alloc_index = 0; oid_values[0] = isolation_group_ids[VTEP_REMOTE_IP_2];
+        ASSERT_EQ(isolation.addIsolationGroup("RetryRestore", ISOLATION_GROUP_TYPE_BRIDGE_PORT,
+            "", "Ethernet4", "Ethernet4"), ISO_GRP_STATUS_SUCCESS);
+        BridgePortRemovalUpdate prepared{port};
+        isolation.update(SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE, &prepared);
+        ASSERT_TRUE(prepared.ready);
+        const auto savedSet = ut_sai_bridge_api.set_bridge_port_attribute;
+        const auto savedCreate = ut_sai_isolation_group_api.create_isolation_group_member;
+        ut_sai_bridge_api.set_bridge_port_attribute = recordIsolationBinding;
+        ut_sai_isolation_group_api.create_isolation_group_member = recordRetirementMemberCreation;
+        retirementOrder.clear();
+        simulate_sai_failure = true; simulate_bridge_failure = true;
+        PortUpdate restore{port, true};
+        isolation.update(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &restore);
+        simulate_sai_failure = false; simulate_bridge_failure = false;
+        static_cast<Orch *>(&isolation)->doTask();
+        EXPECT_EQ(retirementOrder, (vector<string>{"member_create", "binding_set", "member_create", "binding_set"}));
+        const auto attempts = retirementOrder;
+        static_cast<Orch *>(&isolation)->doTask();
+        EXPECT_EQ(retirementOrder, attempts);
+        ut_sai_bridge_api.set_bridge_port_attribute = savedSet;
+        ut_sai_isolation_group_api.create_isolation_group_member = savedCreate;
+        EXPECT_EQ(isolation.delIsolationGroup("RetryRestore"), ISO_GRP_STATUS_SUCCESS);
+        gPortsOrch->detach(&isolation);
+    }
+
+    TEST_F(ShlOrchTest, ShlRetryWaitsForAndUsesTheCurrentBridgeIncarnation)
+    {
+        Table table(m_app_db.get(), APP_EVPN_SPLIT_HORIZON_TABLE_NAME);
+        table.set("Vlan10:Ethernet4", {{"vteps", VTEP_REMOTE_IP_2}});
+        alloc_index = 0; oid_values[0] = isolation_group_ids[VTEP_REMOTE_IP_2];
+        gShlOrch->addExistingData(&table); static_cast<Orch *>(gShlOrch)->doTask();
+        auto group = gShlOrch->getIsolationGroup(VTEP_REMOTE_IP_2);
+        ASSERT_NE(group, nullptr);
+        Port original; ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", original));
+        BridgePortRemovalUpdate prepared{original};
+        gShlOrch->update(SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE, &prepared);
+        ASSERT_TRUE(prepared.ready);
+        const auto savedCreate = ut_sai_isolation_group_api.create_isolation_group_member;
+        ut_sai_isolation_group_api.create_isolation_group_member = recordRetirementMemberCreation;
+        restoredBridgeObjects.clear();
+        Port live = original; live.m_bridge_port_id = SAI_NULL_OBJECT_ID;
+        gPortsOrch->setPort(live.m_alias, live);
+        static_cast<Orch *>(gShlOrch)->doTask();
+        EXPECT_TRUE(restoredBridgeObjects.empty());
+        live.m_bridge_port_id = original.m_bridge_port_id + 1;
+        live.m_bridge_port_generation = original.m_bridge_port_generation + 1;
+        gPortsOrch->setPort(live.m_alias, live);
+        static_cast<Orch *>(gShlOrch)->doTask();
+        EXPECT_EQ(restoredBridgeObjects, (vector<sai_object_id_t>{live.m_bridge_port_id}));
+        auto consumer = dynamic_cast<Consumer *>(gShlOrch->getExecutor(APP_EVPN_SPLIT_HORIZON_TABLE_NAME));
+        consumer->addToSync(KeyOpFieldsValuesTuple{"Vlan10:Ethernet4", DEL_COMMAND, {}});
+        static_cast<Orch *>(gShlOrch)->doTask();
+        static_cast<Orch *>(gShlOrch)->doTask();
+        EXPECT_EQ(gShlOrch->getIsolationGroup(VTEP_REMOTE_IP_2), nullptr);
+        EXPECT_EQ(restoredBridgeObjects.size(), 1u);
+        gPortsOrch->setPort(original.m_alias, original);
+        ut_sai_isolation_group_api.create_isolation_group_member = savedCreate;
+    }
+
+    TEST_F(ShlOrchTest, IsolationWithdrawalCancelsFailedRestorationBeforeRetry)
+    {
+        Port port; ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", port));
+        vector<TableConnector> connectors{{m_app_db.get(), APP_ISOLATION_GROUP_TABLE_NAME}};
+        IsoGrpOrch isolation(connectors);
+        alloc_index = 0; oid_values[0] = isolation_group_ids[VTEP_REMOTE_IP_2];
+        ASSERT_EQ(isolation.addIsolationGroup("WithdrawRestore", ISOLATION_GROUP_TYPE_BRIDGE_PORT,
+            "", "Ethernet4", "Ethernet4"), ISO_GRP_STATUS_SUCCESS);
+        BridgePortRemovalUpdate prepared{port};
+        isolation.update(SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE, &prepared);
+        ASSERT_TRUE(prepared.ready);
+        simulate_sai_failure = true; simulate_bridge_failure = true;
+        PortUpdate restore{port, true}; isolation.update(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &restore);
+        simulate_sai_failure = false; simulate_bridge_failure = false;
+        auto consumer = dynamic_cast<Consumer *>(isolation.getExecutor(APP_ISOLATION_GROUP_TABLE_NAME));
+        consumer->addToSync(KeyOpFieldsValuesTuple{"WithdrawRestore", DEL_COMMAND, {}});
+        static_cast<Orch *>(&isolation)->doTask();
+        static_cast<Orch *>(&isolation)->doTask();
+        EXPECT_EQ(isolation.getIsolationGroup("WithdrawRestore"), nullptr);
+        gPortsOrch->detach(&isolation);
     }
 
     TEST_F(ShlOrchTest, IsolationMemberRestoreRetriesAndPortTypedGroupsStayUntouched)

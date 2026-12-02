@@ -65,6 +65,7 @@ public:
     }
 
     void update(SubjectType, void *);
+    void retryPending();
 
     vector<string> getBindPorts()
     {
@@ -88,6 +89,7 @@ protected:
 class ShlOrch : public Orch, public Observer
 {
 public:
+    void doTask() override;
     ShlOrch(vector<TableConnector> &connectors);
 
     ~ShlOrch();
