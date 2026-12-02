@@ -582,17 +582,15 @@ private:
     void refreshPortStateLinkTraining(const Port &port);
 
     void getPortSerdesVal(const std::string& s, std::vector<uint32_t> &lane_values, int base = 16);
-    bool isWarmRestoreSerdesUnchanged(const Port &port,
-                                      const PortConfig *pCfg,
-                                      const std::map<sai_port_serdes_attr_t, SerdesValue> &serdes_attr);
+    bool isUnchangedWarmSerdesReplay(const Port &p, const PortConfig &cfg,
+                                     const std::map<sai_port_serdes_attr_t, SerdesValue> &profile);
     bool setPortSerdesAttribute(sai_object_id_t port_id, sai_object_id_t switch_id,
                                 std::map<sai_port_serdes_attr_t, SerdesValue> &serdes_attr);
 
     void removePortSerdesAttribute(sai_object_id_t port_id);
 
     bool programSerdes(Port &port, sai_object_id_t port_id, sai_object_id_t switch_id,
-                       std::map<sai_port_serdes_attr_t, SerdesValue> &serdes_attr,
-                       const PortConfig *pCfg = nullptr);
+                       std::map<sai_port_serdes_attr_t, SerdesValue> &serdes_attr, bool keepReady = false);
 
     bool getSaiAclBindPointType(Port::Type                type,
                                 sai_acl_bind_point_type_t &sai_acl_bind_type);
