@@ -19,7 +19,7 @@ int main(int argc, char **argv)
 
     DBConnector appDb("APPL_DB", 0, false, "", true);
     RedisPipeline pipelineAppDB(&appDb);
-    DBConnector stateDb("STATE_DB", 0, false, "", true);
+    DBConnector stateDb("STATE_DB", 0);
     DBConnector config_db("CONFIG_DB", 0);
 
     FdbSync sync(&pipelineAppDB, &stateDb, &config_db);

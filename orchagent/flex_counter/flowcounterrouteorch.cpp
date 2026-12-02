@@ -27,7 +27,7 @@ extern sai_object_id_t   gSwitchId;
 
 FlowCounterRouteOrch::FlowCounterRouteOrch(swss::DBConnector *db, const std::vector<std::string> &tableNames):
 Orch(db, tableNames),
-mAsicDb(std::shared_ptr<DBConnector>(new DBConnector("ASIC_DB", 0, false, "", true))),
+mAsicDb(std::shared_ptr<DBConnector>(new DBConnector("ASIC_DB", 0))),
 mCounterDb(std::shared_ptr<DBConnector>(new DBConnector("COUNTERS_DB", 0, false, "", true))),
 mVidToRidTable(std::unique_ptr<Table>(new Table(mAsicDb.get(), "VIDTORID"))),
 mPrefixToCounterTable(std::unique_ptr<Table>(new Table(mCounterDb.get(), COUNTERS_ROUTE_NAME_MAP))),

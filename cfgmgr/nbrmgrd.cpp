@@ -35,7 +35,7 @@ int main(int argc, char **argv)
 
         DBConnector cfgDb("CONFIG_DB", 0);
         DBConnector appDb("APPL_DB", 0, false, "", true);
-        DBConnector stateDb("STATE_DB", 0, false, "", true);
+        DBConnector stateDb("STATE_DB", 0);
 
         NbrMgr nbrmgr(&cfgDb, &appDb, &stateDb, cfg_nbr_tables);
 

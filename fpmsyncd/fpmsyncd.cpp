@@ -83,7 +83,7 @@ int main(int argc, char **argv)
     DBConnector db("APPL_DB", 0, false, "", true);
     DBConnector cfgDb("CONFIG_DB", 0);
     Table deviceMetadataTable(&cfgDb, CFG_DEVICE_METADATA_TABLE_NAME);
-    DBConnector applStateDb("APPL_STATE_DB", 0, false, "", true);
+    DBConnector applStateDb("APPL_STATE_DB", 0);
     std::unique_ptr<NotificationConsumer> routeResponseChannel;
 
     RedisPipeline pipeline(&db, ROUTE_SYNC_PPL_SIZE);

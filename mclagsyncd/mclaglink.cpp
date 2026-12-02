@@ -1795,7 +1795,7 @@ MclagLink::MclagLink(Select *select, int port) :
     p_appl_db     = unique_ptr<DBConnector>(new DBConnector("APPL_DB", 0, false, "", true));
     p_config_db   = unique_ptr<DBConnector>(new DBConnector("CONFIG_DB", 0));
     p_asic_db     = unique_ptr<DBConnector>(new DBConnector("ASIC_DB", 0));
-    p_counters_db = unique_ptr<DBConnector>(new DBConnector("COUNTERS_DB", 0, false, "", true));
+    p_counters_db = unique_ptr<DBConnector>(new DBConnector("COUNTERS_DB", 0));
     p_notificationsDb = unique_ptr<DBConnector>(new DBConnector("STATE_DB", 0));
 
     p_device_metadata_tbl          = unique_ptr<Table>(new Table(p_config_db.get(), CFG_DEVICE_METADATA_TABLE_NAME));
