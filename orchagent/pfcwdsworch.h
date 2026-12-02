@@ -37,6 +37,10 @@ public:
     bool bake() override;
     void doTask() override;
 
+    // A disable waits until stormed queues restore; false means the watchdog sends it later.
+    // New storms are ignored while polling is off or the disable is waiting.
+    bool setPollingEnabled(bool enabled) override;
+
 protected:
     bool startWdActionOnQueue(const string &event, sai_object_id_t queueId, const string &info="") override;
 
@@ -53,6 +57,9 @@ private:
         sai_object_id_t portId = SAI_NULL_OBJECT_ID;
         uint8_t index = 0;
         string portAlias;
+        // A plugin can restore it: false for drop and forward without a
+        // restoration time, which stay mitigated until the watchdog stops.
+        bool restorable = true;
         shared_ptr<PfcWdActionHandler> handler = { nullptr };
     };
 
@@ -60,6 +67,10 @@ private:
             uint32_t detectionTime, uint32_t restorationTime, PfcWdAction action, string pfcStatHistory);
     void unregisterFromWdDb(const Port& port);
     void clearPluginState(const Port& port, uint8_t tc);
+    void clearPluginState(sai_object_id_t queueId, sai_object_id_t portId, uint8_t tc);
+    size_t restorableStormCount() const;
+    void setPollingState(const char *state);
+    void applyHeldPollingDisable();
     void setSwWdState(const string& portAlias, uint8_t queueIdx, const char* status);
     bool startWdActionOnQueueImpl(const string &event,
             typename map<sai_object_id_t, PfcWdQueueEntry>::iterator entry, const string &info);
@@ -80,6 +91,12 @@ private:
     const vector<sai_queue_attr_t> c_queueAttrIds;
 
     bool m_bigRedSwitchFlag = false;
+    // The PFC_WD flex counter group starts enabled.
+    bool m_pollingEnabled = true;
+    // Disable requested while a queue was stormed, not yet sent to syncd.
+    bool m_pollingDisablePending = false;
+    // Queues whose storm was ignored since polling went off, logged once each.
+    set<sai_object_id_t> m_ignoredStorms;
     int m_pollInterval;
 
     shared_ptr<DBConnector> m_applDb = nullptr;
