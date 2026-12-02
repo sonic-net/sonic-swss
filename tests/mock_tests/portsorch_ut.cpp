@@ -1468,6 +1468,141 @@ namespace portsorch_test
         cleanupPorts(gPortsOrch);
     }
 
+    // Helper: full field list for creating a front-panel Ethernet0, admin "up".
+    static std::vector<FieldValueTuple> siGatePortFvs()
+    {
+        return {
+            { "alias",               "Ethernet0" },
+            { "index",               "0"         },
+            { "lanes",               "0,1,2,3"   },
+            { "speed",               "100000"    },
+            { "autoneg",             "on"        },
+            { "adv_speeds",          "all"       },
+            { "interface_type",      "none"      },
+            { "adv_interface_types", "all"       },
+            { "fec",                 "rs"        },
+            { "mtu",                 "9100"      },
+            { "tpid",                "0x8101"    },
+            { "pfc_asym",            "on"        },
+            { "admin_status",        "up"        },
+            { "description",         "FP port"   }
+        };
+    }
+
+    // SI admin gate: a front-panel Ext port configured admin-up with no si_settings_notification
+    // is held down (deferred) and marked in STATE_DB; a later NOTIFIED replays the admin-up.
+    TEST_F(PortsOrchTest, SiGateDefersAdminUpUntilNotified)
+    {
+        auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto statePortTable = Table(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+
+        gPortsOrch->m_xcvrdSiSyncExpected = true;   // enable the gate (fixture disables it)
+
+        portTable.set("Ethernet0", siGatePortFvs());
+        portTable.set("PortConfigDone", { { "count", std::to_string(ports.size()) } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_EQ(p.m_role, Port::Role::Ext);
+        EXPECT_FALSE(p.m_admin_state_up);           // admin-up deferred: held down until SI
+
+        std::string gate;
+        EXPECT_TRUE(statePortTable.hget("Ethernet0", "si_admin_gate", gate));
+        EXPECT_EQ(gate, "deferred");
+
+        // xcvrd notifies -> the deferred admin-up replays and the marker clears.
+        portTable.set("Ethernet0", { { "si_settings_notification", "SI_SETTINGS_NOTIFIED" } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_TRUE(p.m_admin_state_up);            // now up
+        EXPECT_FALSE(statePortTable.hget("Ethernet0", "si_admin_gate", gate));  // marker cleared
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    // SI_SETTINGS_UNAVAIL opens the gate too (port with no SI settings comes up on default serdes).
+    TEST_F(PortsOrchTest, SiGateUnavailBringsUp)
+    {
+        auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+
+        gPortsOrch->m_xcvrdSiSyncExpected = true;
+
+        portTable.set("Ethernet0", siGatePortFvs());
+        portTable.set("PortConfigDone", { { "count", std::to_string(ports.size()) } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_FALSE(p.m_admin_state_up);           // deferred
+
+        portTable.set("Ethernet0", { { "si_settings_notification", "SI_SETTINGS_UNAVAIL" } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_TRUE(p.m_admin_state_up);            // up on default serdes
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    // When xcvrd is not expected to run, the gate is off: admin-up is applied immediately.
+    TEST_F(PortsOrchTest, SiGateDisabledWhenXcvrdNotExpected)
+    {
+        auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto statePortTable = Table(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+
+        gPortsOrch->m_xcvrdSiSyncExpected = false;  // not expected (also the fixture default)
+
+        portTable.set("Ethernet0", siGatePortFvs());
+        portTable.set("PortConfigDone", { { "count", std::to_string(ports.size()) } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_TRUE(p.m_admin_state_up);            // not gated -> up
+
+        std::string gate;
+        EXPECT_FALSE(statePortTable.hget("Ethernet0", "si_admin_gate", gate));  // no gate marker
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    // An unparsable/future si_settings_notification value must not fail the whole port config:
+    // the port is still created (status just stays unset, so the port stays gated).
+    TEST_F(PortsOrchTest, SiGateToleratesUnknownValue)
+    {
+        auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+
+        gPortsOrch->m_xcvrdSiSyncExpected = true;
+
+        auto fvs = siGatePortFvs();
+        fvs.push_back({ "si_settings_notification", "SI_SETTINGS_FROM_THE_FUTURE" });
+        portTable.set("Ethernet0", fvs);
+        portTable.set("PortConfigDone", { { "count", std::to_string(ports.size()) } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));   // port created despite the bad SI value
+        EXPECT_EQ(p.m_role, Port::Role::Ext);
+
+        cleanupPorts(gPortsOrch);
+    }
+
     TEST_F(PortsOrchTest, PortBasicConfig)
     {
         auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
