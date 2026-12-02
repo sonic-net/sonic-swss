@@ -41,6 +41,8 @@ map<string, unsigned> calls;
 sai_object_id_t sequence;
 map<sai_object_id_t, sai_object_id_t> nhTunnels, gmGroups, gmHops;
 std::set<sai_object_id_t> failedGroupMembers;
+std::set<sai_object_id_t> failedMemberCreateHops;
+vector<sai_object_id_t> memberCreateAttempts;
 vector<sai_object_id_t> memberRemovalAttempts;
 std::function<void()> memberCreateHook;
 std::function<void()> rmacSetHook;
@@ -119,7 +121,8 @@ sai_status_t createGroupMember(sai_object_id_t *oid, sai_object_id_t, uint32_t c
     EXPECT_EQ(count, 2u); EXPECT_TRUE(groups.count(attrs[0].value.oid));
     EXPECT_TRUE(nhTunnels.count(attrs[1].value.oid));
     if (memberCreateHook) { auto hook=std::move(memberCreateHook); hook(); }
-    if (fail("member-create")) return SAI_STATUS_FAILURE;
+    memberCreateAttempts.push_back(attrs[1].value.oid);
+    if (fail("member-create") || failedMemberCreateHops.count(attrs[1].value.oid)) return SAI_STATUS_FAILURE;
     *oid = ++sequence; gmGroups[*oid] = attrs[0].value.oid; gmHops[*oid] = attrs[1].value.oid;
     return SAI_STATUS_SUCCESS;
 }
@@ -150,6 +153,7 @@ protected:
         fault.clear(); faultStatus=SAI_STATUS_FAILURE; calls.clear(); sequence = 0x100000;
         nhTunnels.clear(); gmGroups.clear(); gmHops.clear(); tunnels.clear(); groups.clear(); rmacs.clear();
         failedGroupMembers.clear(); memberRemovalAttempts.clear();
+        failedMemberCreateHops.clear(); memberCreateAttempts.clear();
         memberCreateHook={};
         rmacSetHook={}; failedRmacTunnels.clear(); rmacWrites.clear();
         savedTunnel=*sai_tunnel_api; savedHop=*sai_next_hop_api;
@@ -185,7 +189,7 @@ protected:
     void PreTearDown() override
     {
         fault.clear(); source->active_=true; source->del_tnl_hw_pending=false;
-        failedGroupMembers.clear();
+        failedGroupMembers.clear(); failedMemberCreateHops.clear();
         memberCreateHook={};
         rmacSetHook={}; failedRmacTunnels.clear();
         nvo->source_vtep_ptr=source; m_VxlanTunnelOrch->is_dip_tunnel_supported=true;
@@ -487,6 +491,34 @@ TEST_F(L2ProtectionTest, PartialGroupUsesReadyPeersAndRetriesMissingMembers)
     fault.clear(); step();
     EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649")); EXPECT_EQ(builder->getNumL2NhgNextHops("2147483649"),3u);
     EXPECT_EQ(builder->m_protectionGroups.at("2147483649").oid,oid);
+}
+
+TEST_F(L2ProtectionTest, FreshGroupTriesHealthyMembersAfterPersistentFirstCreateFailure)
+{
+    member("1073741825"); member("1073741826", "10.0.0.3"); member("1073741827", "10.0.0.4");
+    step();
+    const auto first = builder->m_protectionPeers.at("10.0.0.2").nh;
+    const auto second = builder->m_protectionPeers.at("10.0.0.3").nh;
+    const auto third = builder->m_protectionPeers.at("10.0.0.4").nh;
+    failedMemberCreateHops.insert(first);
+    group("2147483649", "1073741825,1073741826,1073741827");
+    step();
+    EXPECT_EQ(memberCreateAttempts, (vector<sai_object_id_t>{first, second, third}));
+    EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649"));
+    EXPECT_EQ(builder->getNumL2NhgNextHops("2147483649"), 2u);
+    const auto oid = builder->m_protectionGroups.at("2147483649").oid;
+    L2NhgReference held;
+    EXPECT_TRUE(builder->reserveNhg(2147483649u, held));
+    EXPECT_TRUE(builder->commitNhgRef(held));
+    memberCreateAttempts.clear();
+    step();
+    EXPECT_EQ(memberCreateAttempts, (vector<sai_object_id_t>{first}));
+    EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649"));
+    failedMemberCreateHops.clear();
+    step();
+    EXPECT_EQ(builder->getNumL2NhgNextHops("2147483649"), 3u);
+    EXPECT_EQ(builder->m_protectionGroups.at("2147483649").oid, oid);
+    builder->unrefNhg(held);
 }
 
 TEST_F(L2ProtectionTest, SourceReplacementWaitsForOtherUsersBeforeReusingDipName)

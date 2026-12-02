@@ -99,6 +99,26 @@ def test_membership_churn_updates_group_in_place_without_reattachment(bpp):
     bpp.path('PRIMARY'); assert not bpp.admin_writes(since)
 
 
+def test_fresh_group_uses_healthy_peer_despite_first_member_create_failure(bpp):
+    other_ip = '10.10.10.3'
+    bpp.member(); bpp.member(bpp.member_id+1,other_ip,'02:00:00:00:00:03')
+    first,_ = peer(bpp); second,_ = peer(bpp,other_ip)
+    bpp.fault(fail='member_create',next_hop_oid=first)
+    since = len(bpp.trace())
+    bpp.group([bpp.member_id,bpp.member_id+1]); bpp.policy(); bpp.bind()
+    bpp.wait(protection_state='PRIMARY',reconciliation_state='STEADY')
+    oid = bpp.asic.get_entry(BP,bpp.bridge_oid())[GROUP_ATTR]
+    members = group_members(bpp,oid)
+    assert len(members)==1
+    assert next(iter(members.values()))['SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID']==second
+    attempts = [e for e in bpp.trace()[since:] if e['operation']=='member_create']
+    assert any(e['value']==int(first.split(':',1)[1],16) and e['status']!=0 for e in attempts)
+    assert any(e['value']==int(second.split(':',1)[1],16) and e['status']==0 for e in attempts)
+    bpp.fault()
+    poll(lambda: True if len(group_members(bpp,oid))==2 else None)
+    assert bpp.asic.get_entry(BP,bpp.bridge_oid())[GROUP_ATTR]==oid
+
+
 def test_missing_rmac_parks_then_installs_and_l2_type_stays_inert(bpp):
     bpp.policy(); bpp.member(mac=''); bpp.group(); bpp.bind()
     bpp.wait_runtime(reconciliation_state='INCONSISTENT',last_event='nhg_pending')

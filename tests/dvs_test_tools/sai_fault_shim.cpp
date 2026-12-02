@@ -21,7 +21,7 @@ sai_tunnel_api_t originalTunnel{}, wrappedTunnel{};
 sai_fdb_api_t originalFdb{}, wrappedFdb{};
 std::mutex apiMutex, traceMutex;
 struct Rule {
-    sai_object_id_t target = 0, group = 0, member = 0, tunnel = 0;
+    sai_object_id_t target = 0, group = 0, member = 0, tunnel = 0, nextHop = 0;
     std::string fail, mismatch;
     int32_t state = -1;
     sai_status_t status = SAI_STATUS_FAILURE;
@@ -45,6 +45,7 @@ Rule rule() {
         if (fields.count("group")) result.group = std::stoull(fields.at("group"),nullptr,0);
         if (fields.count("member")) result.member = std::stoull(fields.at("member"),nullptr,0);
         if (fields.count("tunnel")) result.tunnel = std::stoull(fields.at("tunnel"),nullptr,0);
+        if (fields.count("next_hop")) result.nextHop = std::stoull(fields.at("next_hop"),nullptr,0);
         result.fail = fields["fail"]; result.mismatch = fields["mismatch"];
         if (fields.count("state")) result.state = static_cast<int32_t>(std::stol(fields.at("state")));
         if (fields["status"] == "unsupported") result.status = SAI_STATUS_NOT_SUPPORTED;
@@ -122,6 +123,20 @@ sai_status_t removeGroup(sai_object_id_t oid) {
     if (rule().group == oid) trace("group_remove",oid,0,0,status);
     return status;
 }
+sai_status_t createGroupMember(sai_object_id_t *oid, sai_object_id_t switchId,
+                             uint32_t count, const sai_attribute_t *attrs) {
+    const auto fault = rule();
+    sai_object_id_t nextHop = SAI_NULL_OBJECT_ID;
+    for (uint32_t i=0;i<count;++i)
+        if (attrs[i].id == SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID) nextHop = attrs[i].value.oid;
+    const bool target = fault.nextHop && fault.nextHop == nextHop;
+    const auto status = target && fault.rejects("member_create") ? fault.status :
+        originalGroup.create_next_hop_group_member(oid,switchId,count,attrs);
+    if (fault.nextHop) trace("member_create",status == SAI_STATUS_SUCCESS ? *oid : 0,
+                             SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID,
+                             static_cast<int64_t>(nextHop),status);
+    return status;
+}
 sai_status_t removeGroupMember(sai_object_id_t oid) {
     const auto fault = rule();
     // Read the actual owner solely for test tracing; no ASIC/STATE_DB seeding.
@@ -189,6 +204,7 @@ extern "C" sai_status_t sai_api_query(sai_api_t api, void **methods) {
         std::lock_guard<std::mutex> lock(apiMutex);
         originalGroup = *static_cast<sai_next_hop_group_api_t *>(*methods);
         wrappedGroup = originalGroup; wrappedGroup.remove_next_hop_group = removeGroup;
+        wrappedGroup.create_next_hop_group_member = createGroupMember;
         wrappedGroup.remove_next_hop_group_member = removeGroupMember; *methods = &wrappedGroup;
     }
     if (status == SAI_STATUS_SUCCESS && api == SAI_API_SWITCH) {

@@ -391,12 +391,13 @@ class ProtectionDVS:
         self.fault()  # Bind trace capture to this current incarnation.
         return result
 
-    def fault(self, fail='', state=None, status='failure', oid=None, group_oid=None, mismatch='', member_oid=None, tunnel_oid=None):
+    def fault(self, fail='', state=None, status='failure', oid=None, group_oid=None, mismatch='', member_oid=None, tunnel_oid=None, next_hop_oid=None):
         current = oid or self.bridge_oid()
         target = int(current.split(':',1)[1],16) if current else 0
         text = f'target={hex(target)}\nfail={fail}\nstatus={status}\nmismatch={mismatch}\n'
         if member_oid: text += 'member='+member_oid.split(':',1)[1]+'\n'
         if tunnel_oid: text += 'tunnel='+tunnel_oid.split(':',1)[1]+'\n'
+        if next_hop_oid: text += 'next_hop='+next_hop_oid.split(':',1)[1]+'\n'
         if current:
             group = group_oid or self.asic.get_entry(BP,current).get(GROUP_ATTR,'oid:0x0')
             text += f'group={group.split(":",1)[1]}\n'

@@ -354,10 +354,14 @@ bool L2NhgOrch::reconcileProtectionGroup(ProtectionGroup &group, bool withdrawOn
         attrs[1].id = SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID;
         attrs[1].value.oid = peer.nh;
         sai_object_id_t oid = SAI_NULL_OBJECT_ID;
-        if (sai_next_hop_group_api->create_next_hop_group_member(&oid, gSwitchId, 2, attrs) != SAI_STATUS_SUCCESS)
+        const auto status = sai_next_hop_group_api->create_next_hop_group_member(&oid, gSwitchId, 2, attrs);
+        if (status != SAI_STATUS_SUCCESS)
         {
-            group.ready = hasUsableProtectionMember(group);
-            return false;
+            SWSS_LOG_ERROR("event=protection_member_create_failed nhg_id=%u nhg_oid=0x%" PRIx64
+                " member_id=%s next_hop_oid=0x%" PRIx64 " status=%d action=retain_and_continue",
+                group.id, group.oid, key.c_str(), peer.nh, status);
+            complete = false;
+            continue;
         }
         group.members[key] = oid;
     }
