@@ -90,12 +90,19 @@ def test_cli_policy_to_swss_state_and_show(protection_portchannel):
     ("admin_mode", "primary", "PRIMARY"),
     ("revertive", "true", "true"),
     ("wait_to_restore_time_ms", "5000", "5000"),
-    ("t_binding_hold_ms", "2000", "2000"),
 ])
 def test_cli_sparse_policy_preserves_implicit_runtime_defaults(protection_portchannel, field, value, normalized):
     dvs = protection_portchannel
     run(dvs, ["config", "portchannel", "protection", PORTCHANNEL, field, value])
     explicit = {field: normalized}
+    dvs.get_config_db().wait_for_exact_match(CONFIG_TABLE, PORTCHANNEL, explicit)
+    check_policy(dvs, dict(DEFAULTS, **explicit))
+
+
+def test_configdb_binding_hold_preserves_implicit_runtime_defaults(protection_portchannel):
+    dvs = protection_portchannel
+    explicit = {"t_binding_hold_ms": "2000"}
+    dvs.get_config_db().create_entry(CONFIG_TABLE, PORTCHANNEL, explicit)
     dvs.get_config_db().wait_for_exact_match(CONFIG_TABLE, PORTCHANNEL, explicit)
     check_policy(dvs, dict(DEFAULTS, **explicit))
 
