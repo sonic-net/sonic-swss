@@ -4633,7 +4633,8 @@ bool PortsOrch::programSerdes(
     Port &port,
     sai_object_id_t port_id,
     sai_object_id_t switch_id,
-    PortSerdesAttrMap_t &serdes_attr)
+    PortSerdesAttrMap_t &serdes_attr,
+    const PortConfig *pCfg)
 {
     if (port.m_role == Port::Role::Rec || port.m_role == Port::Role::Inb)
     {
@@ -4665,7 +4666,9 @@ bool PortsOrch::programSerdes(
         return false;
     }
 
-    if (port.m_admin_state_up)
+    bool skip_admin_bounce = (port_id == port.m_port_id) &&
+                             isWarmRestoreSerdesUnchanged(port, pCfg, serdes_attr);
+    if (port.m_admin_state_up && !skip_admin_bounce)
     {
         /* Bring port down before applying serdes attribute */
         if (!setPortAdminStatus(port, false))
@@ -4689,6 +4692,10 @@ bool PortsOrch::programSerdes(
     {
         SWSS_LOG_ERROR("Failed to set %s serdes tunings for port %s",
                       serdes_type_name, port.m_alias.c_str());
+        if (skip_admin_bounce && !m_cmisModuleAsicSyncSupported)
+        {
+            setHostTxReady(port, "false");
+        }
         return false;
     }
 }
@@ -5601,7 +5608,7 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     }
                     else
                     {
-                        if (!programSerdes(p, p.m_port_id, gSwitchId, serdes_attr))
+                        if (!programSerdes(p, p.m_port_id, gSwitchId, serdes_attr, &pCfg))
                         {
                             it++;
                             continue;
@@ -10506,6 +10513,121 @@ bool PortsOrch::removeAclTableGroup(const Port &p)
         }
         gCrmOrch->decCrmAclUsedCounter(CrmResourceType::CRM_ACL_GROUP, SAI_ACL_STAGE_EGRESS, bind_type, p.m_egress_acl_table_group_id);
     }
+    return true;
+}
+
+bool PortsOrch::isWarmRestoreSerdesUnchanged(const Port &port,
+                                             const PortConfig *pCfg,
+                                             const std::map<sai_port_serdes_attr_t, SerdesValue> &serdes_attr)
+{
+    SWSS_LOG_ENTER();
+
+    if (!m_isWarmRestoreStage || !port.m_admin_state_up)
+    {
+        return false;
+    }
+
+    if (port.m_role == Port::Role::Rec || port.m_role == Port::Role::Inb)
+    {
+        return false;
+    }
+
+    // Preserve real admin-down intent.
+    if (pCfg && pCfg->admin_status.is_set && !pCfg->admin_status.value)
+    {
+        return false;
+    }
+
+    // Require the port to already be TX-ready in STATE_DB.
+    string hostTxReady;
+    if (!m_portStateTable.hget(port.m_alias, "host_tx_ready", hostTxReady) || hostTxReady != "true")
+    {
+        SWSS_LOG_NOTICE("Warm restore: port %s host_tx_ready is '%s', cannot skip SerDes admin bounce",
+                        port.m_alias.c_str(), hostTxReady.c_str());
+        return false;
+    }
+
+    // Reject lane-map changes.
+    if (pCfg && pCfg->lanes.is_set)
+    {
+        auto lane_it = m_portListLaneMap.find(pCfg->lanes.value);
+        if (lane_it == m_portListLaneMap.end() || lane_it->second != port.m_port_id)
+        {
+            SWSS_LOG_NOTICE("Warm restore: port %s lane map mismatch, cannot skip SerDes admin bounce",
+                            port.m_alias.c_str());
+            return false;
+        }
+    }
+
+    // Read back the existing SAI PORT_SERDES object and verify every replayed attribute matches.
+    sai_attribute_t port_attr;
+    port_attr.id = SAI_PORT_ATTR_PORT_SERDES_ID;
+    sai_status_t status = sai_port_api->get_port_attribute(port.m_port_id, 1, &port_attr);
+    if (status != SAI_STATUS_SUCCESS || port_attr.value.oid == SAI_NULL_OBJECT_ID)
+    {
+        SWSS_LOG_NOTICE("Warm restore: port %s has no readable existing PORT_SERDES (status=%d, oid=0x%" PRIx64 "), cannot skip SerDes admin bounce",
+                        port.m_alias.c_str(), status, port_attr.value.oid);
+        return false;
+    }
+
+    sai_object_id_t serdes_oid = port_attr.value.oid;
+    for (const auto &entry : serdes_attr)
+    {
+        sai_attribute_t attr;
+        attr.id = entry.first;
+
+        if (const auto *expected_u32 = boost::get<std::vector<uint32_t>>(&entry.second))
+        {
+            if (expected_u32->empty())
+            {
+                return false;
+            }
+
+            vector<uint32_t> actual(expected_u32->size());
+            attr.value.u32list.count = static_cast<uint32_t>(actual.size());
+            attr.value.u32list.list = actual.data();
+
+            status = sai_port_api->get_port_serdes_attribute(serdes_oid, 1, &attr);
+            if (status != SAI_STATUS_SUCCESS ||
+                attr.value.u32list.count != expected_u32->size() ||
+                actual != *expected_u32)
+            {
+                SWSS_LOG_NOTICE("Warm restore: port %s SerDes attr %d mismatch or unreadable (status=%d, count=%u, expected=%zu), cannot skip SerDes admin bounce",
+                                port.m_alias.c_str(), entry.first, status,
+                                attr.value.u32list.count, expected_u32->size());
+                return false;
+            }
+        }
+        else if (const auto *expected_str = boost::get<std::string>(&entry.second))
+        {
+            if (expected_str->empty())
+            {
+                return false;
+            }
+
+            vector<int8_t> actual(expected_str->size());
+            attr.value.json.json.count = static_cast<uint32_t>(actual.size());
+            attr.value.json.json.list = actual.data();
+
+            status = sai_port_api->get_port_serdes_attribute(serdes_oid, 1, &attr);
+            if (status != SAI_STATUS_SUCCESS ||
+                attr.value.json.json.count != expected_str->size() ||
+                std::memcmp(actual.data(), expected_str->data(), expected_str->size()) != 0)
+            {
+                SWSS_LOG_NOTICE("Warm restore: port %s SerDes json attr %d mismatch or unreadable (status=%d, count=%u, expected=%zu), cannot skip SerDes admin bounce",
+                                port.m_alias.c_str(), entry.first, status,
+                                attr.value.json.json.count, expected_str->size());
+                return false;
+            }
+        }
+        else
+        {
+            return false;
+        }
+    }
+
+    SWSS_LOG_NOTICE("Warm restore: port %s SerDes attributes unchanged (serdes_oid=0x%" PRIx64 "), skipping admin-down bounce",
+                    port.m_alias.c_str(), serdes_oid);
     return true;
 }
 

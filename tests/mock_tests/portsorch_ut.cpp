@@ -7789,4 +7789,217 @@ TEST_F(PfcWdHwOrchTest, SAIFailureQueueDldr)
     resetPfcWdFailureFlags();
 }
 
+namespace warm_serdes_ut
+{
+    static sai_port_api_t orig_port_api;
+    static sai_status_t get_serdes_status = SAI_STATUS_SUCCESS;
+    static uint32_t create_serdes_calls = 0;
+
+    static sai_status_t stub_get_port_serdes_attribute(
+        sai_object_id_t port_serdes_id,
+        uint32_t attr_count,
+        sai_attribute_t *attr_list)
+    {
+        if (get_serdes_status != SAI_STATUS_SUCCESS)
+        {
+            return get_serdes_status;
+        }
+        return orig_port_api.get_port_serdes_attribute(port_serdes_id, attr_count, attr_list);
+    }
+
+    static sai_status_t stub_create_port_serdes(
+        sai_object_id_t *port_serdes_id,
+        sai_object_id_t switch_id,
+        uint32_t attr_count,
+        const sai_attribute_t *attr_list)
+    {
+        create_serdes_calls++;
+        return orig_port_api.create_port_serdes(port_serdes_id, switch_id, attr_count, attr_list);
+    }
+}
+
+struct PortsOrchWarmSerdesReplayTest : public PortsOrchTest
+{
+    void setupReadyPortWithSerdes(const std::string &idriver_val = "0x6,0x6,0x6,0x6")
+    {
+        auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+        for (const auto &cit : ports)
+        {
+            portTable.set(cit.first, cit.second);
+        }
+        portTable.set("PortConfigDone", { { "count", std::to_string(ports.size()) } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        auto consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> kfvInit = {{
+            "Ethernet0",
+            SET_COMMAND, {
+                { "speed",        "100000"    },
+                { "fec",          "rs"        },
+                { "mtu",          "9100"      },
+                { "admin_status", "up"        },
+                { "idriver",      idriver_val }
+            }
+        }};
+        consumer->addToSync(kfvInit);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        ASSERT_TRUE(p.m_admin_state_up);
+
+        Table statePortTable(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        statePortTable.hset("Ethernet0", "host_tx_ready", "true");
+        gPortsOrch->m_cmisModuleAsicSyncSupported = false;
+    }
+};
+
+TEST_F(PortsOrchWarmSerdesReplayTest, UnchangedSerdesSkipsAdminBounce)
+{
+    setupReadyPortWithSerdes("0x6,0x6,0x6,0x6");
+
+    gPortsOrch->m_isWarmRestoreStage = true;
+    auto consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+    std::deque<KeyOpFieldsValuesTuple> kfvReplay = {{
+        "Ethernet0",
+        SET_COMMAND, {
+            { "speed",        "100000"          },
+            { "fec",          "rs"              },
+            { "mtu",          "9100"            },
+            { "admin_status", "up"              },
+            { "idriver",      "0x6,0x6,0x6,0x6" }
+        }
+    }};
+    consumer->addToSync(kfvReplay);
+
+    _hook_sai_port_api();
+    warm_serdes_ut::orig_port_api = *sai_port_api;
+    warm_serdes_ut::get_serdes_status = SAI_STATUS_SUCCESS;
+    warm_serdes_ut::create_serdes_calls = 0;
+    sai_port_api->get_port_serdes_attribute = warm_serdes_ut::stub_get_port_serdes_attribute;
+    sai_port_api->create_port_serdes = warm_serdes_ut::stub_create_port_serdes;
+
+    uint32_t down_before = _sai_set_admin_state_down_count;
+    uint32_t up_before = _sai_set_admin_state_up_count;
+
+    static_cast<Orch*>(gPortsOrch)->doTask();
+
+    *sai_port_api = warm_serdes_ut::orig_port_api;
+    _unhook_sai_port_api();
+
+    Port p;
+    ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+    EXPECT_TRUE(p.m_admin_state_up);
+    EXPECT_EQ(_sai_set_admin_state_down_count, down_before);
+    EXPECT_EQ(_sai_set_admin_state_up_count, up_before);
+    EXPECT_EQ(warm_serdes_ut::create_serdes_calls, 1u);
+
+    Table statePortTable(m_state_db.get(), STATE_PORT_TABLE_NAME);
+    std::string hostTxReady;
+    ASSERT_TRUE(statePortTable.hget("Ethernet0", "host_tx_ready", hostTxReady));
+    EXPECT_EQ(hostTxReady, "true");
+}
+
+TEST_F(PortsOrchWarmSerdesReplayTest, ChangedSerdesStillBouncesAdminStatus)
+{
+    setupReadyPortWithSerdes("0x6,0x6,0x6,0x6");
+
+    gPortsOrch->m_isWarmRestoreStage = true;
+    auto consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+    std::deque<KeyOpFieldsValuesTuple> kfvReplay = {{
+        "Ethernet0",
+        SET_COMMAND, {
+            { "admin_status", "up"              },
+            { "idriver",      "0x7,0x7,0x7,0x7" }
+        }
+    }};
+    consumer->addToSync(kfvReplay);
+
+    _hook_sai_port_api();
+    uint32_t down_before = _sai_set_admin_state_down_count;
+    uint32_t up_before = _sai_set_admin_state_up_count;
+
+    static_cast<Orch*>(gPortsOrch)->doTask();
+
+    _unhook_sai_port_api();
+
+    Port p;
+    ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+    EXPECT_TRUE(p.m_admin_state_up);
+    EXPECT_EQ(_sai_set_admin_state_down_count, down_before + 1);
+    EXPECT_EQ(_sai_set_admin_state_up_count, up_before + 1);
+    std::vector<uint32_t> expected = { 0x7, 0x7, 0x7, 0x7 };
+    EXPECT_EQ(boost::get<std::vector<uint32_t>>(p.m_serdes_attrs.at(SAI_PORT_SERDES_ATTR_IDRIVER)), expected);
+}
+
+TEST_F(PortsOrchWarmSerdesReplayTest, UnreadableSerdesFailsClosedAndBounces)
+{
+    setupReadyPortWithSerdes("0x6,0x6,0x6,0x6");
+
+    gPortsOrch->m_isWarmRestoreStage = true;
+    auto consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+    std::deque<KeyOpFieldsValuesTuple> kfvReplay = {{
+        "Ethernet0",
+        SET_COMMAND, {
+            { "admin_status", "up"              },
+            { "idriver",      "0x6,0x6,0x6,0x6" }
+        }
+    }};
+    consumer->addToSync(kfvReplay);
+
+    _hook_sai_port_api();
+    warm_serdes_ut::orig_port_api = *sai_port_api;
+    warm_serdes_ut::get_serdes_status = SAI_STATUS_NOT_SUPPORTED;
+    sai_port_api->get_port_serdes_attribute = warm_serdes_ut::stub_get_port_serdes_attribute;
+
+    uint32_t down_before = _sai_set_admin_state_down_count;
+    uint32_t up_before = _sai_set_admin_state_up_count;
+
+    static_cast<Orch*>(gPortsOrch)->doTask();
+
+    *sai_port_api = warm_serdes_ut::orig_port_api;
+    _unhook_sai_port_api();
+
+    EXPECT_EQ(_sai_set_admin_state_down_count, down_before + 1);
+    EXPECT_EQ(_sai_set_admin_state_up_count, up_before + 1);
+}
+
+TEST_F(PortsOrchWarmSerdesReplayTest, AdminDownIntentStillBringsPortDown)
+{
+    setupReadyPortWithSerdes("0x6,0x6,0x6,0x6");
+
+    gPortsOrch->m_isWarmRestoreStage = true;
+    auto consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+    std::deque<KeyOpFieldsValuesTuple> kfvReplay = {{
+        "Ethernet0",
+        SET_COMMAND, {
+            { "admin_status", "down"            },
+            { "idriver",      "0x6,0x6,0x6,0x6" }
+        }
+    }};
+    consumer->addToSync(kfvReplay);
+
+    _hook_sai_port_api();
+    uint32_t down_before = _sai_set_admin_state_down_count;
+    uint32_t up_before = _sai_set_admin_state_up_count;
+
+    static_cast<Orch*>(gPortsOrch)->doTask();
+
+    _unhook_sai_port_api();
+
+    Port p;
+    ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+    EXPECT_FALSE(p.m_admin_state_up);
+    EXPECT_EQ(_sai_set_admin_state_down_count, down_before + 1);
+    EXPECT_EQ(_sai_set_admin_state_up_count, up_before);
+
+    Table statePortTable(m_state_db.get(), STATE_PORT_TABLE_NAME);
+    std::string hostTxReady;
+    ASSERT_TRUE(statePortTable.hget("Ethernet0", "host_tx_ready", hostTxReady));
+    EXPECT_EQ(hostTxReady, "false");
+}
+
 }
