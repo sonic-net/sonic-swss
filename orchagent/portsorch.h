@@ -423,6 +423,16 @@ private:
 
     bool m_cmisModuleAsicSyncSupported = false;
 
+    // SI settings sync: xcvrd publishes si_settings_notification; orchagent gates admin bring-up on it.
+    bool m_xcvrdSiSyncExpected = true;   // false when the platform skips xcvrd (skip_xcvrd)
+    bool isXcvrdExpectedToRun();
+    struct PortAdminSiGate
+    {
+        bool si_notified = false;        // NOTIFIED/UNAVAIL received (DEFAULT clears it)
+        bool admin_up_deferred = false;  // a config admin-up held pending SI settings
+    };
+    std::map<std::string, PortAdminSiGate> m_portAdminSiGate;
+
     void doTask() override;
     void onWarmBootEnd() override;
     void doTask(Consumer &consumer);

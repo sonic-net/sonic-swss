@@ -152,6 +152,10 @@ void MockOrchTest::SetUp()
     global_orch_list.insert((Orch **)&gIntfsOrch);
 
     gPortsOrch = new PortsOrch(m_app_db.get(), m_state_db.get(), ports_tables, m_chassis_app_db.get());
+    // These mock tests don't model the xcvrd SI-settings sync, so disable the admin-state gate;
+    // without a pmon_daemon_control.json present it would otherwise default on and defer admin-up.
+    // SI-gate behavior is covered by its own tests that re-enable it.
+    gPortsOrch->m_xcvrdSiSyncExpected = false;
     gDirectory.set(gPortsOrch);
     ut_orch_list.push_back((Orch **)&gPortsOrch);
     global_orch_list.insert((Orch **)&gPortsOrch);

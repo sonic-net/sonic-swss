@@ -115,3 +115,9 @@
 #define PORT_CORE_ID               "core_id"
 #define PORT_CORE_PORT_ID          "core_port_id"
 #define PORT_NUM_VOQ               "num_voq"
+
+// SI settings sync: counterless APPL_DB field xcvrd publishes and orchagent gates admin-up on.
+#define PORT_SI_SYNC_SETTINGS      "si_settings_notification"
+#define PORT_SI_SETTINGS_NOTIFIED  "SI_SETTINGS_NOTIFIED"   // SI settings published; apply serdes then admin-up
+#define PORT_SI_SETTINGS_UNAVAIL   "SI_SETTINGS_UNAVAIL"    // no SI settings; admin-up on default serdes
+#define PORT_SI_SETTINGS_DEFAULT   "SI_SETTINGS_DEFAULT"    // transceiver removed/reset; re-arm the gate

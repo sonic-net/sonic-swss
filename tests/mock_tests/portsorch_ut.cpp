@@ -784,6 +784,10 @@ namespace portsorch_test
         void createPortsOrch()
         {
             gPortsOrch = new PortsOrch(m_app_db.get(), m_state_db.get(), m_ports_tables, m_chassis_app_db.get());
+            // These tests don't model the xcvrd SI-settings sync; without a pmon_daemon_control.json
+            // present the admin-state gate would default on and defer admin-up. Disable it here
+            // (SI-gate behavior is covered by its own tests).
+            gPortsOrch->m_xcvrdSiSyncExpected = false;
         }
 
         virtual void SetUp() override
