@@ -772,8 +772,7 @@ bool MirrorOrch::getNeighborInfo(const string& name, MirrorEntry& session)
                     session.neighborInfo.port.m_vlan_info.vlan_id);
 
             if (session.neighborInfo.port.m_vlan_info.vlan_oid == session.waitingFdbVlan &&
-                session.neighborInfo.mac == session.waitingFdbMac &&
-                session.neighborInfo.portId == SAI_NULL_OBJECT_ID)
+                session.neighborInfo.mac == session.waitingFdbMac)
             {
                 return false;
             }
@@ -1151,14 +1150,11 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
         create_mirror_session(&session.sessionId, gSwitchId, (uint32_t)attrs.size(), attrs.data());
     if (status != SAI_STATUS_SUCCESS)
     {
-        SWSS_LOG_ERROR("Failed to activate mirroring session %s", name.c_str());
+        SWSS_LOG_ERROR("Failed to activate mirroring session %s: %d", name.c_str(), status);
         session.status = false;
-
-        task_process_status handle_status =  handleSaiCreateStatus(SAI_API_MIRROR, status);
-        if (handle_status != task_success)
-        {
-            return parseHandleSaiStatusFailure(handle_status);
-        }
+        session.sessionId = SAI_NULL_OBJECT_ID;
+        handleSaiCreateStatus(SAI_API_MIRROR, status);
+        return false;
     }
 
     session.status = true;
@@ -1179,7 +1175,6 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
     {
         session.programmedDestination = session.resolvedDestination();
     }
-    session.waitingFdbVlan = SAI_NULL_OBJECT_ID;
     setSessionState(name, session);
 
     MirrorSessionUpdate update = { name, true };
@@ -1495,6 +1490,7 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
     }
     if (current)
     {
+        // Only admin_state can change in place; toggling it allows a previously rejected binding to be retried.
         if (binding.session != current->session || binding.rate != current->rate ||
             binding.truncate != current->truncate)
         {
@@ -1527,6 +1523,7 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
     auto session = m_syncdMirrors.find(binding.session);
     if (session != m_syncdMirrors.end())
     {
+        // Binding to the old export would prevent its queued DEL from completing.
         if (hasQueuedReplacement(CFG_MIRROR_SESSION_TABLE_NAME, binding.session))
         {
             return task_need_retry;
@@ -2119,9 +2116,6 @@ void MirrorOrch::updateNeighbor(const NeighborUpdate& update)
 }
 
 // The function is called when SUBJECT_TYPE_FDB_CHANGE is received.
-// This function will handle the case when new FDB entry is learned/added in the VLAN,
-// or when the old FDB entry gets removed. Only when the neighbor is VLAN will the case
-// be handled.
 void MirrorOrch::updateFdb(const FdbUpdate& update)
 {
     SWSS_LOG_ENTER();
@@ -2130,6 +2124,13 @@ void MirrorOrch::updateFdb(const FdbUpdate& update)
     {
         const auto& name = it->first;
         auto& session = it->second;
+
+        // The FDB entry can be relearned while the route is using a different next hop.
+        if (update.add && update.entry.bv_id == session.waitingFdbVlan &&
+            update.entry.mac == session.waitingFdbMac)
+        {
+            session.waitingFdbVlan = SAI_NULL_OBJECT_ID;
+        }
 
         // Check the following three conditions:
         // 1) mirror session is pointing to a VLAN
