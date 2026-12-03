@@ -574,7 +574,7 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
     return task_process_status::task_success;
 }
 
-task_process_status MirrorOrch::deleteEntry(const string& name, bool replacingForNewBinding)
+task_process_status MirrorOrch::deleteEntry(const string& name)
 {
     SWSS_LOG_ENTER();
 
@@ -588,7 +588,7 @@ task_process_status MirrorOrch::deleteEntry(const string& name, bool replacingFo
 
     auto& session = sessionIter->second;
 
-    if (hasSampleBindingForSession(name, !replacingForNewBinding))
+    if (hasSampleBindingForSession(name))
     {
         return task_need_retry;
     }
@@ -605,7 +605,8 @@ task_process_status MirrorOrch::deleteEntry(const string& name, bool replacingFo
         if (!deactivateSession(name, session))
         {
             SWSS_LOG_ERROR("Failed to remove mirror session %s", name.c_str());
-            return task_process_status::task_failed;
+            // Keep the configuration DEL until the pending hardware withdrawal finishes.
+            return m_pendingExportDeactivations.count(name) ? task_need_retry : task_failed;
         }
     }
 
@@ -1326,7 +1327,7 @@ bool MirrorOrch::updateSessionDstMac(const string& name, MirrorEntry& session)
 }
 
 
-bool MirrorOrch::hasSampleBindingForSession(const string& name, bool includeConfig)
+bool MirrorOrch::hasSampleBindingForSession(const string& name)
 {
     for (const auto& binding : m_sampleBindings)
     {
@@ -1335,42 +1336,22 @@ bool MirrorOrch::hasSampleBindingForSession(const string& name, bool includeConf
             return true;
         }
     }
-    return includeConfig && hasConfiguredSampleBinding(name);
+    return hasConfiguredSampleBinding(name);
 }
 
-bool MirrorOrch::hasConfiguredSampleBinding(const string& name, bool onlyNew)
+bool MirrorOrch::hasConfiguredSampleBinding(const string& name)
 {
     vector<string> keys;
     m_sampleConfigTable.getKeys(keys);
     string referenced;
     for (const auto& key : keys)
     {
-        if (!m_sampleConfigTable.hget(key, "mirror_session", referenced) || referenced != name)
-        {
-            continue;
-        }
-        if (!onlyNew)
-        {
-            return true;
-        }
-        const auto binding = m_sampleBindings.find(key);
-        if (binding == m_sampleBindings.end() || binding->second.deleting ||
-            hasQueuedReplacement(PORT_MIRROR_SAMPLE_TABLE, key))
+        if (m_sampleConfigTable.hget(key, "mirror_session", referenced) && referenced == name)
         {
             return true;
         }
     }
     return false;
-}
-
-bool MirrorOrch::hasQueuedReplacement(const string& table, const string& key)
-{
-    auto* consumer = static_cast<Consumer*>(getExecutor(table));
-    if (consumer->getConsumerTable()->hasData())
-    {
-        consumer->refillToSync();
-    }
-    return consumer->m_toSync.count(key) > 1;
 }
 
 MirrorOrch::SamplingMode MirrorOrch::configuredSamplingMode() const
@@ -1520,18 +1501,11 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
     binding.port = key.substr(0, separator);
     binding.ingress = direction == "rx";
 
-    auto session = m_syncdMirrors.find(binding.session);
-    if (session != m_syncdMirrors.end())
+    // A binding may arrive before its export; activating the export will reconcile it.
+    const auto session = m_syncdMirrors.find(binding.session);
+    if (session != m_syncdMirrors.end() && !session->second.isSampleExport())
     {
-        // Binding to the old export would prevent its queued DEL from completing.
-        if (hasQueuedReplacement(CFG_MIRROR_SESSION_TABLE_NAME, binding.session))
-        {
-            return task_need_retry;
-        }
-        if (!session->second.isSampleExport())
-        {
-            return task_invalid_entry;
-        }
+        return task_invalid_entry;
     }
     Port port;
     if (m_portsOrch->getPort(binding.port, port) && port.m_type != Port::PHY && port.m_type != Port::LAG)
@@ -2365,26 +2339,17 @@ void MirrorOrch::doTask(Consumer& consumer)
         }
         else if (op == DEL_COMMAND)
         {
-            const bool replacingForNewBinding = consumer.m_toSync.count(key) > 1 &&
-                                                hasConfiguredSampleBinding(key, true);
-            task_status = deleteEntry(key, replacingForNewBinding);
-            if (task_status == task_need_retry ||
-                (task_status == task_failed &&
-                 (replacingForNewBinding || m_pendingExportDeactivations.count(key))))
-            {
-                it = consumer.m_toSync.upper_bound(key);
-                continue;
-            }
+            task_status = deleteEntry(key);
         }
         else
         {
             SWSS_LOG_ERROR("Unknown operation type %s", op.c_str());
         }
 
-        // Specifically retry the task when asked
         if (task_status == task_process_status::task_need_retry)
         {
-            it++;
+            // A queued SET for this session must wait for its DEL to finish.
+            it = consumer.m_toSync.upper_bound(key);
         }
         else
         {

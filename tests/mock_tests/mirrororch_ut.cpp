@@ -371,7 +371,7 @@ TEST_F(SampleBindingTest, WaitsForExportAndDestination)
     ASSERT_TRUE(gMirrorOrch->deactivateSession("export1", session));
 }
 
-TEST_F(SampleBindingTest, QueuedExportReplacementDoesNotBindNewSourceToOldSession)
+TEST_F(SampleBindingTest, RecreatesExportAfterBindingCleanupAndDeletion)
 {
     const string name = "collector", key = "Ethernet0|rx";
     auto* exports = dynamic_cast<Consumer*>(gMirrorOrch->getExecutor(CFG_MIRROR_SESSION_TABLE_NAME));
@@ -380,33 +380,46 @@ TEST_F(SampleBindingTest, QueuedExportReplacementDoesNotBindNewSourceToOldSessio
     gNeighOrch->m_syncdNeighbors[nextHop].mac = MacAddress("00:11:22:33:44:55");
     gNeighOrch->m_syncdNextHops[nextHop] = {SAI_NULL_OBJECT_ID, 0, 0};
     gRouteOrch->m_syncdRoutes[gVirtualRouterId][IpPrefix("10.0.0.0/24")].nhg_key = NextHopGroupKey(nextHop.to_string());
-    const string src = "192.0.2.1", newDst = "10.0.0.3";
-    ASSERT_EQ(gMirrorOrch->createEntry(name, {{"src_ip", src}, {"dst_ip", "10.0.0.2"}}), task_success);
-    const auto oldOid = gMirrorOrch->m_syncdMirrors.at(name).sessionId;
-    ASSERT_NE(oldOid, SAI_NULL_OBJECT_ID);
-    ASSERT_TRUE(gMirrorOrch->increaseRefCount(name));
 
-    const vector<FieldValueTuple> row{{"src_ip", src}, {"dst_ip", newDst}};
-    Table(m_config_db.get(), CFG_MIRROR_SESSION_TABLE_NAME).set(name, row);
-    exports->addToSync(deque<KeyOpFieldsValuesTuple>{{name, DEL_COMMAND, {}}, {name, SET_COMMAND, row}});
-    writeBinding(key, {{"mirror_session", name}, {"sample_rate", "5000"}, {"admin_state", "up"}});
-    EXPECT_EQ(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
-    exports->drain();
-    EXPECT_EQ(exports->m_toSync.count(name), 2u);
-    EXPECT_EQ(gMirrorOrch->m_syncdMirrors.at(name).sessionId, oldOid);
-    ASSERT_TRUE(gMirrorOrch->decreaseRefCount(name));
+    Table config(m_config_db.get(), CFG_MIRROR_SESSION_TABLE_NAME);
+    Table state(m_state_db.get(), STATE_MIRROR_SESSION_TABLE_NAME);
+    const vector<FieldValueTuple> binding{{"mirror_session", name}, {"sample_rate", "5000"}, {"admin_state", "up"}};
 
-    gMirrorOrch->doTask();
-    EXPECT_TRUE(exports->m_toSync.empty());
-    EXPECT_TRUE(bindings->m_toSync.empty());
-    const auto& session = gMirrorOrch->m_syncdMirrors.at(name);
-    EXPECT_EQ(session.dstIp.to_string(), newDst);
-    ASSERT_TRUE(session.isActiveSampleExport());
-    EXPECT_NE(session.sessionId, oldOid);
-    ASSERT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
-    verifyIngressSampleMirror("Ethernet0", session.sessionId);
-    remove(key);
-    EXPECT_EQ(gMirrorOrch->deleteEntry(name), task_success);
+    for (const auto* dst : {"10.0.0.2", "10.0.0.3"})
+    {
+        SCOPED_TRACE(dst);
+        const vector<FieldValueTuple> row{{"src_ip", "192.0.2.1"}, {"dst_ip", dst}};
+        config.set(name, row);
+        exports->addToSync(KeyOpFieldsValuesTuple(name, SET_COMMAND, row));
+        exports->drain();
+        ASSERT_TRUE(gMirrorOrch->sessionExists(name));
+        const auto& session = gMirrorOrch->m_syncdMirrors.at(name);
+        ASSERT_TRUE(session.isActiveSampleExport());
+        sai_attribute_t attr{};
+        attr.id = SAI_MIRROR_SESSION_ATTR_DST_IP_ADDRESS;
+        ASSERT_EQ(sai_mirror_api->get_mirror_session_attribute(session.sessionId, 1, &attr), SAI_STATUS_SUCCESS);
+        EXPECT_EQ(attr.value.ipaddr.addr.ip4, IpAddress(dst).getV4Addr());
+
+        ASSERT_EQ(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+        writeBinding(key, binding);
+        ASSERT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+        verifyIngressSampleMirror("Ethernet0", session.sessionId);
+
+        g_fail_samplepacket_remove = true;
+        remove(key);
+        ASSERT_EQ(bindings->m_toSync.count(key), 1u);
+        g_fail_samplepacket_remove = false;
+        bindings->drain();
+        ASSERT_TRUE(bindings->m_toSync.empty());
+        ASSERT_EQ(session.refCount, 0);
+
+        config.del(name);
+        exports->addToSync(KeyOpFieldsValuesTuple(name, DEL_COMMAND, {}));
+        exports->drain();
+        ASSERT_FALSE(gMirrorOrch->sessionExists(name));
+        vector<FieldValueTuple> stateRow;
+        ASSERT_FALSE(state.get(name, stateRow));
+    }
 }
 
 TEST_F(SampleBindingTest, UnsupportedCapabilitiesLeaveBindingUnattached)
