@@ -46,7 +46,7 @@ void dump_db_item(KeyOpFieldsValuesTuple &db_item)
 
 void write_to_state_db(shared_ptr<vector<KeyOpFieldsValuesTuple>> db_items_ptr)
 {
-    DBConnector db("STATE_DB", 0);
+    DBConnector db("STATE_DB", 0, false, "", true);
     auto &db_items = *db_items_ptr;
     for (auto &db_item : db_items)
     {
@@ -96,7 +96,7 @@ int main(int argc, char **argv)
     string asic_table_file = "";
     string peripherial_table_file = "";
     string zero_profile_file = "";
-    Logger::linkToDbNative("buffermgrd");
+    Logger::linkToDbNative("buffermgrd", "NOTICE", true);
     SWSS_LOG_ENTER();
 
     SWSS_LOG_NOTICE("--- Starting buffermgrd ---");
@@ -129,44 +129,34 @@ int main(int argc, char **argv)
     try
     {
         std::vector<Orch *> cfgOrchList;
-        bool dynamicMode = false;
-        shared_ptr<vector<KeyOpFieldsValuesTuple>> asic_table_ptr = nullptr;
+        auto asic_table_ptr = asic_table_file.empty() ? nullptr : load_json(asic_table_file);
+        const bool dynamicMode = asic_table_ptr != nullptr;
         shared_ptr<vector<KeyOpFieldsValuesTuple>> peripherial_table_ptr = nullptr;
         shared_ptr<vector<KeyOpFieldsValuesTuple>> zero_profiles_ptr = nullptr;
 
-        DBConnector cfgDb("CONFIG_DB", 0);
-        DBConnector stateDb("STATE_DB", 0);
-        DBConnector applDb("APPL_DB", 0);
-
-        if (!asic_table_file.empty())
-        {
-            // Load the json file containing the SWITCH_TABLE
-            asic_table_ptr = load_json(asic_table_file);
-            if (nullptr != asic_table_ptr)
-            {
-                write_to_state_db(asic_table_ptr);
-
-                if (!peripherial_table_file.empty())
-                {
-                    //Load the json file containing the PERIPHERIAL_TABLE
-                    peripherial_table_ptr = load_json(peripherial_table_file);
-                    if (nullptr != peripherial_table_ptr)
-                        write_to_state_db(peripherial_table_ptr);
-                }
-
-                if (!zero_profile_file.empty())
-                {
-                    //Load the json file containing the zero profiles
-                    zero_profiles_ptr = load_json(zero_profile_file);
-                }
-
-                dynamicMode = true;
-            }
-        }
+        DBConnector cfgDb("CONFIG_DB", 0, false, "", !dynamicMode && !pg_lookup_file.empty());
+        DBConnector stateDb("STATE_DB", 0, false, "", true);
+        DBConnector applDb("APPL_DB", 0, false, "", true);
 
         if (dynamicMode)
         {
-            WarmStart::initialize("buffermgrd", "swss");
+            write_to_state_db(asic_table_ptr);
+
+            if (!peripherial_table_file.empty())
+            {
+                //Load the json file containing the PERIPHERIAL_TABLE
+                peripherial_table_ptr = load_json(peripherial_table_file);
+                if (nullptr != peripherial_table_ptr)
+                    write_to_state_db(peripherial_table_ptr);
+            }
+
+            if (!zero_profile_file.empty())
+            {
+                //Load the json file containing the zero profiles
+                zero_profiles_ptr = load_json(zero_profile_file);
+            }
+
+            WarmStart::initialize("buffermgrd", "swss", 0, false, true);
             WarmStart::checkWarmStart("buffermgrd", "swss");
 
             DBConnector applStateDb("APPL_STATE_DB", 0);
