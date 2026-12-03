@@ -1660,7 +1660,8 @@ sai_status_t MirrorOrch::createSamplePacket(const string& name, SampleBinding& b
     {
         return SAI_STATUS_SUCCESS;
     }
-    // An HWSFLOW binding carries no rate or truncation; the SamplePacket takes the session values.
+    // HWSFLOW samples and truncates at the mirror session. The port bind still needs a SamplePacket,
+    // so it carries the session rate and truncate size and the two objects never hold different values.
     bool hwsflow = session.type == MIRROR_SESSION_HWSFLOW;
     uint32_t rate = hwsflow ? session.sampleRate : binding.rate;
     uint32_t truncate = binding.truncate;
@@ -1937,15 +1938,37 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
     binding.lagMemberLogged = false;
 
     const bool lagBind = bindsLagObject(binding, session->second);
-    if ((!lagBind && isSampledLag(binding, session->second)) ||
-        (!lagBind && binding.ingress && !m_switchOrch->isPortIngressSampleMirrorSupported()) ||
-        (!lagBind && !binding.ingress && !m_switchOrch->isPortEgressSampleMirrorSupported()) ||
-        (binding.truncate && !m_switchOrch->isSamplepacketTruncationSupported()) ||
-        (session->second.type == MIRROR_SESSION_HWSFLOW ? (binding.rate || binding.truncate) : !binding.rate))
+    const char *reason = nullptr;
+    if (!lagBind && isSampledLag(binding, session->second))
+    {
+        reason = binding.ingress ? "the SAI does not support ingress sample mirroring on a PortChannel" :
+                                   "the SAI does not support egress sample mirroring on a PortChannel";
+    }
+    else if (!lagBind && binding.ingress && !m_switchOrch->isPortIngressSampleMirrorSupported())
+    {
+        reason = "the SAI does not support ingress sample mirroring on a port";
+    }
+    else if (!lagBind && !binding.ingress && !m_switchOrch->isPortEgressSampleMirrorSupported())
+    {
+        reason = "the SAI does not support egress sample mirroring on a port";
+    }
+    else if (binding.truncate && !m_switchOrch->isSamplepacketTruncationSupported())
+    {
+        reason = "the SAI does not support SamplePacket truncation";
+    }
+    else if (session->second.type == MIRROR_SESSION_HWSFLOW && (binding.rate || binding.truncate))
+    {
+        reason = "sample_rate and truncate_size come from the HWSFLOW session";
+    }
+    else if (session->second.type != MIRROR_SESSION_HWSFLOW && !binding.rate)
+    {
+        reason = "sample_rate is not set";
+    }
+    if (reason)
     {
         if (!binding.unsupportedLogged)
         {
-            SWSS_LOG_ERROR("Unsupported sampling capability for binding %s", key.c_str());
+            SWSS_LOG_ERROR("Sampled binding %s is not programmed: %s", key.c_str(), reason);
         }
         binding.unsupportedLogged = true;
         return true;
