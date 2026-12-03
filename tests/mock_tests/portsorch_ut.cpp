@@ -1833,6 +1833,72 @@ namespace portsorch_test
         cleanupPorts(gPortsOrch);
     }
 
+    class WarmSerdesReplay : public PortsOrchTest, public testing::WithParamInterface<string> {};
+
+    TEST_P(WarmSerdesReplay, RestoresProfileAndPreservesRealTransitions)
+    {
+        const auto &scenario = GetParam();
+        const string alias = "Ethernet0", tuning = "0x6,0x6,0x6,0x6";
+        Table ports(m_app_db.get(), APP_PORT_TABLE_NAME);
+        for (const auto &kv : defaultPortList)
+            ports.set(kv.first, kv.second);
+        ports.set("PortConfigDone", {{"count", to_string(defaultPortList.size())}});
+        ports.set(alias, {{"admin_status", "up"}, {"idriver", tuning}});
+        gPortsOrch->addExistingData(&ports);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort(alias, p));
+        const auto id = gPortsOrch->getPortSerdesIdFromPortId(p.m_port_id);
+        ASSERT_NE(id, SAI_NULL_OBJECT_ID);
+
+        Table state(m_state_db.get(), STATE_PORT_TABLE_NAME), asic(m_asic_db.get(), "ASIC_STATE");
+        const auto key = "SAI_OBJECT_TYPE_PORT_SERDES:" + sai_serialize_object_id(id);
+        if (scenario != "MissingProfile")
+            asic.set(key, {{"SAI_PORT_SERDES_ATTR_PORT_ID", sai_serialize_object_id(p.m_port_id)},
+                           {"SAI_PORT_SERDES_ATTR_IDRIVER", scenario == "StaleProfile" ? "4:9,9,9,9" : "4:6,6,6,6"}});
+        if (scenario == "RemovedTap")
+            asic.hset(key, "SAI_PORT_SERDES_ATTR_TX_FIR_MAIN", "4:8,8,8,8");
+        state.hset(alias, "host_tx_ready", scenario == "HostNotReady" ? "false" : "true");
+        Table(m_state_db.get(), "TRANSCEIVER_STATUS_SW").hset(alias, "cmis_state", scenario == "NewModule" ? "INSERTED" : "READY");
+        string lanes;
+        ASSERT_TRUE(ports.hget(alias, "lanes", lanes));
+        const auto &admin = scenario == "AdminDown" ? "down" : "up";
+        vector<FieldValueTuple> replay = {{"admin_status", admin}, {"lanes", scenario == "Remapped" ? "100,101,102,103" : lanes},
+                                          {"idriver", scenario == "Retune" ? "0x6,0x6,0x6,0x7" : tuning}};
+        auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+        consumer->addToSync(KeyOpFieldsValuesTuple{alias, SET_COMMAND, replay});
+        gPortsOrch->m_cmisModuleAsicSyncSupported = false;
+        gPortsOrch->m_isWarmRestoreStage = scenario != "Runtime";
+        auto &systemWarm = WarmStart::getInstance().m_systemWarmRebootEnabled;
+        const bool saved = systemWarm;
+        systemWarm = scenario == "SystemReboot";
+        _reset_serdes_test_state();
+        _hook_sai_port_api();
+        if (scenario == "Unreadable")
+            sai_port_api->get_port_serdes_attribute = [](sai_object_id_t, uint32_t, sai_attribute_t *) { return sai_status_t(SAI_STATUS_NOT_SUPPORTED); };
+        if (scenario == "ApplyFails")
+            _sai_create_port_serdes_fail_for_port_id = p.m_port_id;
+        const auto downs = _sai_set_admin_state_down_count, ups = _sai_set_admin_state_up_count;
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        _unhook_sai_port_api();
+        systemWarm = saved;
+
+        const bool keep = scenario == "Unchanged" || scenario == "SystemReboot" || scenario == "ApplyFails";
+        EXPECT_EQ(_sai_set_admin_state_down_count - downs, keep ? 0u : 1u);
+        EXPECT_EQ(_sai_set_admin_state_up_count - ups, keep || scenario == "AdminDown" ? 0u : 1u);
+        EXPECT_EQ(_sai_create_port_serdes_calls.size(), 1u);
+        string ready;
+        ASSERT_TRUE(state.hget(alias, "host_tx_ready", ready));
+        EXPECT_EQ(ready, scenario == "ApplyFails" || scenario == "AdminDown" ? "false" : "true");
+        EXPECT_EQ(consumer->m_toSync.empty(), scenario != "ApplyFails");
+        _reset_serdes_test_state();
+    }
+
+    INSTANTIATE_TEST_SUITE_P(Port, WarmSerdesReplay, testing::Values(
+        "Unchanged", "Retune", "AdminDown", "Unreadable", "HostNotReady", "Remapped",
+        "NewModule", "MissingProfile", "StaleProfile", "RemovedTap", "ApplyFails", "SystemReboot", "Runtime"),
+        [](const testing::TestParamInfo<string> &info) { return info.param; });
+
     /**
      * Test that verifies admin-disable then admin-enable during setPortSerdesAttribute()
      */

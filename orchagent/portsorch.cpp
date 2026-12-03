@@ -4633,7 +4633,8 @@ bool PortsOrch::programSerdes(
     Port &port,
     sai_object_id_t port_id,
     sai_object_id_t switch_id,
-    PortSerdesAttrMap_t &serdes_attr)
+    PortSerdesAttrMap_t &serdes_attr,
+    bool keepReady)
 {
     if (port.m_role == Port::Role::Rec || port.m_role == Port::Role::Inb)
     {
@@ -4665,7 +4666,7 @@ bool PortsOrch::programSerdes(
         return false;
     }
 
-    if (port.m_admin_state_up)
+    if (port.m_admin_state_up && !keepReady)
     {
         /* Bring port down before applying serdes attribute */
         if (!setPortAdminStatus(port, false))
@@ -4689,6 +4690,10 @@ bool PortsOrch::programSerdes(
     {
         SWSS_LOG_ERROR("Failed to set %s serdes tunings for port %s",
                       serdes_type_name, port.m_alias.c_str());
+        if (keepReady)
+        {
+            setHostTxReady(port, "false");
+        }
         return false;
     }
 }
@@ -5601,7 +5606,8 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     }
                     else
                     {
-                        if (!programSerdes(p, p.m_port_id, gSwitchId, serdes_attr))
+                        const bool keepReady = isUnchangedWarmSerdesReplay(p, pCfg, serdes_attr);
+                        if (!programSerdes(p, p.m_port_id, gSwitchId, serdes_attr, keepReady))
                         {
                             it++;
                             continue;
@@ -10505,6 +10511,55 @@ bool PortsOrch::removeAclTableGroup(const Port &p)
             }
         }
         gCrmOrch->decCrmAclUsedCounter(CrmResourceType::CRM_ACL_GROUP, SAI_ACL_STAGE_EGRESS, bind_type, p.m_egress_acl_table_group_id);
+    }
+    return true;
+}
+
+// The replay describes the port to syncd's temporary view. Only its temporary
+// admin-down would reach the running CMIS manager as a real loss of readiness.
+bool PortsOrch::isUnchangedWarmSerdesReplay(const Port &p, const PortConfig &cfg, const PortSerdesAttrMap_t &profile)
+{
+    if (!m_isWarmRestoreStage || m_cmisModuleAsicSyncSupported ||
+        !p.m_admin_state_up || !cfg.admin_status.is_set || !cfg.admin_status.value || !cfg.lanes.is_set)
+        return false;
+
+    const auto lanes = m_portListLaneMap.find(cfg.lanes.value);
+    const auto serdes = m_portIdToSerdesId.find(p.m_port_id);
+    string ready;
+    sai_port_oper_status_t oper;
+    if (lanes == m_portListLaneMap.end() || lanes->second != p.m_port_id || serdes == m_portIdToSerdesId.end() ||
+        !m_portStateTable.hget(p.m_alias, "host_tx_ready", ready) || ready != "true" ||
+        !Table(m_state_db.get(), "TRANSCEIVER_STATUS_SW").hget(p.m_alias, "cmis_state", ready) || ready != "READY" ||
+        !getPortOperStatus(p, oper) || oper != SAI_PORT_OPER_STATUS_UP)
+        return false;
+
+    // The committed object includes the parent and the entire old profile.
+    // A subset of matching taps is not proof: the replay replaces the object.
+    DBConnector asicDb("ASIC_DB", 0);
+    vector<FieldValueTuple> fields;
+    if (!Table(&asicDb, "ASIC_STATE").get("SAI_OBJECT_TYPE_PORT_SERDES:" + sai_serialize_object_id(serdes->second), fields) ||
+        fields.size() != profile.size() + 1)
+        return false;
+    const TableMap applied(fields.begin(), fields.end());
+    const auto parent = applied.find("SAI_PORT_SERDES_ATTR_PORT_ID");
+    if (parent == applied.end() || parent->second != sai_serialize_object_id(p.m_port_id))
+        return false;
+
+    for (const auto &entry : profile)
+    {
+        const auto *expected = boost::get<vector<uint32_t>>(&entry.second);
+        if (!expected || expected->empty() || expected->size() != cfg.lanes.value.size())
+            return false;
+        vector<uint32_t> actual(expected->size());
+        sai_attribute_t attr{};
+        attr.id = entry.first;
+        attr.value.u32list = {static_cast<uint32_t>(actual.size()), actual.data()};
+        const auto *meta = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_PORT_SERDES, attr.id);
+        if (!meta || !applied.count(meta->attridname) ||
+            sai_port_api->get_port_serdes_attribute(serdes->second, 1, &attr) != SAI_STATUS_SUCCESS ||
+            attr.value.u32list.count != actual.size() || actual != *expected ||
+            applied.at(meta->attridname) != sai_serialize_attr_value(*meta, attr))
+            return false;
     }
     return true;
 }
