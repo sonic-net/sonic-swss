@@ -10519,7 +10519,7 @@ bool PortsOrch::removeAclTableGroup(const Port &p)
 // admin-down would reach the running CMIS manager as a real loss of readiness.
 bool PortsOrch::isUnchangedWarmSerdesReplay(const Port &p, const PortConfig &cfg, const PortSerdesAttrMap_t &profile)
 {
-    if (!m_isWarmRestoreStage || WarmStart::isSystemWarmRebootEnabled() || m_cmisModuleAsicSyncSupported ||
+    if (!m_isWarmRestoreStage || m_cmisModuleAsicSyncSupported ||
         !p.m_admin_state_up || !cfg.admin_status.is_set || !cfg.admin_status.value || !cfg.lanes.is_set)
         return false;
 

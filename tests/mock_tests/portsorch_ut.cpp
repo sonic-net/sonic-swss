@@ -1883,7 +1883,7 @@ namespace portsorch_test
         _unhook_sai_port_api();
         systemWarm = saved;
 
-        const bool keep = scenario == "Unchanged" || scenario == "ApplyFails";
+        const bool keep = scenario == "Unchanged" || scenario == "SystemReboot" || scenario == "ApplyFails";
         EXPECT_EQ(_sai_set_admin_state_down_count - downs, keep ? 0u : 1u);
         EXPECT_EQ(_sai_set_admin_state_up_count - ups, keep || scenario == "AdminDown" ? 0u : 1u);
         EXPECT_EQ(_sai_create_port_serdes_calls.size(), 1u);
