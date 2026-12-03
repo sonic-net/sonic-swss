@@ -1661,14 +1661,10 @@ sai_status_t MirrorOrch::createSamplePacket(const string& name, SampleBinding& b
         return SAI_STATUS_SUCCESS;
     }
     // HWSFLOW samples and truncates at the mirror session. The port bind still needs a SamplePacket,
-    // so it carries the session rate and truncate size and the two objects never hold different values.
+    // so it carries the session rate. Truncation stays on the session to match the SAI model.
     bool hwsflow = session.type == MIRROR_SESSION_HWSFLOW;
     uint32_t rate = hwsflow ? session.sampleRate : binding.rate;
-    uint32_t truncate = binding.truncate;
-    if (hwsflow)
-    {
-        truncate = m_switchOrch->isSamplepacketTruncationSupported() ? session.truncateSize : 0;
-    }
+    uint32_t truncate = hwsflow ? 0 : binding.truncate;
     vector<sai_attribute_t> attrs;
     sai_attribute_t attr{};
     attr.id = SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE;
