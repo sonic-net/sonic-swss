@@ -1,5 +1,6 @@
 #include <linux/if_ether.h>
 
+#include <iterator>
 #include <unordered_map>
 #include <utility>
 #include <exception>
@@ -946,18 +947,41 @@ bool MirrorOrch::setUnsetPortMirror(Port port,
         {
             std::vector<Port> portv;
             m_portsOrch->getLagMember(port, portv);
-            for (const auto &p : portv)
+            const auto direction = ingress ? MirrorBindDirection::Ingress : MirrorBindDirection::Egress;
+
+            // Program the LAG all-or-nothing: when a member fails, undo the
+            // members already programmed so none is left bound to the session.
+            auto rollback = [&](std::vector<Port>::const_iterator failed_member)
             {
-                if (p.m_type != Port::PHY)
+                SWSS_LOG_NOTICE("Rolling back %s sampled mirror %s for session 0x%" PRIx64
+                                " on LAG %s after failure on member %s",
+                                ingress ? "RX" : "TX", set ? "bind" : "unbind", sessionId,
+                                port.m_alias.c_str(), failed_member->m_alias.c_str());
+
+                for (auto it = portv.cbegin(); it != failed_member; ++it)
+                {
+                    if (!setUnsetSampledMirrorOnPhyPort(it->m_port_id, it->m_alias, !set,
+                            direction, sessionId, samplepacketId))
+                    {
+                        SWSS_LOG_ERROR("Failed to roll back member port %s of LAG %s",
+                                       it->m_alias.c_str(), port.m_alias.c_str());
+                    }
+                }
+            };
+
+            for (auto it = portv.cbegin(); it != portv.cend(); ++it)
+            {
+                if (it->m_type != Port::PHY)
                 {
                     SWSS_LOG_ERROR("Failed to locate PHY member port %s of LAG %s",
-                                   p.m_alias.c_str(), port.m_alias.c_str());
+                                   it->m_alias.c_str(), port.m_alias.c_str());
+                    rollback(it);
                     return false;
                 }
-                if (!setUnsetSampledMirrorOnPhyPort(p.m_port_id, p.m_alias, set,
-                        ingress ? MirrorBindDirection::Ingress : MirrorBindDirection::Egress,
-                        sessionId, samplepacketId))
+                if (!setUnsetSampledMirrorOnPhyPort(it->m_port_id, it->m_alias, set,
+                        direction, sessionId, samplepacketId))
                 {
+                    rollback(it);
                     return false;
                 }
             }
@@ -995,23 +1019,50 @@ bool MirrorOrch::setUnsetPortMirror(Port port,
     {
         vector<Port> portv;
         m_portsOrch->getLagMember(port, portv);
-        for (const auto &p : portv)
+
+        // Program the LAG all-or-nothing: when a member fails, apply the
+        // inverse attribute to the members already programmed.
+        auto rollback = [&](vector<Port>::const_iterator failed_member)
         {
-            if (p.m_type != Port::PHY)
+            SWSS_LOG_NOTICE("Rolling back %s mirror %s for session 0x%" PRIx64
+                            " on LAG %s after failure on member %s",
+                            ingress ? "RX" : "TX", set ? "bind" : "unbind", sessionId,
+                            port.m_alias.c_str(), failed_member->m_alias.c_str());
+
+            sai_attribute_t undo_attr;
+            undo_attr.id = port_attr.id;
+            undo_attr.value.objlist.count = set ? 0 : 1;
+            undo_attr.value.objlist.list = set ? nullptr : &sessionId;
+            for (auto it = portv.cbegin(); it != failed_member; ++it)
             {
-                SWSS_LOG_ERROR("Failed to locate port %s", p.m_alias.c_str());
+                sai_status_t undo_status = sai_port_api->set_port_attribute(it->m_port_id, &undo_attr);
+                if (undo_status != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("Failed to roll back %s session on member port %s of LAG %s, status %d",
+                                   ingress ? "RX" : "TX", it->m_alias.c_str(), port.m_alias.c_str(), undo_status);
+                }
+            }
+        };
+
+        for (auto it = portv.cbegin(); it != portv.cend(); ++it)
+        {
+            if (it->m_type != Port::PHY)
+            {
+                SWSS_LOG_ERROR("Failed to locate port %s", it->m_alias.c_str());
+                rollback(it);
                 return false;
             }
-            status = sai_port_api->set_port_attribute(p.m_port_id, &port_attr);
+            status = sai_port_api->set_port_attribute(it->m_port_id, &port_attr);
             if (status != SAI_STATUS_SUCCESS)
             {
                 SWSS_LOG_ERROR("Failed to configure %s session on port %s: %s, status %d, sessionId %lx",
                                 ingress ? "RX" : "TX", port.m_alias.c_str(),
-                                p.m_alias.c_str(), status, sessionId);
+                                it->m_alias.c_str(), status, sessionId);
                 task_process_status handle_status =  handleSaiSetStatus(SAI_API_PORT, status);
                 if (handle_status != task_success)
                 {
-                    return parseHandleSaiStatusFailure(handle_status);
+                    rollback(it);
+                    return false;
                 }
             }
         }
@@ -1026,7 +1077,7 @@ bool MirrorOrch::setUnsetPortMirror(Port port,
             task_process_status handle_status =  handleSaiSetStatus(SAI_API_PORT, status);
             if (handle_status != task_success)
             {
-                return parseHandleSaiStatusFailure(handle_status);
+                return false;
             }
         }
     }
@@ -1035,35 +1086,74 @@ bool MirrorOrch::setUnsetPortMirror(Port port,
 
 bool MirrorOrch::configurePortMirrorSession(const string& name, MirrorEntry& session, bool set)
 {
-    auto ports = tokenize(session.src_port, ',');
-    if (ports.size() != 0)
+    const bool rx = (session.direction == MIRROR_RX_DIRECTION || session.direction == MIRROR_BOTH_DIRECTION);
+    const bool tx = (session.direction == MIRROR_TX_DIRECTION || session.direction == MIRROR_BOTH_DIRECTION);
+    const auto ports = tokenize(session.src_port, ',');
+
+    auto unbind = [&](const Port& rollback_port, bool ingress)
     {
-        for (auto alias : ports)
+        if (!setUnsetPortMirror(rollback_port, ingress, !set, session.sessionId, session.samplepacketId, session.sample_rate))
         {
-            Port port;
-            if (!gPortsOrch->getPort(alias, port))
+            SWSS_LOG_ERROR("Failed to roll back %s mirror session %s port %s",
+                           ingress ? "RX" : "TX", name.c_str(), rollback_port.m_alias.c_str());
+        }
+    };
+
+    // Undo what was programmed so far: the ports from the first one up to and
+    // including failed_port. Ports before failed_port are fully programmed;
+    // failed_port has only its RX programmed, and only when failed_rx_done is
+    // true. Ports after failed_port were never touched.
+    auto rollback = [&](vector<string>::const_iterator failed_port, bool failed_rx_done)
+    {
+        SWSS_LOG_NOTICE("Rolling back port mirror %s for session %s (0x%" PRIx64
+                        ") after failure on source %s",
+                        set ? "bind" : "unbind", name.c_str(), session.sessionId,
+                        failed_port->c_str());
+
+        const auto rollback_end = std::next(failed_port);
+        for (auto it = ports.cbegin(); it != rollback_end; ++it)
+        {
+            const bool is_failed_port = (it == failed_port);
+            Port rollback_port;
+            if (!gPortsOrch->getPort(*it, rollback_port))
             {
-                SWSS_LOG_ERROR("Failed to locate port/LAG %s", alias.c_str());
-                return false;
+                SWSS_LOG_ERROR("Failed to locate port/LAG %s when rolling back mirror session %s",
+                               it->c_str(), name.c_str());
+                continue;
             }
-            if (session.direction == MIRROR_RX_DIRECTION  || session.direction == MIRROR_BOTH_DIRECTION)
+            if (tx && !is_failed_port)
             {
-                if (!setUnsetPortMirror(port, true, set, session.sessionId, session.samplepacketId, session.sample_rate))
-                {
-                    SWSS_LOG_ERROR("Failed to configure mirror session %s port %s",
-                        name.c_str(), port.m_alias.c_str());
-                    return false;
-                }
+                unbind(rollback_port, false);
             }
-            if (session.direction == MIRROR_TX_DIRECTION || session.direction == MIRROR_BOTH_DIRECTION)
+            if (rx && (!is_failed_port || failed_rx_done))
             {
-                if (!setUnsetPortMirror(port, false, set, session.sessionId, session.samplepacketId, session.sample_rate))
-                {
-                    SWSS_LOG_ERROR("Failed to configure mirror session %s port %s",
-                        name.c_str(), port.m_alias.c_str());
-                    return false;
-                }
+                unbind(rollback_port, true);
             }
+        }
+    };
+
+    for (auto it = ports.cbegin(); it != ports.cend(); ++it)
+    {
+        Port port;
+        if (!gPortsOrch->getPort(*it, port))
+        {
+            SWSS_LOG_ERROR("Failed to locate port/LAG %s", it->c_str());
+            rollback(it, false);
+            return false;
+        }
+        if (rx && !setUnsetPortMirror(port, true, set, session.sessionId, session.samplepacketId, session.sample_rate))
+        {
+            SWSS_LOG_ERROR("Failed to configure mirror session %s port %s",
+                name.c_str(), port.m_alias.c_str());
+            rollback(it, false);    // this port's RX was not programmed
+            return false;
+        }
+        if (tx && !setUnsetPortMirror(port, false, set, session.sessionId, session.samplepacketId, session.sample_rate))
+        {
+            SWSS_LOG_ERROR("Failed to configure mirror session %s port %s",
+                name.c_str(), port.m_alias.c_str());
+            rollback(it, rx);       // this port's RX was programmed when the session has RX
+            return false;
         }
     }
 
