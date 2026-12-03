@@ -784,6 +784,10 @@ namespace portsorch_test
         void createPortsOrch()
         {
             gPortsOrch = new PortsOrch(m_app_db.get(), m_state_db.get(), m_ports_tables, m_chassis_app_db.get());
+            // These tests don't model the xcvrd SI-settings sync; without a pmon_daemon_control.json
+            // present the admin-state gate would default on and defer admin-up. Disable it here
+            // (SI-gate behavior is covered by its own tests).
+            gPortsOrch->m_xcvrdSiSyncExpected = false;
         }
 
         virtual void SetUp() override
@@ -1461,6 +1465,192 @@ namespace portsorch_test
                 _sai_set_pfc_mode_count == sai_set_pfc_mode_count + 1);
 
         // Cleanup ports
+        cleanupPorts(gPortsOrch);
+    }
+
+    // Helper: full field list for creating a front-panel Ethernet0, admin "up".
+    static std::vector<FieldValueTuple> siGatePortFvs()
+    {
+        return {
+            { "alias",               "Ethernet0" },
+            { "index",               "0"         },
+            { "lanes",               "0,1,2,3"   },
+            { "speed",               "100000"    },
+            { "autoneg",             "on"        },
+            { "adv_speeds",          "all"       },
+            { "interface_type",      "none"      },
+            { "adv_interface_types", "all"       },
+            { "fec",                 "rs"        },
+            { "mtu",                 "9100"      },
+            { "tpid",                "0x8101"    },
+            { "pfc_asym",            "on"        },
+            { "admin_status",        "up"        },
+            { "description",         "FP port"   }
+        };
+    }
+
+    // SI admin gate: a front-panel Ext port configured admin-up with no si_settings_notification
+    // is held down (deferred) and marked in STATE_DB; a later NOTIFIED replays the admin-up.
+    TEST_F(PortsOrchTest, SiGateDefersAdminUpUntilNotified)
+    {
+        auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto statePortTable = Table(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+
+        gPortsOrch->m_xcvrdSiSyncExpected = true;   // enable the gate (fixture disables it)
+
+        portTable.set("Ethernet0", siGatePortFvs());
+        portTable.set("PortConfigDone", { { "count", std::to_string(ports.size()) } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_EQ(p.m_role, Port::Role::Ext);
+        EXPECT_FALSE(p.m_admin_state_up);           // admin-up deferred: held down until SI
+
+        std::string gate;
+        EXPECT_TRUE(statePortTable.hget("Ethernet0", "si_admin_gate", gate));
+        EXPECT_EQ(gate, "deferred");
+
+        // xcvrd notifies -> the deferred admin-up replays and the marker clears.
+        portTable.set("Ethernet0", { { "si_settings_notification", "SI_SETTINGS_NOTIFIED" } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_TRUE(p.m_admin_state_up);            // now up
+        EXPECT_FALSE(statePortTable.hget("Ethernet0", "si_admin_gate", gate));  // marker cleared
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    // SI_SETTINGS_UNAVAIL opens the gate too (port with no SI settings comes up on default serdes).
+    TEST_F(PortsOrchTest, SiGateUnavailBringsUp)
+    {
+        auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+
+        gPortsOrch->m_xcvrdSiSyncExpected = true;
+
+        portTable.set("Ethernet0", siGatePortFvs());
+        portTable.set("PortConfigDone", { { "count", std::to_string(ports.size()) } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_FALSE(p.m_admin_state_up);           // deferred
+
+        portTable.set("Ethernet0", { { "si_settings_notification", "SI_SETTINGS_UNAVAIL" } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_TRUE(p.m_admin_state_up);            // up on default serdes
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    // When xcvrd is not expected to run, the gate is off: admin-up is applied immediately.
+    TEST_F(PortsOrchTest, SiGateDisabledWhenXcvrdNotExpected)
+    {
+        auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto statePortTable = Table(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+
+        gPortsOrch->m_xcvrdSiSyncExpected = false;  // not expected (also the fixture default)
+
+        portTable.set("Ethernet0", siGatePortFvs());
+        portTable.set("PortConfigDone", { { "count", std::to_string(ports.size()) } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_TRUE(p.m_admin_state_up);            // not gated -> up
+
+        std::string gate;
+        EXPECT_FALSE(statePortTable.hget("Ethernet0", "si_admin_gate", gate));  // no gate marker
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    // An unparsable/future si_settings_notification value must not fail the whole port config:
+    // the port is still created (status just stays unset, so the port stays gated).
+    TEST_F(PortsOrchTest, SiGateToleratesUnknownValue)
+    {
+        auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+
+        gPortsOrch->m_xcvrdSiSyncExpected = true;
+
+        auto fvs = siGatePortFvs();
+        fvs.push_back({ "si_settings_notification", "SI_SETTINGS_FROM_THE_FUTURE" });
+        portTable.set("Ethernet0", fvs);
+        portTable.set("PortConfigDone", { { "count", std::to_string(ports.size()) } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));   // port created despite the bad SI value
+        EXPECT_EQ(p.m_role, Port::Role::Ext);
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    // Warm-restore serdes replay (regression for the APPLY_VIEW SIGABRT). When a port carrying
+    // si_settings_notification is replayed during warm restore, orchagent must still program its
+    // serdes - so syncd's temporary view holds a consistent PORT_SERDES object - but must NOT bounce
+    // the retained-up MAC. The earlier design skipped the serdes entirely during warm restore, which
+    // left the object inconsistent and made syncd abort APPLY_VIEW.
+    TEST_F(PortsOrchTest, SerdesWarmRestoreProgramsWithoutBounce)
+    {
+        auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+        for (const auto &cit : ports)
+        {
+            portTable.set(cit.first, cit.second);
+        }
+        portTable.set("PortConfigDone", { { "count", std::to_string(ports.size()) } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        // Bring Ethernet0 admin up first - this is the warm-retained state the ASIC keeps.
+        auto consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+        consumer->addToSync({{ "Ethernet0", SET_COMMAND,
+            { { "speed", "100000" }, { "fec", "rs" }, { "mtu", "9100" }, { "admin_status", "up" } } }});
+        static_cast<Orch*>(gPortsOrch)->doTask();
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        ASSERT_TRUE(p.m_admin_state_up);
+
+        // Replay serdes + si_settings_notification during the warm-restore stage.
+        consumer->addToSync({{ "Ethernet0", SET_COMMAND,
+            { { "idriver", "0x6,0x6,0x6,0x6" },
+              { "si_settings_notification", "SI_SETTINGS_NOTIFIED" },
+              { "admin_status", "up" } } }});
+
+        _hook_sai_port_api();
+        uint32_t down0 = _sai_set_admin_state_down_count;
+        gPortsOrch->m_isWarmRestoreStage = true;
+        static_cast<Orch*>(gPortsOrch)->doTask();
+        gPortsOrch->m_isWarmRestoreStage = false;
+        _unhook_sai_port_api();
+
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_TRUE(p.m_admin_state_up);                         // MAC stayed up: no flap
+        EXPECT_EQ(_sai_set_admin_state_down_count, down0);       // serdes applied with no admin bounce
+
+        // Serdes was programmed (NOT skipped) during warm restore, so the PORT_SERDES object is present.
+        std::vector<std::uint32_t> idriver = { 0x6, 0x6, 0x6, 0x6 };
+        ASSERT_EQ(p.m_serdes_attrs.at(SAI_PORT_SERDES_ATTR_IDRIVER), SerdesValue(idriver));
+
         cleanupPorts(gPortsOrch);
     }
 

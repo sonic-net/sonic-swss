@@ -289,6 +289,9 @@ namespace routeorch_test
 
             ASSERT_EQ(gPortsOrch, nullptr);
             gPortsOrch = new PortsOrch(m_app_db.get(), m_state_db.get(), ports_tables, m_chassis_app_db.get());
+            // No pmon_daemon_control.json in the UT env, so the SI admin gate would
+            // default on and defer admin-up; disable it so ports reach up as the tests expect.
+            gPortsOrch->m_xcvrdSiSyncExpected = false;
             gDirectory.set(gPortsOrch);
 
             TableConnector appDbDfTable(m_app_db.get(), "EVPN_DF_TABLE");
