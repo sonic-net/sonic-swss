@@ -3418,11 +3418,16 @@ std::string EvpnNvoOrch::finishPendingHwDelete()
         return "hw delete is pending and the source VTEP is still in use";
     }
 
-    if (source_vtep_ptr->retryPendingSIPDelete())
+    // True from the retry means the bridge port was not refused, not that the hw delete is done.
+    if (!source_vtep_ptr->retryPendingSIPDelete())
     {
-        return "";
+        return "remove bridge port failed for the source VTEP, retrying";
     }
-    return "remove bridge port failed for the source VTEP, retrying";
+    if (source_vtep_ptr->del_tnl_hw_pending)
+    {
+        return "the SAI refused the hw delete of the source VTEP, retrying";
+    }
+    return "";
 }
 
 void EvpnNvoOrch::unbind()

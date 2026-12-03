@@ -1669,6 +1669,13 @@ namespace vxlanorch_test
         g_removeBridgePortInUseCalls++;
         return SAI_STATUS_OBJECT_IN_USE;
     }
+    decltype(sai_tunnel_api->remove_tunnel) g_savedRemoveTunnel = nullptr;
+    int g_removeTunnelInUseCalls = 0;
+    sai_status_t stubRemoveTunnelInUse(sai_object_id_t)
+    {
+        g_removeTunnelInUseCalls++;
+        return SAI_STATUS_OBJECT_IN_USE;
+    }
     decltype(sai_tunnel_api->remove_tunnel_map_entry) g_savedRemoveTunnelMapEntry = nullptr;
     sai_object_id_t g_refusedTunnelMapEntryId = SAI_NULL_OBJECT_ID;
     int g_refusedTunnelMapEntryRemoves = 0;
@@ -1711,6 +1718,11 @@ namespace vxlanorch_test
             {
                 sai_bridge_api->remove_bridge_port = g_savedRemoveBridgePort;
                 g_savedRemoveBridgePort = nullptr;
+            }
+            if (g_savedRemoveTunnel)
+            {
+                sai_tunnel_api->remove_tunnel = g_savedRemoveTunnel;
+                g_savedRemoveTunnel = nullptr;
             }
             if (g_savedRemoveTunnelMapEntry)
             {
@@ -2420,10 +2432,14 @@ namespace vxlanorch_test
         }
 
         // The SAI refuses the map entry remove of a merged map SET behind a held tunnel DEL: it is logged, not
-        // retried on the SET's later passes, and the held DEL finishes with the map going on the new tunnel.
+        // retried on the SET's later passes. The entry left in the SAI keeps the tunnel's VLAN decap map in use,
+        // so the hw delete stays pending and the held DEL waits rather than leave that map behind. Once the SAI
+        // lets the entry go, the held DEL finishes and the map goes on the new tunnel.
         void mergedMapSetWithRefusedMapEntryRemove()
         {
             const KeyOpFieldsValuesTuple map{m_mapKey, SET_COMMAND, {{"vni", "1000"}, {"vlan", "Vlan100"}}};
+            const sai_object_id_t tunnel_id = vtep()->getTunnelId();
+            const sai_object_id_t decap_map_id = vtep()->getDecapMapId(TUNNEL_MAP_T_VLAN);
             tunnelDel();
             ASSERT_TRUE(tunnelHeld());
             apply(m_VxlanTunnelOrch, APP_VXLAN_TUNNEL_TABLE_NAME,
@@ -2443,12 +2459,27 @@ namespace vxlanorch_test
             EXPECT_TRUE(mapHeld());
             EXPECT_FALSE(m_tunnelMapOrch->isTunnelMapExists(m_mapKey));
             EXPECT_EQ(vtep()->vlan_vrf_vni_count, 0u);
+            EXPECT_TRUE(vtep()->del_tnl_hw_pending);
+            EXPECT_FALSE(saiTunnelExists(tunnel_id));
+            EXPECT_TRUE(saiTunnelMapExists(decap_map_id));
 
             retryTunnel();
+            retryTunnel();
+            EXPECT_TRUE(tunnelHeld());
+            ASSERT_TRUE(m_VxlanTunnelOrch->isTunnelExists("vtep1"));
+            EXPECT_TRUE(vtep()->del_tnl_hw_pending);
+            EXPECT_EQ(vtep()->getDecapMapId(TUNNEL_MAP_T_VLAN), decap_map_id);
+            EXPECT_EQ(m_nvoOrch->getEVPNVtep(), vtep());
+            EXPECT_EQ(g_refusedTunnelMapEntryRemoves, 1);
+
+            ASSERT_EQ(g_savedRemoveTunnelMapEntry(g_refusedTunnelMapEntryId), SAI_STATUS_SUCCESS);
+            retryTunnel();
             EXPECT_FALSE(tunnelHeld());
+            EXPECT_FALSE(saiTunnelMapExists(decap_map_id));
             ASSERT_TRUE(m_VxlanTunnelOrch->isTunnelExists("vtep1"));
             EXPECT_TRUE(vtep()->hasConfig(IpAddress("10.1.1.1"), IpAddress("0.0.0.0"), VxlanTunnelTTLMode::PIPE));
             EXPECT_TRUE(m_VxlanTunnelOrch->m_heldDeletes.empty());
+            EXPECT_EQ(m_nvoOrch->getEVPNVtep(), vtep());
 
             static_cast<Orch *>(m_tunnelMapOrch)->doTask();
             EXPECT_FALSE(mapHeld());
@@ -2501,6 +2532,79 @@ namespace vxlanorch_test
             EXPECT_FALSE(m_VxlanTunnelOrch->isTunnelExists("vtep1"));
             EXPECT_TRUE(m_VxlanTunnelOrch->m_heldDeletes.empty());
         }
+
+        bool saiTunnelMapExists(sai_object_id_t id)
+        {
+            sai_attribute_t attr;
+            attr.id = SAI_TUNNEL_MAP_ATTR_TYPE;
+            return sai_tunnel_api->get_tunnel_map_attribute(id, 1, &attr) == SAI_STATUS_SUCCESS;
+        }
+
+        // The SAI refuses the tunnel remove of the last map DEL, so the hw delete stays pending with the NVO bound
+        // and idle. The tunnel DEL then waits for that hw delete instead of having the NVO let go of the tunnel,
+        // which would erase it and leave the SAI tunnel and its maps behind. Once the SAI accepts, whichever of the
+        // held map DEL and tunnel DEL retries first removes them, and the tunnel DEL goes.
+        void tunnelDelWaitsForRefusedHwDelete(bool map_del_retries_first)
+        {
+            ASSERT_EQ(m_nvoOrch->getEVPNVtep(), vtep());
+            const sai_object_id_t tunnel_id = vtep()->getTunnelId();
+            const sai_object_id_t decap_map_id = vtep()->getDecapMapId(TUNNEL_MAP_T_VLAN);
+            const sai_object_id_t encap_map_id = vtep()->getEncapMapId(TUNNEL_MAP_T_VLAN);
+            ASSERT_TRUE(saiTunnelExists(tunnel_id));
+            ASSERT_TRUE(saiTunnelMapExists(decap_map_id));
+            ASSERT_TRUE(saiTunnelMapExists(encap_map_id));
+
+            g_removeTunnelInUseCalls = 0;
+            g_savedRemoveTunnel = sai_tunnel_api->remove_tunnel;
+            sai_tunnel_api->remove_tunnel = stubRemoveTunnelInUse;
+            mapDel();
+            EXPECT_TRUE(mapHeld());
+            EXPECT_EQ(vtep()->vlan_vrf_vni_count, 0u);
+            ASSERT_TRUE(vtep()->del_tnl_hw_pending);
+            ASSERT_EQ(g_removeTunnelInUseCalls, 1);
+
+            tunnelDel();
+            retryTunnel();
+            EXPECT_TRUE(tunnelHeld());
+            ASSERT_TRUE(m_VxlanTunnelOrch->isTunnelExists("vtep1"));
+            EXPECT_EQ(m_VxlanTunnelOrch->m_heldDeletes.size(), 1u);
+            EXPECT_EQ(m_nvoOrch->getEVPNVtep(), vtep());
+            EXPECT_FALSE(m_nvoOrch->isBindPending());
+            EXPECT_TRUE(vtep()->del_tnl_hw_pending);
+            EXPECT_TRUE(saiTunnelExists(tunnel_id));
+            EXPECT_GT(g_removeTunnelInUseCalls, 1);
+
+            sai_tunnel_api->remove_tunnel = g_savedRemoveTunnel;
+            g_savedRemoveTunnel = nullptr;
+            if (map_del_retries_first)
+            {
+                static_cast<Orch *>(m_tunnelMapOrch)->doTask();
+                EXPECT_FALSE(mapHeld());
+                EXPECT_FALSE(vtep()->del_tnl_hw_pending);
+                EXPECT_FALSE(vtep()->isActive());
+                retryTunnel();
+            }
+            else
+            {
+                retryTunnel();
+                static_cast<Orch *>(m_tunnelMapOrch)->doTask();
+                EXPECT_FALSE(mapHeld());
+            }
+            EXPECT_FALSE(saiTunnelExists(tunnel_id));
+            EXPECT_FALSE(saiTunnelMapExists(decap_map_id));
+            EXPECT_FALSE(saiTunnelMapExists(encap_map_id));
+            EXPECT_FALSE(tunnelHeld());
+            EXPECT_FALSE(m_VxlanTunnelOrch->isTunnelExists("vtep1"));
+            EXPECT_TRUE(m_VxlanTunnelOrch->m_heldDeletes.empty());
+            EXPECT_EQ(m_nvoOrch->getEVPNVtep(), nullptr);
+            EXPECT_TRUE(m_nvoOrch->isBindPending());
+
+            tunnelSet("10.1.1.1");
+            EXPECT_EQ(m_nvoOrch->getEVPNVtep(), vtep());
+            mapSet();
+            EXPECT_FALSE(mapHeld());
+            EXPECT_TRUE(vtep()->isActive());
+        }
     };
 
     class EvpnNvoDelP2mpTest : public EvpnNvoDelTest
@@ -2548,6 +2652,10 @@ namespace vxlanorch_test
     TEST_F(EvpnNvoDelP2mpTest, TunnelDeleteWaitsForItsMaps) { tunnelDelWaitsForItsMaps(); }
     TEST_F(EvpnNvoDelTest, TunnelDeleteWithTheNvoWaitsForItsMaps) { tunnelDelWithNvoWaitsForItsMaps(); }
     TEST_F(EvpnNvoDelP2mpTest, TunnelDeleteWithTheNvoWaitsForItsMaps) { tunnelDelWithNvoWaitsForItsMaps(); }
+    TEST_F(EvpnNvoDelTest, TunnelDeleteWithTheNvoWaitsForARefusedHwDelete) { tunnelDelWaitsForRefusedHwDelete(true); }
+    TEST_F(EvpnNvoDelP2mpTest, TunnelDeleteWithTheNvoWaitsForARefusedHwDelete) { tunnelDelWaitsForRefusedHwDelete(true); }
+    TEST_F(EvpnNvoDelTest, TunnelDeleteWithTheNvoFinishesARefusedHwDelete) { tunnelDelWaitsForRefusedHwDelete(false); }
+    TEST_F(EvpnNvoDelP2mpTest, TunnelDeleteWithTheNvoFinishesARefusedHwDelete) { tunnelDelWaitsForRefusedHwDelete(false); }
     TEST_F(EvpnNvoDelTest, TunnelDeleteHeldForMapsDroppedOnRecreate) { heldForMapsDroppedOnRecreate(); }
     TEST_F(EvpnNvoDelP2mpTest, TunnelDeleteHeldForMapsDroppedOnRecreate) { heldForMapsDroppedOnRecreate(); }
     TEST_F(EvpnNvoDelTest, VlanRemovedBeforeMapDelStillReleasesTheTunnel) { vlanGoneBeforeMapDel(); }
