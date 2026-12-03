@@ -1214,6 +1214,10 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                 {
                     /* Duplicate entry. Publish route state anyway since there could be multiple DEL, SET operations
                      * consolidated by ConsumerStateTable leading to orchagent receiving only the last SET update. */
+                    for (const auto &nh : nhg.getNextHops())
+                    {
+                        m_intfsOrch->notifyRouteSetOnRemovingIntf(nh.alias);
+                    }
                     publishRouteState(ctx);
                     it = consumer.m_toSync.erase(it);
                 }
@@ -2306,6 +2310,21 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
 
     auto it_route = m_syncdRoutes.at(vrf_id).find(ipPrefix);
 
+    for (const auto &nexthop : nextHops.getNextHops())
+    {
+        if (nexthop.isIntfNextHop() || !m_intfsOrch->isIntfChangeInProgress(nexthop.alias))
+        {
+            continue;
+        }
+        if (it_route != m_syncdRoutes.at(vrf_id).end() && it_route->second.nhg_key.contains(nexthop))
+        {
+            continue;
+        }
+        SWSS_LOG_INFO("Interface %s is being removed, retry route %s later",
+                nexthop.alias.c_str(), ipPrefix.to_string().c_str());
+        return false;
+    }
+
     if (m_fgNhgOrch->isRouteFineGrained(vrf_id, ipPrefix, nextHops))
     {
         /* The route is pointing to a Fine Grained nexthop group */
@@ -2439,6 +2458,10 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
             {
                 SWSS_LOG_INFO("Interface %s is being removed, retry route %s later",
                         nexthop.alias.c_str(), ipPrefix.to_string().c_str());
+                if (it_route != m_syncdRoutes.at(vrf_id).end() && it_route->second.nhg_key == nextHops)
+                {
+                    m_intfsOrch->notifyRouteSetOnRemovingIntf(nexthop.alias);
+                }
                 return false;
             }
         }
