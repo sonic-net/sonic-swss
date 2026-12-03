@@ -2534,18 +2534,11 @@ bool PortsOrch::getPortPfc(sai_object_id_t portId, uint8_t *pfc_bitmask)
     return true;
 }
 
-bool PortsOrch::setPortPfc(sai_object_id_t portId, uint8_t pfc_bitmask)
+bool PortsOrch::writePortPfc(const Port &p, uint8_t pfc_bitmask)
 {
     SWSS_LOG_ENTER();
 
     sai_attribute_t attr;
-    Port p;
-
-    if (!getPort(portId, p))
-    {
-        SWSS_LOG_ERROR("Failed to get port object for port id 0x%" PRIx64, portId);
-        return false;
-    }
 
     if (p.m_pfc_asym == SAI_PORT_PRIORITY_FLOW_CONTROL_MODE_COMBINED)
     {
@@ -2563,15 +2556,35 @@ bool PortsOrch::setPortPfc(sai_object_id_t portId, uint8_t pfc_bitmask)
 
     attr.value.u8 = pfc_bitmask;
 
-    sai_status_t status = sai_port_api->set_port_attribute(portId, &attr);
+    sai_status_t status = sai_port_api->set_port_attribute(p.m_port_id, &attr);
     if (status != SAI_STATUS_SUCCESS)
     {
-        SWSS_LOG_ERROR("Failed to set PFC 0x%x to port id 0x%" PRIx64 " (rc:%d)", attr.value.u8, portId, status);
+        SWSS_LOG_ERROR("Failed to set PFC 0x%x to port id 0x%" PRIx64 " (rc:%d)", attr.value.u8, p.m_port_id, status);
         task_process_status handle_status = handleSaiSetStatus(SAI_API_PORT, status);
         if (handle_status != task_success)
         {
             return parseHandleSaiStatusFailure(handle_status);
         }
+    }
+
+    return true;
+}
+
+bool PortsOrch::setPortPfc(sai_object_id_t portId, uint8_t pfc_bitmask)
+{
+    SWSS_LOG_ENTER();
+
+    Port p;
+
+    if (!getPort(portId, p))
+    {
+        SWSS_LOG_ERROR("Failed to get port object for port id 0x%" PRIx64, portId);
+        return false;
+    }
+
+    if (!writePortPfc(p, static_cast<uint8_t>(pfc_bitmask & ~p.m_pfcwd_mute_bitmask)))
+    {
+        return false;
     }
 
     if (p.m_pfc_bitmask != pfc_bitmask)
@@ -2581,6 +2594,28 @@ bool PortsOrch::setPortPfc(sai_object_id_t portId, uint8_t pfc_bitmask)
     }
 
     return true;
+}
+
+// The mute bits are updated even if the write fails, so the next pfc_enable write
+// applies the right mask.
+bool PortsOrch::setPortPfcWatchdogMute(sai_object_id_t portId, uint8_t queueId, bool mute)
+{
+    SWSS_LOG_ENTER();
+
+    Port p;
+
+    if (!getPort(portId, p))
+    {
+        SWSS_LOG_ERROR("Failed to get port object for port id 0x%" PRIx64, portId);
+        return false;
+    }
+
+    uint8_t bit = static_cast<uint8_t>(1 << queueId);
+    p.m_pfcwd_mute_bitmask = static_cast<uint8_t>(mute ? (p.m_pfcwd_mute_bitmask | bit)
+                                                       : (p.m_pfcwd_mute_bitmask & ~bit));
+    m_portList[p.m_alias] = p;
+
+    return writePortPfc(p, static_cast<uint8_t>(p.m_pfc_bitmask & ~p.m_pfcwd_mute_bitmask));
 }
 
 bool PortsOrch::setPortPfcWatchdogStatus(sai_object_id_t portId, uint8_t pfcwd_bitmask)
