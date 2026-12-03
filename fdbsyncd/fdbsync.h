@@ -36,6 +36,8 @@
  */
 #define INTF_RESTORE_MAX_WAIT_TIME 180
 
+struct nl_addr;
+
 namespace swss {
 
 enum FDB_OP_TYPE {
@@ -97,6 +99,9 @@ public:
         return &m_stateFdbSyncTable;
     }
 
+    SubscriberStateTable *getCfgVxlanMapTable() { return &m_cfgVxlanMapTable; }
+    void processCfgVxlanMap();
+
     void processStateFdb();
 
     void processStateMclagRemoteFdb();
@@ -143,8 +148,10 @@ private:
     bool m_macSyncModePending = false;
     std::string m_pendingMacSyncMode;
 
+    RedisPipeline *m_appPipeline;
     ProducerStateTable m_fdbTable;
     Table m_fdbTableRead;
+    Table m_fdbPendingRead;
     ProducerStateTable m_imetTable;
     ProducerStateTable m_l2NhgTable;
     SubscriberStateTable m_fdbStateTable;
@@ -154,6 +161,32 @@ private:
     SubscriberStateTable m_stateFdbSyncTable;
     Table m_stateFdbSyncTableRead;
     Table m_cfgFdbSyncTableRead;
+    Table m_cfgPortChannelRead, m_cfgVlanRead, m_cfgVlanMemberRead;
+    Table m_fdbStateTableRead, m_mclagStateRead, m_cfgVxlanMapRead;
+    SubscriberStateTable m_cfgVxlanMapTable;
+    std::unordered_map<std::string, std::string> m_l2VniMaps;
+    std::unordered_map<std::string, size_t> m_l2VniVlans;
+    void processCfgVxlanMapEntry(const KeyOpFieldsValuesTuple &entry);
+
+    struct KernelL3Link { std::string name, kind; int master; };
+    enum class KernelL3Stage { Peer, Local };
+    struct KernelL3Pin
+    {
+        int ifindex;
+        int master;
+        std::string port;
+        KernelL3Stage stage;
+    };
+    std::unordered_map<int, KernelL3Link> m_kernelL3Links;
+    std::unordered_map<std::string, KernelL3Pin> m_kernelL3Pins;
+    // Current APP snapshot before our first queued warm SET for this key.
+    std::unordered_map<std::string, std::vector<FieldValueTuple>> m_kernelL3WarmBaseline;
+    bool validKernelL3Port(int ifindex, int master, const std::string &vlan);
+    bool handleKernelL3Pin(struct nlmsghdr *h, struct rtattr **tb);
+    bool restoreKernelL3Owner(const std::string &key, const KernelL3Pin &pin);
+    void publishKernelL3Pin(const std::string &key, const KernelL3Pin &pin);
+    void releaseKernelL3Pin(const std::string &key);
+
     Table m_stateVlanMemberTable;
 
     struct m_local_fdb_info

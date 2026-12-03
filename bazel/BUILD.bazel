@@ -2,6 +2,12 @@ load("@rules_cc//cc:defs.bzl", "cc_test")
 load("//tools/bazel:deps.bzl", "ORCHAGENT_DEPS", "TEAM_DEPS", "TLM_TEAM_DEPS")
 load(":runtime_libraries.bzl", "runtime_libraries")
 
+cc_test(
+    name = "sai_protection_contract_test",
+    srcs = ["sai_protection_contract_test.cpp"],
+    deps = ["@sai//:upstream_headers"],
+)
+
 # Exercise the same shared dependency closure as orchagent without starting its
 # Redis/SAI daemon initialization. Both DASH and SWSS use one Protobuf runtime.
 cc_test(
