@@ -4730,9 +4730,12 @@ bool PortsOrch::programSerdes(
         return false;
     }
 
-    if (port.m_admin_state_up)
+    if (port.m_admin_state_up && !m_isWarmRestoreStage)
     {
-        /* Bring port down before applying serdes attribute */
+        /* Bring port down before applying serdes attribute. Skipped during warm restore: the ASIC
+         * keeps the MAC up and the serdes unchanged, so the write below only re-creates the
+         * PORT_SERDES object in the temporary view (keeping syncd's APPLY_VIEW consistent) and
+         * produces no actual change; forcing admin down here would flap the retained-up link. */
         if (!setPortAdminStatus(port, false))
         {
             SWSS_LOG_ERROR("Failed to set port %s admin status DOWN to set %s serdes attr",
@@ -5074,10 +5077,6 @@ void PortsOrch::doPortTask(Consumer &consumer)
                         m_portStateTable.hdel(p.m_alias, "si_admin_gate");
                     }
                 }
-
-                /* Warm restore: the ASIC keeps its serdes and the MAC stays up, so skip re-applying SI
-                 * serdes (programSerdes would bounce the MAC and flap the link). */
-                const bool siWarmSkipSerdes = m_isWarmRestoreStage && pCfg.serdes_settings_sync_status.is_set;
 
                 if (pCfg.autoneg.is_set)
                 {
@@ -5715,7 +5714,7 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     }
                 }
 
-                if (!serdes_attr.empty() && !siWarmSkipSerdes)
+                if (!serdes_attr.empty())
                 {
                     /* Gated-port serdes come from xcvrd with the notification; programming them before
                      * one arrived means another producer wrote them. */
@@ -5758,7 +5757,7 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     }
                 }
 
-                if (p.m_line_side_id && !line_serdes_attr.empty() && !siWarmSkipSerdes)
+                if (p.m_line_side_id && !line_serdes_attr.empty())
                 {
                     if (!programSerdes(p, p.m_line_side_id, p.m_switch_id, line_serdes_attr))
                     {
@@ -5767,7 +5766,7 @@ void PortsOrch::doPortTask(Consumer &consumer)
                     }
                 }
 
-                if (p.m_system_side_id && !system_serdes_attr.empty() && !siWarmSkipSerdes)
+                if (p.m_system_side_id && !system_serdes_attr.empty())
                 {
                     if (!programSerdes(p, p.m_system_side_id, p.m_switch_id, system_serdes_attr))
                     {

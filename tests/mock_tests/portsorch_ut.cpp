@@ -1603,6 +1603,57 @@ namespace portsorch_test
         cleanupPorts(gPortsOrch);
     }
 
+    // Warm-restore serdes replay (regression for the APPLY_VIEW SIGABRT). When a port carrying
+    // si_settings_notification is replayed during warm restore, orchagent must still program its
+    // serdes - so syncd's temporary view holds a consistent PORT_SERDES object - but must NOT bounce
+    // the retained-up MAC. The earlier design skipped the serdes entirely during warm restore, which
+    // left the object inconsistent and made syncd abort APPLY_VIEW.
+    TEST_F(PortsOrchTest, SerdesWarmRestoreProgramsWithoutBounce)
+    {
+        auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto &ports = defaultPortList;
+        ASSERT_TRUE(!ports.empty());
+        for (const auto &cit : ports)
+        {
+            portTable.set(cit.first, cit.second);
+        }
+        portTable.set("PortConfigDone", { { "count", std::to_string(ports.size()) } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch*>(gPortsOrch)->doTask();
+
+        // Bring Ethernet0 admin up first - this is the warm-retained state the ASIC keeps.
+        auto consumer = dynamic_cast<Consumer*>(gPortsOrch->getExecutor(APP_PORT_TABLE_NAME));
+        consumer->addToSync({{ "Ethernet0", SET_COMMAND,
+            { { "speed", "100000" }, { "fec", "rs" }, { "mtu", "9100" }, { "admin_status", "up" } } }});
+        static_cast<Orch*>(gPortsOrch)->doTask();
+        Port p;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        ASSERT_TRUE(p.m_admin_state_up);
+
+        // Replay serdes + si_settings_notification during the warm-restore stage.
+        consumer->addToSync({{ "Ethernet0", SET_COMMAND,
+            { { "idriver", "0x6,0x6,0x6,0x6" },
+              { "si_settings_notification", "SI_SETTINGS_NOTIFIED" },
+              { "admin_status", "up" } } }});
+
+        _hook_sai_port_api();
+        uint32_t down0 = _sai_set_admin_state_down_count;
+        gPortsOrch->m_isWarmRestoreStage = true;
+        static_cast<Orch*>(gPortsOrch)->doTask();
+        gPortsOrch->m_isWarmRestoreStage = false;
+        _unhook_sai_port_api();
+
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", p));
+        EXPECT_TRUE(p.m_admin_state_up);                         // MAC stayed up: no flap
+        EXPECT_EQ(_sai_set_admin_state_down_count, down0);       // serdes applied with no admin bounce
+
+        // Serdes was programmed (NOT skipped) during warm restore, so the PORT_SERDES object is present.
+        std::vector<std::uint32_t> idriver = { 0x6, 0x6, 0x6, 0x6 };
+        ASSERT_EQ(p.m_serdes_attrs.at(SAI_PORT_SERDES_ATTR_IDRIVER), SerdesValue(idriver));
+
+        cleanupPorts(gPortsOrch);
+    }
+
     TEST_F(PortsOrchTest, PortBasicConfig)
     {
         auto portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
