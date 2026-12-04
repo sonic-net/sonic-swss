@@ -69,6 +69,7 @@ typedef struct
 
 typedef struct
 {
+    std::string name;
     std::string alias;
     int index;
     int phy_id;
@@ -91,6 +92,7 @@ typedef struct
 
 typedef struct
 {
+    std::string name;
     std::string alias;
     int index;
     std::string mdio_addr;

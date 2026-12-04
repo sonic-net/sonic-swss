@@ -235,7 +235,11 @@ std::map<std::string, gearbox_interface_t> GearboxUtils::loadInterfaceMap(Table 
             gearboxTable->get(k, ovalues);
             for (auto &val : ovalues)
             {
-                if (val.first == "alias")
+                if (val.first == "name")
+                {
+                    interface.name = val.second;
+                }
+                else if (val.first == "alias")
                 {
                     interface.alias = val.second;
                     SWSS_LOG_DEBUG("BOX alias = %d", interface.index);
@@ -284,7 +288,10 @@ std::map<std::string, gearbox_interface_t> GearboxUtils::loadInterfaceMap(Table 
                     interface.tx_firs[val.first] = val.second;
                 }
             }
-            gearboxInterfaceMap[interface.alias] = interface;
+            std::string key = interface.alias.empty()
+                ? std::to_string(interface.index)
+                : interface.alias;
+            gearboxInterfaceMap[key] = interface;
         }
     }
 
@@ -385,7 +392,11 @@ std::map<std::string, gearbox_port_t> GearboxUtils::loadPortMap(Table *gearboxTa
             gearboxTable->get(k, ovalues);
             for (auto &val : ovalues)
             {
-                if (val.first == "alias")
+                if (val.first == "name")
+                {
+                    port.name = val.second;
+                }
+                else if (val.first == "alias")
                 {
                     port.alias = val.second;
                     SWSS_LOG_DEBUG("BOX port alias = %s", port.alias.c_str());
@@ -483,7 +494,10 @@ std::map<std::string, gearbox_port_t> GearboxUtils::loadPortMap(Table *gearboxTa
                     port.line_adver_media_type = val.second;
                 }
             }
-            gearboxPortMap[port.alias] = port;
+            std::string key = port.alias.empty()
+                ? std::to_string(port.index)
+                : port.alias;
+            gearboxPortMap[key] = port;
         }
     }
     return gearboxPortMap;

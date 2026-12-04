@@ -11082,27 +11082,32 @@ const gearbox_phy_t* PortsOrch::getGearboxPhy(const Port &port)
 
 std::string PortsOrch::gearboxInterfaceKey(const Port &port) const
 {
-    // Returns the m_gearboxInterfaceMap key for the given port. Prefers
-    // the SONiC port alias (new gearbox_config.json schema with 'alias');
-    // falls back to std::to_string(port.m_index) for backward compatibility
-    // with HWSKUs whose gearbox_config.json doesn't have an 'alias' field.
     if (m_gearboxInterfaceMap.find(port.m_alias) != m_gearboxInterfaceMap.end())
     {
         return port.m_alias;
+    }
+    for (const auto &entry : m_gearboxInterfaceMap)
+    {
+        if (entry.second.name == port.m_alias)
+        {
+            return entry.first;
+        }
     }
     return std::to_string(port.m_index);
 }
 
 std::string PortsOrch::gearboxPortKey(const Port &port) const
 {
-    // Returns the m_gearboxPortMap key for the given port. Same fallback
-    // scheme as gearboxInterfaceKey(): prefers port.m_alias (new
-    // phy*_config.json schema with 'alias'); falls back to
-    // std::to_string(port.m_index) for HWSKUs whose phy*_config.json
-    // doesn't have an 'alias' field.
     if (m_gearboxPortMap.find(port.m_alias) != m_gearboxPortMap.end())
     {
         return port.m_alias;
+    }
+    for (const auto &entry : m_gearboxPortMap)
+    {
+        if (entry.second.name == port.m_alias)
+        {
+            return entry.first;
+        }
     }
     return std::to_string(port.m_index);
 }
