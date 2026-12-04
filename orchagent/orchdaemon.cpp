@@ -1266,14 +1266,46 @@ extern "C" void __gcov_dump(void);
 extern "C" void __gcov_reset(void);
 #endif
 
-void exit_if_graceful_shutdown_requested(void (*exit_fn)(int))
+void terminate_process_on_signal_impl(int signo,
+                                      OrchSigactionFn sigaction_fn,
+                                      OrchSigprocmaskFn sigprocmask_fn,
+                                      OrchRaiseFn raise_fn,
+                                      OrchExitFn exit_fn)
+{
+    struct sigaction sigact = {};
+    sigemptyset(&sigact.sa_mask);
+    sigact.sa_handler = SIG_DFL;
+    sigaction_fn(signo, &sigact, nullptr);
+
+    sigset_t sigset;
+    sigemptyset(&sigset);
+    sigaddset(&sigset, signo);
+    sigprocmask_fn(SIG_UNBLOCK, &sigset, nullptr);
+
+    raise_fn(signo);
+
+    // Only reached if the signal did not terminate the process.
+    exit_fn(128 + signo);
+}
+
+// LCOV_EXCL_START: only runs in a process that dies from the signal, so gcov counters are never written
+void terminate_process_on_signal(int signo)
+{
+    terminate_process_on_signal_impl(signo, ::sigaction, ::sigprocmask, ::raise, ::_exit);
+    __builtin_unreachable();
+}
+// LCOV_EXCL_STOP
+
+void exit_if_graceful_shutdown_requested(void (*terminate_fn)(int))
 {
     if (gOrchShutdownRequested == 0)
     {
         return;
     }
 
-    SWSS_LOG_NOTICE("Exiting on graceful shutdown request (signal %d) without running destructors", gOrchShutdownRequested);
+    const int signo = gOrchShutdownRequested;
+
+    SWSS_LOG_NOTICE("Exiting on graceful shutdown request (signal %d) without running destructors", signo);
 
     /*
      * Drain the async swss recorder before exiting: setAsync(false) stops the
@@ -1283,15 +1315,17 @@ void exit_if_graceful_shutdown_requested(void (*exit_fn)(int))
 
 #ifdef GCOV_ENABLED
     /*
-     * _exit() skips libgcov's exit hook, so persist coverage data explicitly.
-     * Reset the counters afterwards so a unit-test caller passing a
-     * non-exiting exit_fn still dumps the remainder of its run at exit.
+     * Terminating via a signal skips libgcov's exit hook, so persist coverage
+     * data explicitly. Reset the counters afterwards so a unit-test caller
+     * passing a non-terminating terminate_fn still dumps the remainder of its
+     * run at exit.
      */
     __gcov_dump();
     __gcov_reset(); // LCOV_EXCL_LINE (resets its own arc counter, so it can never self-report)
 #endif
 
-    exit_fn(0);
+    // Die from the original signal, not exit(0); see terminate_process_on_signal().
+    terminate_fn(signo);
 }
 
 /*
