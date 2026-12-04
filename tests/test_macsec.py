@@ -897,6 +897,112 @@ class TestMACsec(object):
         # Clear MACsec enabled on Ethernet0
         ConfigTable(dvs, "PORT")["Ethernet0"] = {"macsec" : ""}
 
+    def test_macsec_enable_skips_sc_without_sa(self, dvs: conftest.DockerVirtualSwitch, testlog):
+        # Re-enabling a port must not attach the flow of a receive SC whose SAs
+        # are gone: deleting that SC later removes the ACL entry while the flow
+        # is still attached, and some SAIs then refuse to remove the flow.
+        port_name = "Ethernet0"
+        local_mac_address = "00-15-5D-78-FF-C1"
+        peer_mac_address = "00-15-5D-78-FF-C2"
+        macsec_port_identifier = 1
+        an = 0
+        sak = "0" * 32
+        auth_key = "0" * 32
+        packet_number = 1
+        ssci = 1
+        salt = "0" * 24
+
+        wpa = WPASupplicantMock(dvs)
+        asic_db = dvs.get_asic_db()
+
+        def macsec_flow_actions(stage):
+            tables = {
+                key for key in asic_db.get_keys("ASIC_STATE:SAI_OBJECT_TYPE_ACL_TABLE")
+                if asic_db.get_entry("ASIC_STATE:SAI_OBJECT_TYPE_ACL_TABLE", key).get(
+                    "SAI_ACL_TABLE_ATTR_ACL_STAGE") == stage}
+            actions = []
+            for key in asic_db.get_keys("ASIC_STATE:SAI_OBJECT_TYPE_ACL_ENTRY"):
+                entry = asic_db.get_entry("ASIC_STATE:SAI_OBJECT_TYPE_ACL_ENTRY", key)
+                if (entry.get("SAI_ACL_ENTRY_ATTR_TABLE_ID") in tables
+                        and "SAI_ACL_ENTRY_ATTR_ACTION_MACSEC_FLOW" in entry):
+                    actions.append(entry["SAI_ACL_ENTRY_ATTR_ACTION_MACSEC_FLOW"])
+            return actions
+
+        def wait_attached(stage, attached):
+            for _ in range(30):
+                actions = macsec_flow_actions(stage)
+                if actions and all((a != "disabled") == attached for a in actions):
+                    return
+                time.sleep(1)
+            assert False, "{} MACsec flow attached != {}".format(stage, attached)
+
+        self.init_macsec(
+            wpa,
+            port_name,
+            local_mac_address,
+            macsec_port_identifier)
+        self.establish_macsec(
+            wpa,
+            port_name,
+            local_mac_address,
+            peer_mac_address,
+            macsec_port_identifier,
+            an,
+            sak,
+            packet_number,
+            auth_key,
+            ssci,
+            salt)
+
+        # The peer is gone: its receive SC is left without SAs
+        wpa.set_enable_receive_sa(
+            port_name, peer_mac_address, macsec_port_identifier, an, False)
+        wpa.delete_receive_sa(
+            port_name, peer_mac_address, macsec_port_identifier, an)
+        assert macsec_flow_actions("SAI_ACL_STAGE_INGRESS_MACSEC") == ["disabled"]
+
+        # The transmit SC still has an SA, so its flow tracks the enable flip
+        # and marks when orchagent has processed each update
+        wpa.config_macsec_port(port_name, {"enable": False})
+        wait_attached("SAI_ACL_STAGE_EGRESS_MACSEC", False)
+        wpa.config_macsec_port(port_name, {"enable": True})
+        wait_attached("SAI_ACL_STAGE_EGRESS_MACSEC", True)
+
+        # Egress is updated before ingress in the same pass, so hold the
+        # check a few seconds to catch an ingress attach landing just after
+        for _ in range(3):
+            assert macsec_flow_actions("SAI_ACL_STAGE_INGRESS_MACSEC") == ["disabled"]
+            time.sleep(1)
+
+        # The SC's first new SA still attaches its flow
+        wpa.create_receive_sa(
+            port_name,
+            peer_mac_address,
+            macsec_port_identifier,
+            an,
+            sak,
+            auth_key,
+            packet_number,
+            ssci,
+            salt)
+        wpa.set_enable_receive_sa(
+            port_name, peer_mac_address, macsec_port_identifier, an, True)
+        wait_attached("SAI_ACL_STAGE_INGRESS_MACSEC", True)
+
+        wpa.set_enable_receive_sa(
+            port_name, peer_mac_address, macsec_port_identifier, an, False)
+        wpa.delete_receive_sa(
+            port_name, peer_mac_address, macsec_port_identifier, an)
+        wpa.delete_receive_sc(
+            port_name, peer_mac_address, macsec_port_identifier)
+        wpa.set_enable_transmit_sa(
+            port_name, local_mac_address, macsec_port_identifier, an, False)
+        wpa.delete_transmit_sa(
+            port_name, local_mac_address, macsec_port_identifier, an)
+        wpa.delete_transmit_sc(
+            port_name, local_mac_address, macsec_port_identifier)
+        wpa.deinit_macsec_port(port_name)
+
 
 # Add Dummy always-pass test at end as workaroud
 # for issue when Flaky fail on final test it invokes module tear-down
