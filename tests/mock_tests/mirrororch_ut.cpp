@@ -1095,7 +1095,7 @@ TEST_F(HwsflowSessionTest, SessionRejectedWithoutSaiCapabilityOrWithErspanFields
     gPolicerOrch->m_policerRefCounts["policer1"] = 0;
     for (const FieldValueTuple& field : vector<FieldValueTuple>{{"gre_type", "0x88be"}, {"policer", "policer1"},
                                                                {"queue", "0"}, {"direction", "RX"},
-                                                               {"src_port", "Ethernet0"}})
+                                                               {"direction", "TX"}, {"src_port", "Ethernet0"}})
     {
         auto fields = valid;
         fields.push_back(field);
@@ -1125,6 +1125,12 @@ TEST_F(HwsflowSessionTest, SessionRejectedWithoutSaiCapabilityOrWithErspanFields
     withoutTruncate.erase(withoutTruncate.begin() + 4);
     ASSERT_EQ(gMirrorOrch->createEntry("hws2", withoutTruncate), task_success);
     EXPECT_EQ(gMirrorOrch->m_syncdMirrors.at("hws2").truncateSize, 128u);
+    EXPECT_EQ(gMirrorOrch->deleteEntry("hws2"), task_success);
+
+    // YANG defaults direction to BOTH. An HWSFLOW session accepts it and ignores it.
+    auto withBoth = valid;
+    withBoth.emplace_back("direction", "BOTH");
+    ASSERT_EQ(gMirrorOrch->createEntry("hws2", withBoth), task_success);
     EXPECT_EQ(gMirrorOrch->deleteEntry("hws2"), task_success);
 }
 

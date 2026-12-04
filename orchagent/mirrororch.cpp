@@ -587,7 +587,8 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
             return task_process_status::task_invalid_entry;
         }
         if (!src_ip_initialized || !dst_ip_initialized || entry.sampleRate < 2 ||
-            gre_type_initialized || queue_initialized || !entry.policer.empty() || !entry.direction.empty() ||
+            gre_type_initialized || queue_initialized || !entry.policer.empty() ||
+            (!entry.direction.empty() && entry.direction != MIRROR_BOTH_DIRECTION) ||
             entry.sourceConfigured || !entry.dst_port.empty())
         {
             SWSS_LOG_ERROR("Invalid HWSFLOW session %s configuration", key.c_str());
