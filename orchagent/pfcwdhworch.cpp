@@ -707,8 +707,9 @@ void PfcWdHwOrch::clearStatHistorySamples(sai_object_id_t portId, sai_object_id_
     // deletions that keep a period the queue was not watched from being charged
     // on the next poll.
     getCountersTable()->hdel(sai_serialize_object_id(queueId), "SAI_QUEUE_ATTR_PAUSE_STATUS_last");
-    getCountersTable()->hdel(sai_serialize_object_id(portId),
-                             SAI_PORT_STAT_PFC_PREFIX + to_string(tc) + "_RX_PKTS_last");
+    const string rxKey = SAI_PORT_STAT_PFC_PREFIX + to_string(tc) + "_RX_PKTS";
+    getCountersTable()->hdel(sai_serialize_object_id(portId), rxKey + "_last");
+    getCountersTable()->hdel(sai_serialize_object_id(portId), rxKey + "_stepped_back");
 }
 
 bool PfcWdHwOrch::stopWdOnPort(const Port& port)

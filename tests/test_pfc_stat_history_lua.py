@@ -142,6 +142,48 @@ class TestPfcStatHistoryLua:
         assert hist.field(RECENT) is None
         assert hist.field(TOTAL) is None
 
+    def test_rx_rebound_after_a_stale_read_is_not_new_pfc(self, hist):
+        hist.poll(rx=20, paused=False)
+        hist.poll(rx=20, paused=False)
+        # an older read lands, then the next fresh read shows the same count
+        hist.poll(rx=15, paused=False)
+        hist.poll(rx=20, paused=False)
+
+        assert hist.field(RECENT) is None
+        assert hist.field(TOTAL) is None
+        assert hist.field(RECENT_TS) is None
+        assert hist.field(RX4 + "_last") == "20"
+        assert hist.field(RX4 + "_stepped_back") is None
+
+    def test_rx_reset_counts_pfc_from_the_low_read(self, hist):
+        hist.poll(rx=20, paused=False)
+        hist.poll(rx=20, paused=False)
+        # the counter resets: the first low read alone could be a stale one
+        hist.poll(rx=3, paused=False)
+        assert hist.field(RECENT) is None
+        assert hist.field(RX4 + "_last") == "20"
+        assert hist.field(RX4 + "_stepped_back") == "3"
+
+        period_start = hist.poll_timestamp()
+        hist.poll(rx=5, paused=False)
+
+        assert hist.field(RECENT_TS) == period_start
+        assert hist.field(RECENT) == str(POLL_US)
+        assert hist.field(TOTAL) == str(POLL_US)
+        assert hist.field(RX4 + "_last") == "5"
+        assert hist.field(RX4 + "_stepped_back") is None
+
+    def test_rx_reset_while_quiet_stays_quiet(self, hist):
+        hist.poll(rx=20, paused=False)
+        hist.poll(rx=20, paused=False)
+        hist.poll(rx=0, paused=False)
+        hist.poll(rx=0, paused=False)
+        hist.poll(rx=0, paused=False)
+
+        assert hist.field(RECENT) is None
+        assert hist.field(TOTAL) is None
+        assert hist.field(RX4 + "_last") == "0"
+
     def test_idle_queue_records_nothing(self, hist):
         hist.poll(rx=0, paused=False)
         hist.poll(rx=0, paused=False)

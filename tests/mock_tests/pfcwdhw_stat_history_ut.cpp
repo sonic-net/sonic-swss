@@ -263,12 +263,14 @@ namespace pfcwdhw_stat_history_test
     {
         m_counters_table->hset(queueKey(4), "SAI_QUEUE_ATTR_PAUSE_STATUS_last", "true");
         m_counters_table->hset(portKey(), "SAI_PORT_STAT_PFC_4_RX_PKTS_last", "90");
+        m_counters_table->hset(portKey(), "SAI_PORT_STAT_PFC_4_RX_PKTS_stepped_back", "80");
         m_counters_table->hset(portKey(), "EST_PORT_STAT_PFC_4_RECENT_PAUSE_TIME_US", "3000");
 
         m_pfcwd_hw_orch->enableStatHistory(m_port);
 
         EXPECT_FALSE(hasField(queueKey(4), "SAI_QUEUE_ATTR_PAUSE_STATUS_last"));
         EXPECT_FALSE(hasField(portKey(), "SAI_PORT_STAT_PFC_4_RX_PKTS_last"));
+        EXPECT_FALSE(hasField(portKey(), "SAI_PORT_STAT_PFC_4_RX_PKTS_stepped_back"));
         EXPECT_TRUE(hasField(portKey(), "EST_PORT_STAT_PFC_4_RECENT_PAUSE_TIME_US"));
     }
 
@@ -305,6 +307,7 @@ namespace pfcwdhw_stat_history_test
         m_counters_table->set(portKey(), {
             { "SAI_PORT_STAT_PFC_4_RX_PKTS", "100" },
             { "SAI_PORT_STAT_PFC_4_RX_PKTS_last", "90" },
+            { "SAI_PORT_STAT_PFC_4_RX_PKTS_stepped_back", "80" },
             { "SAI_PORT_STAT_PFC_3_RX_PKTS_last", "7" },
             { "EST_PORT_STAT_PFC_4_RX_PAUSE_DURATION_US", "5000" },
             { "EST_PORT_STAT_PFC_4_RECENT_PAUSE_TIME_US", "3000" },
@@ -318,6 +321,7 @@ namespace pfcwdhw_stat_history_test
         EXPECT_TRUE(hasField(queueKey(4), "SAI_QUEUE_ATTR_PAUSE_STATUS"));
 
         EXPECT_FALSE(hasField(portKey(), "SAI_PORT_STAT_PFC_4_RX_PKTS_last"));
+        EXPECT_FALSE(hasField(portKey(), "SAI_PORT_STAT_PFC_4_RX_PKTS_stepped_back"));
         EXPECT_TRUE(hasField(portKey(), "SAI_PORT_STAT_PFC_3_RX_PKTS_last"));
         EXPECT_TRUE(hasField(portKey(), "SAI_PORT_STAT_PFC_4_RX_PKTS"));
         EXPECT_TRUE(hasField(portKey(), "EST_PORT_STAT_PFC_4_RX_PAUSE_DURATION_US"));
