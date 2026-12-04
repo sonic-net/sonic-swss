@@ -58,6 +58,63 @@ through its `clean` input or a `Bazel-Clean: true` trailer on the PR head commit
 
 ## What CI checks
 
+### Merge-queue policy and rollout
+
+The Bazel workflow runs on PRs, pushes to `master`, and `merge_group` events.
+The separate `Merge readiness` workflow reports a commit status named
+`Merge readiness` using code checked out from the trusted default branch,
+never code from a PR or queue branch.
+
+On PR heads, the status preserves the existing mandatory checks: the Azure
+pipeline and its AMD64, ARM64, ARMHF, Docker and VS-test checks, EasyCLA,
+Semgrep, and VS coverage. Bazel is **not mandatory on PRs**. If a required
+check has reported against the test-merge commit, that result takes precedence
+over its PR-head result. Expected GitHub App identities are preserved for
+EasyCLA, Semgrep and coverage.
+
+On queue commits, the status requires successful `Bazel production (AMD64)`
+and `Bazel production (ARM64)` jobs, and ignores the PR-only checks. Skipped,
+cancelled or neutral Bazel jobs do not satisfy the queue policy. Other workflows
+do not subscribe to `merge_group`; the Azure push trigger already includes
+only `master` and release branches, not `gh-readonly-queue/*`.
+
+The reporter reconciles all open PRs targeting `master` and current queue refs
+on CI events, including Bazel workflow completion. It does not subscribe to
+`merge_group` itself, keeping its write-enabled workflow off queue refs.
+A 15-minute scheduled reconciliation catches missed events and
+coalesced workflow runs. This avoids holding a hosted runner while waiting for
+Azure pipelines that can exceed GitHub's six-hour job limit. Missing or pending
+results never pass the gate. Unchanged gate states are not reposted, and an
+absent pending status is left absent, which also blocks merging.
+
+After this change is merged, a repository administrator must:
+
+1. Run `Merge readiness` manually once and verify its reports on existing PRs.
+2. Replace the individual required status checks in the `master` protection
+   rule with **only** `Merge readiness`, selecting GitHub Actions as its source.
+   Do not additionally require the individual Bazel checks: that would also
+   make Bazel mandatory on PRs. Keep review and other non-CI protections.
+3. Enable **Require merge queue** for `master`, with an allowed merge method
+   such as squash. Start with build concurrency 1, merge limits 1, and a
+   180-minute status timeout to allow the 90-minute Bazel jobs plus runner
+   scheduling and status reconciliation.
+4. Enqueue a test PR. Verify both Bazel jobs build the queue SHA, the
+   `Merge readiness` status passes on that SHA, and PR-only CI is not rerun
+   or awaited in the queue.
+
+These settings are not changed by merging a workflow PR. Do not remove the
+existing required checks before the reporter is available on `master`. If new
+mandatory PR checks are introduced later, update `PR_CHECKS` in
+`.github/scripts/merge_readiness.py` as part of the same policy change.
+
+Run the gate's focused tests locally with:
+
+```sh
+python3 -m unittest discover -s .github/scripts/tests -v
+```
+
+### Production validation
+
 The Bazel workflow builds the normal Trixie release configuration on native
 AMD64 and ARM64 runners. It queries production programs through
 `//dist:cpp_binaries`, builds each label and the aggregate, and verifies exactly
