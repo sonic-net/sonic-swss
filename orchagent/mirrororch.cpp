@@ -1355,27 +1355,13 @@ bool MirrorOrch::hasConfiguredSampleBinding(const string& name)
 
 MirrorOrch::SamplingMode MirrorOrch::configuredSamplingMode() const
 {
-    bool sflow = false, mirror = false;
-    auto readConfig = [&](swss::DBConnector& db) {
-        vector<FieldValueTuple> fields;
-        vector<string> keys;
-        sflow |= Table(&db, "SFLOW").get("global", fields);
-        Table(&db, PORT_MIRROR_SAMPLE_TABLE).getKeys(keys);
-        mirror |= !keys.empty();
-    };
-    readConfig(m_configDb);
-    if (swss::SonicDBConfig::isGlobalInit())
-    {
-        for (const auto& ns : swss::SonicDBConfig::getNamespaces())
-        {
-            if (ns == m_configDb.getNamespace())
-            {
-                continue;
-            }
-            swss::DBConnector db("CONFIG_DB", 1000, false, ns);
-            readConfig(db);
-        }
-    }
+    vector<FieldValueTuple> fields;
+    const bool sflow = Table(&m_configDb, "SFLOW").get("global", fields);
+
+    vector<string> bindingKeys;
+    Table(&m_configDb, PORT_MIRROR_SAMPLE_TABLE).getKeys(bindingKeys);
+    const bool mirror = !bindingKeys.empty();
+
     if (sflow && mirror)
     {
         SWSS_LOG_ERROR("Both SFLOW|global and PORT_MIRROR_SAMPLE are configured; remove the conflict and restart orchagent");
