@@ -15,6 +15,7 @@
 #include "directory.h"
 #include "saihelper.h"
 #include "policerorch.h"
+#include "warm_restart.h"
 
 using namespace std;
 using namespace swss;
@@ -116,7 +117,8 @@ static acl_rule_attr_lookup_t aclL3ActionLookup =
     { ACTION_REDIRECT_ACTION,                  SAI_ACL_ENTRY_ATTR_ACTION_REDIRECT },
     { ACTION_DO_NOT_NAT_ACTION,                SAI_ACL_ENTRY_ATTR_ACTION_NO_NAT },
     { ACTION_DISABLE_TRIM,                     SAI_ACL_ENTRY_ATTR_ACTION_PACKET_TRIM_DISABLE },
-    { ACTION_POLICER_ACTION,                   SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER }
+    { ACTION_POLICER_ACTION,                   SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER },
+    { ACTION_TC,                               SAI_ACL_ENTRY_ATTR_ACTION_SET_TC }
 };
 
 static acl_rule_attr_lookup_t aclInnerActionLookup =
@@ -766,9 +768,50 @@ AclTableTypeBuilder& AclTableTypeBuilder::withBindPointType(sai_acl_bind_point_t
     return *this;
 }
 
+/*
+ * Returns true if the platform/SAI implements the given ACL table match field.
+ *
+ * Uses sai_query_attribute_capability() for SAI_OBJECT_TYPE_ACL_TABLE. If the
+ * capability query itself is not implemented (SAI_STATUS_NOT_IMPLEMENTED /
+ * SAI_STATUS_NOT_SUPPORTED) we preserve the historical behavior and assume the
+ * field is supported, so platforms that do not implement the query are
+ * unaffected. Any other (genuine) query failure treats the field as unsupported.
+ */
+static bool isAclTableMatchFieldSupported(sai_acl_table_attr_t matchField)
+{
+    sai_attr_capability_t capability = {};
+    sai_status_t status = sai_query_attribute_capability(
+        gSwitchId, SAI_OBJECT_TYPE_ACL_TABLE, matchField, &capability);
+
+    if (status == SAI_STATUS_SUCCESS)
+    {
+        return capability.create_implemented;
+    }
+
+    // Preserve historical behavior only when the capability query itself is unsupported.
+    if (status == SAI_STATUS_NOT_IMPLEMENTED || status == SAI_STATUS_NOT_SUPPORTED)
+    {
+        SWSS_LOG_INFO("sai_query_attribute_capability(ACL_TABLE, %d) returned %d; "
+                      "assuming match field is supported", matchField, status);
+        return true;
+    }
+
+    SWSS_LOG_WARN("sai_query_attribute_capability(ACL_TABLE, %d) returned %d; "
+                  "treating match field as unsupported", matchField, status);
+    return false;
+}
+
 AclTableTypeBuilder& AclTableTypeBuilder::withMatch(shared_ptr<AclTableMatchInterface> match)
 {
-    m_tableType.m_matches.emplace(match->getId(), match);
+    auto matchField = match->getId();
+    if (!isAclTableMatchFieldSupported(matchField))
+    {
+        const auto *meta = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_ACL_TABLE, matchField);
+        SWSS_LOG_NOTICE("Skipping ACL table match field %s: not supported by the platform",
+                        meta ? meta->attridname : std::to_string(static_cast<int>(matchField)).c_str());
+        return *this;
+    }
+    m_tableType.m_matches.emplace(matchField, match);
     return *this;
 }
 
@@ -1973,6 +2016,10 @@ shared_ptr<AclRule> AclRule::makeShared(AclOrch *acl, MirrorOrch *mirror, DTelOr
         {
             return make_shared<AclRuleUnderlaySetDscp>(acl, rule, table, m_metadataMgr);
         }
+        else if (action == ACTION_DSCP)
+        {
+            return make_shared<AclRulePacket>(acl, rule, table);
+        }
         else if (aclDTelActionLookup.find(action) != aclDTelActionLookup.cend())
         {
             if (!dtel)
@@ -2221,6 +2268,22 @@ bool AclRulePacket::validateAddAction(string attr_name, string _attr_value)
         }
         actionData.parameter.oid = param_id;
     }
+    else if (attr_name == ACTION_DSCP || attr_name == ACTION_TC)
+    {
+        try
+        {
+            actionData.parameter.u8 = to_uint<uint8_t>(attr_value, 0,
+                attr_name == ACTION_DSCP ? 0x3F : 0xFF);
+        }
+        catch (const exception &e)
+        {
+            SWSS_LOG_ERROR("Invalid %s value '%s': %s", attr_name.c_str(), attr_value.c_str(), e.what());
+            return false;
+        }
+        actionData.enable = true;
+        return setAction(attr_name == ACTION_DSCP ?
+            SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP : SAI_ACL_ENTRY_ATTR_ACTION_SET_TC, actionData);
+    }
     // SET_POLICER attaches a policer (by name -> OID) to the ACL entry.
     else if (attr_name == ACTION_POLICER_ACTION)
     {
@@ -2357,16 +2420,18 @@ bool AclRulePacket::validate()
         return false;
     }
 
-    size_t nonPolicerActions = 0;
+    size_t nonModifierActions = 0;
     for (const auto& action : m_actions)
     {
-        if (action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER)
+        if (action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER &&
+            action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP &&
+            action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_TC)
         {
-            nonPolicerActions++;
+            nonModifierActions++;
         }
     }
 
-    if (nonPolicerActions > 1)
+    if (nonModifierActions > 1)
     {
         return false;
     }
@@ -3735,9 +3800,8 @@ void AclOrch::init(vector<TableConnector>& connectors, PortsOrch *portOrch, Mirr
     string platform = getenv("platform") ? getenv("platform") : "";
     string sub_platform = getenv("sub_platform") ? getenv("sub_platform") : "";
     if (platform == BRCM_PLATFORM_SUBSTRING ||
-            platform == CISCO_8000_PLATFORM_SUBSTRING ||
+            isCiscoPlatform(platform) ||
             platform == MLNX_PLATFORM_SUBSTRING ||
-            platform == BFN_PLATFORM_SUBSTRING  ||
             platform == MRVL_PRST_PLATFORM_SUBSTRING ||
             platform == MRVL_TL_PLATFORM_SUBSTRING ||
             platform == NPS_PLATFORM_SUBSTRING ||
@@ -3796,7 +3860,7 @@ void AclOrch::init(vector<TableConnector>& connectors, PortsOrch *portOrch, Mirr
     // In Mellanox platform, V4 and V6 rules are stored in different tables
     // In Broadcom DNX platform also, V4 and V6 rules are stored in different tables
     if (platform == MLNX_PLATFORM_SUBSTRING ||
-        platform == CISCO_8000_PLATFORM_SUBSTRING ||
+        isCiscoPlatform(platform) ||
         platform == MRVL_PRST_PLATFORM_SUBSTRING ||
         platform == XS_PLATFORM_SUBSTRING ||
         platform == CLX_PLATFORM_SUBSTRING ||
@@ -4316,10 +4380,10 @@ void AclOrch::putAclActionCapabilityInDB(acl_stage_type_t stage)
     string delimiter;
     ostringstream acl_action_value_stream;
     ostringstream is_action_list_mandatory_stream;
-    acl_rule_attr_lookup_t metadataActionLookup = {};
-    if (isAclMetaDataSupported())
+    auto metadataActionLookup = aclMetadataDscpActionLookup;
+    if (!isAclMetaDataSupported())
     {
-        metadataActionLookup = aclMetadataDscpActionLookup;
+        metadataActionLookup.erase(ACTION_META_DATA);
     }
     for (const auto& action_map: {aclL3ActionLookup, aclMirrorStageLookup, aclDTelActionLookup, metadataActionLookup, aclInnerActionLookup})
     {
@@ -4465,6 +4529,7 @@ AclOrch::AclOrch(vector<TableConnector>& connectors, DBConnector* stateDb, Switc
 {
     SWSS_LOG_ENTER();
 
+    m_isWarmRestoreStage = WarmStart::isWarmStart();
     init(connectors, portOrch, mirrorOrch, neighOrch, routeOrch);
 
     /* Initialize retry caches for rule consumers so that resource-exhaustion
@@ -6452,7 +6517,12 @@ void AclOrch::registerFlexCounter(const AclRule& rule)
         serializedCounterStatAttrs.insert(sai_serialize_attr_id(*meta));
     }
 
-    m_flex_counter_manager.setCounterIdList(rule.getCounterOid(), CounterType::ACL_COUNTER, serializedCounterStatAttrs);
+    // During warm restore syncd has no VID->RID mapping for new ACL counters
+    // until APPLY_VIEW; onWarmBootEnd() registers them for polling instead.
+    if (!m_isWarmRestoreStage)
+    {
+        m_flex_counter_manager.setCounterIdList(rule.getCounterOid(), CounterType::ACL_COUNTER, serializedCounterStatAttrs);
+    }
     m_countersDb.hset(COUNTERS_ACL_COUNTER_RULE_MAP, ruleIdentifier, counterOidStr);
 }
 
@@ -6461,6 +6531,23 @@ void AclOrch::deregisterFlexCounter(const AclRule& rule)
     auto ruleIdentifier = generateAclRuleIdentifierInCountersDb(rule);
     m_countersDb.hdel(COUNTERS_ACL_COUNTER_RULE_MAP, ruleIdentifier);
     m_flex_counter_manager.clearCounterIdList(rule.getCounterOid());
+}
+
+void AclOrch::onWarmBootEnd()
+{
+    SWSS_LOG_ENTER();
+
+    m_isWarmRestoreStage = false;
+    for (const auto& table : m_AclTables)
+    {
+        for (const auto& rule : table.second.rules)
+        {
+            if (rule.second->hasCounter())
+            {
+                registerFlexCounter(*rule.second);
+            }
+        }
+    }
 }
 
 string AclOrch::generateAclRuleIdentifierInCountersDb(const AclRule& rule) const

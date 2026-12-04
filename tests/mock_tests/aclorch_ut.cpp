@@ -1,5 +1,11 @@
 #include "ut_helper.h"
 #include "flowcounterrouteorch.h"
+#include "mock_sai_capability_wrap.h"
+#define private public
+#include "warm_restart.h"
+#undef private
+
+#include <cstring>
 
 extern sai_object_id_t gSwitchId;
 
@@ -106,6 +112,7 @@ namespace aclorch_test
 
     TEST_F(AclTest, Create_L3_Acl_Table)
     {
+        hftelorch_sai_wrap_ut::HFTelSaiHookGuard guard(hftelorch_sai_wrap_ut::setSaiHookAllSupported);
         AclTable acltable; /* this test shouldn't trigger a call to gAclOrch because it's nullptr */
         AclTableTypeBuilder builder;
         auto l3TableType = builder
@@ -147,6 +154,163 @@ namespace aclorch_test
         SaiAttributeList attr_list(SAI_OBJECT_TYPE_ACL_TABLE, v, false);
 
         ASSERT_TRUE(Check::AttrListEq(SAI_OBJECT_TYPE_ACL_TABLE, res->attr_list, attr_list));
+    }
+
+    /*
+     * The following tests cover AclTableTypeBuilder::withMatch() gating each ACL
+     * table match field on sai_query_attribute_capability(SAI_OBJECT_TYPE_ACL_TABLE,
+     * <field>). A match field is only added when the platform reports it as
+     * supported (create_implemented); when the capability query is unimplemented
+     * the field is assumed supported so existing platforms are unaffected.
+     */
+
+    /*
+     * Field reported unsupported by the platform is dropped from the table type,
+     * while supported fields are retained.
+     */
+    TEST_F(AclTest, MatchFieldCapabilityGate_DropsUnsupportedField)
+    {
+        sai_cap_ut::AttrCapabilityOverrideGuard guard(
+            [](sai_object_type_t objectType, sai_attr_id_t attrId,
+               sai_attr_capability_t *cap, sai_status_t *status) -> bool {
+                if (objectType != SAI_OBJECT_TYPE_ACL_TABLE)
+                {
+                    return false;
+                }
+                std::memset(cap, 0, sizeof(*cap));
+                bool supported = (attrId != SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID);
+                cap->create_implemented = supported;
+                cap->set_implemented = supported;
+                cap->get_implemented = supported;
+                *status = SAI_STATUS_SUCCESS;
+                return true;
+            });
+
+        AclTableTypeBuilder builder;
+        auto tableType = builder
+            .withName("TEST_TABLE_TYPE")
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_SRC_IP))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_DST_IP))
+            .build();
+
+        const auto &matches = tableType.getMatches();
+        EXPECT_EQ(matches.count(SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID), 0U);
+        EXPECT_EQ(matches.count(SAI_ACL_TABLE_ATTR_FIELD_SRC_IP), 1U);
+        EXPECT_EQ(matches.count(SAI_ACL_TABLE_ATTR_FIELD_DST_IP), 1U);
+    }
+
+    /*
+     * When the capability query itself is not implemented, the field is assumed
+     * supported (preserves behavior on platforms that do not implement the query).
+     */
+    TEST_F(AclTest, MatchFieldCapabilityGate_QueryUnimplementedKeepsField)
+    {
+        sai_cap_ut::AttrCapabilityOverrideGuard guard(
+            [](sai_object_type_t objectType, sai_attr_id_t /*attrId*/,
+               sai_attr_capability_t * /*cap*/, sai_status_t *status) -> bool {
+                if (objectType != SAI_OBJECT_TYPE_ACL_TABLE)
+                {
+                    return false;
+                }
+                *status = SAI_STATUS_NOT_IMPLEMENTED;
+                return true;
+            });
+
+        AclTableTypeBuilder builder;
+        auto tableType = builder
+            .withName("TEST_TABLE_TYPE")
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID))
+            .build();
+
+        EXPECT_EQ(tableType.getMatches().count(SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID), 1U);
+    }
+
+    /* Field reported supported by the platform is retained. */
+    TEST_F(AclTest, MatchFieldCapabilityGate_SupportedFieldKept)
+    {
+        sai_cap_ut::AttrCapabilityOverrideGuard guard(
+            [](sai_object_type_t objectType, sai_attr_id_t /*attrId*/,
+               sai_attr_capability_t *cap, sai_status_t *status) -> bool {
+                if (objectType != SAI_OBJECT_TYPE_ACL_TABLE)
+                {
+                    return false;
+                }
+                std::memset(cap, 0, sizeof(*cap));
+                cap->create_implemented = true;
+                cap->set_implemented = true;
+                cap->get_implemented = true;
+                *status = SAI_STATUS_SUCCESS;
+                return true;
+            });
+
+        AclTableTypeBuilder builder;
+        auto tableType = builder
+            .withName("TEST_TABLE_TYPE")
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID))
+            .build();
+
+        EXPECT_EQ(tableType.getMatches().count(SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID), 1U);
+    }
+
+    /*
+     * SAI_STATUS_NOT_SUPPORTED is the other "query unavailable" status (besides
+     * NOT_IMPLEMENTED) for which the field must be assumed supported, preserving
+     * behavior on platforms that do not implement the capability query.
+     */
+    TEST_F(AclTest, MatchFieldCapabilityGate_QueryNotSupportedKeepsField)
+    {
+        sai_cap_ut::AttrCapabilityOverrideGuard guard(
+            [](sai_object_type_t objectType, sai_attr_id_t /*attrId*/,
+               sai_attr_capability_t * /*cap*/, sai_status_t *status) -> bool {
+                if (objectType != SAI_OBJECT_TYPE_ACL_TABLE)
+                {
+                    return false;
+                }
+                *status = SAI_STATUS_NOT_SUPPORTED;
+                return true;
+            });
+
+        AclTableTypeBuilder builder;
+        auto tableType = builder
+            .withName("TEST_TABLE_TYPE")
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID))
+            .build();
+
+        EXPECT_EQ(tableType.getMatches().count(SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID), 1U);
+    }
+
+    /*
+     * A genuine capability-query failure (a status that is neither SUCCESS nor
+     * NOT_IMPLEMENTED/NOT_SUPPORTED) must NOT be treated as "assume supported".
+     * The field is treated as unsupported and dropped, so a real error cannot
+     * keep an unsupported field and drive the ACL table create into an endless
+     * fail/retry loop. This is the core behavior of the capability-query error
+     * handling fix.
+     */
+    TEST_F(AclTest, MatchFieldCapabilityGate_GenuineQueryFailureDropsField)
+    {
+        sai_cap_ut::AttrCapabilityOverrideGuard guard(
+            [](sai_object_type_t objectType, sai_attr_id_t /*attrId*/,
+               sai_attr_capability_t * /*cap*/, sai_status_t *status) -> bool {
+                if (objectType != SAI_OBJECT_TYPE_ACL_TABLE)
+                {
+                    return false;
+                }
+                *status = SAI_STATUS_FAILURE;
+                return true;
+            });
+
+        AclTableTypeBuilder builder;
+        auto tableType = builder
+            .withName("TEST_TABLE_TYPE")
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_SRC_IP))
+            .build();
+
+        // Every field is dropped because the query failed genuinely.
+        EXPECT_EQ(tableType.getMatches().count(SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID), 0U);
+        EXPECT_EQ(tableType.getMatches().count(SAI_ACL_TABLE_ATTR_FIELD_SRC_IP), 0U);
     }
 
     struct MockAclOrch
@@ -1336,6 +1500,322 @@ namespace aclorch_test
         }
     }
 
+    struct AclDscpActionTest : public AclOrchTest
+    {
+        string originalPlatform;
+        bool hadPlatform;
+        const string tableType = "TEST_DSCP_TYPE";
+        const string tableName = "TEST_DSCP_TABLE";
+        const string ruleName = "TEST_DSCP_RULE";
+
+        void SetUp() override
+        {
+            const auto platform = getenv("platform");
+            hadPlatform = platform != nullptr;
+            originalPlatform = platform ? platform : "";
+            setenv("platform", VS_PLATFORM_SUBSTRING, 1);
+            AclOrchTest::SetUp();
+        }
+
+        void TearDown() override
+        {
+            AclOrchTest::TearDown();
+            if (hadPlatform)
+            {
+                setenv("platform", originalPlatform.c_str(), 1);
+            }
+            else
+            {
+                unsetenv("platform");
+            }
+        }
+
+        void createTable(MockAclOrch &orch, const string &match = MATCH_SRC_IP,
+                         const string &actions = ACTION_DSCP, const string &stage = STAGE_INGRESS)
+        {
+            orch.doAclTableTypeTask({
+                { tableType, SET_COMMAND,
+                  { { ACL_TABLE_TYPE_MATCHES, match },
+                    { ACL_TABLE_TYPE_ACTIONS, actions },
+                    { ACL_TABLE_TYPE_BPOINT_TYPES, BIND_POINT_TYPE_PORT } } }
+            });
+            orch.doAclTableTask({
+                { tableName, SET_COMMAND,
+                  { { ACL_TABLE_TYPE, tableType },
+                    { ACL_TABLE_STAGE, stage },
+                    { ACL_TABLE_PORTS, "1,2" } } }
+            });
+            ASSERT_TRUE(orch.getAclTable(tableName));
+        }
+    };
+
+    TEST_F(AclDscpActionTest, Rewrite)
+    {
+        auto orch = createAclOrch();
+        for (const auto &stage : { STAGE_INGRESS, STAGE_EGRESS })
+        {
+            for (const auto ipv6 : { false, true })
+            {
+                SCOPED_TRACE(string(stage) + (ipv6 ? " IPv6" : " IPv4"));
+                const string match = ipv6 ? MATCH_SRC_IPV6 : MATCH_SRC_IP;
+                const string address = ipv6 ? "2001:db8::1/128" : "192.0.2.1/32";
+                ASSERT_NO_FATAL_FAILURE(createTable(*orch, match,
+                    string(ACTION_DSCP) + "," + ACTION_PACKET_ACTION, stage));
+                ASSERT_EQ(orch->getAclTables().size(), 1U);
+
+                int32_t actionList[3];
+                sai_attribute_t attr = {};
+                attr.id = SAI_ACL_TABLE_ATTR_ACL_ACTION_TYPE_LIST;
+                attr.value.s32list = { 3, actionList };
+                ASSERT_EQ(sai_acl_api->get_acl_table_attribute(
+                    orch->getTableById(tableName), 1, &attr), SAI_STATUS_SUCCESS);
+                EXPECT_NE(find(actionList, actionList + attr.value.s32list.count,
+                    SAI_ACL_ACTION_TYPE_SET_DSCP), actionList + attr.value.s32list.count);
+
+                for (const auto forward : { false, true })
+                {
+                    for (const auto &dscp : { "0", "46", "63" })
+                    {
+                        vector<FieldValueTuple> fields = { { match, address } };
+                        if (forward)
+                        {
+                            fields.emplace_back(ACTION_PACKET_ACTION, PACKET_ACTION_FORWARD);
+                        }
+                        fields.emplace_back(ACTION_DSCP, dscp);
+                        orch->doAclRuleTask({
+                            { tableName + "|" + ruleName, SET_COMMAND, fields }
+                        });
+                        const auto rule = orch->getAclRule(tableName, ruleName);
+                        ASSERT_TRUE(rule);
+                        EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP), dscp);
+                        const auto &actions = Portal::AclRuleInternal::getActions(rule);
+                        EXPECT_EQ(actions.count(SAI_ACL_ENTRY_ATTR_ACTION_SET_ACL_META_DATA), 0U);
+                        if (forward)
+                        {
+                            EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_ACTION_PACKET_ACTION),
+                                "SAI_PACKET_ACTION_FORWARD");
+                        }
+                    }
+                    orch->doAclRuleTask({
+                        { tableName + "|" + ruleName, DEL_COMMAND, {} }
+                    });
+                    EXPECT_FALSE(orch->getAclRule(tableName, ruleName));
+                }
+                orch->doAclTableTask({ { tableName, DEL_COMMAND, {} } });
+                EXPECT_TRUE(orch->getAclTables().empty());
+                orch->doAclTableTypeTask({ { tableType, DEL_COMMAND, {} } });
+            }
+        }
+    }
+
+    TEST_F(AclDscpActionTest, SetTrafficClass)
+    {
+        auto orch = createAclOrch();
+        for (const auto &stage : { STAGE_INGRESS, STAGE_EGRESS })
+        {
+            ASSERT_NO_FATAL_FAILURE(createTable(*orch, MATCH_SRC_IP,
+                string(ACTION_DSCP) + "," + ACTION_TC + "," + ACTION_PACKET_ACTION, stage));
+            swss::Table capabilities(m_state_db.get(), STATE_ACL_STAGE_CAPABILITY_TABLE_NAME);
+            string supportedActions;
+            ASSERT_TRUE(capabilities.hget(stage, "action_list", supportedActions));
+            EXPECT_NE(supportedActions.find(ACTION_TC), string::npos);
+            for (const auto &tc : { "0", "5", "255" })
+            {
+                for (const auto rewrite : { false, true })
+                {
+                    SCOPED_TRACE(string(stage) + " TC=" + tc + (rewrite ? " with DSCP" : " alone"));
+                    vector<FieldValueTuple> fields = {
+                        { MATCH_SRC_IP, "192.0.2.1/32" }, { ACTION_TC, tc }
+                    };
+                    if (rewrite)
+                    {
+                        fields.emplace_back(ACTION_DSCP, "46");
+                        fields.emplace_back(ACTION_PACKET_ACTION, PACKET_ACTION_FORWARD);
+                    }
+                    orch->doAclRuleTask({
+                        { tableName + "|" + ruleName, SET_COMMAND, fields }
+                    });
+                    const auto rule = orch->getAclRule(tableName, ruleName);
+                    ASSERT_TRUE(rule);
+                    EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_ACTION_SET_TC), tc);
+                    if (rewrite)
+                    {
+                        EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP), "46");
+                        EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_ACTION_PACKET_ACTION),
+                            "SAI_PACKET_ACTION_FORWARD");
+                    }
+                    else
+                    {
+                        EXPECT_EQ(Portal::AclRuleInternal::getActions(rule).count(
+                            SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP), 0U);
+                    }
+                    orch->doAclRuleTask({ { tableName + "|" + ruleName, DEL_COMMAND, {} } });
+                }
+            }
+            orch->doAclTableTask({ { tableName, DEL_COMMAND, {} } });
+            orch->doAclTableTypeTask({ { tableType, DEL_COMMAND, {} } });
+        }
+    }
+
+    TEST_F(AclDscpActionTest, InvalidTrafficClass)
+    {
+        auto orch = createAclOrch();
+        ASSERT_NO_FATAL_FAILURE(createTable(*orch, MATCH_SRC_IP, ACTION_TC));
+        for (const auto &tc : { "256", "-1", "invalid", "1.5", "", "4294967296" })
+        {
+            SCOPED_TRACE(tc);
+            orch->doAclRuleTask({
+                { tableName + "|" + ruleName, SET_COMMAND,
+                  { { MATCH_SRC_IP, "192.0.2.1/32" }, { ACTION_TC, tc } } }
+            });
+            EXPECT_FALSE(orch->getAclRule(tableName, ruleName));
+        }
+    }
+
+    TEST_F(AclDscpActionTest, TableTypeWithoutTrafficClass)
+    {
+        auto orch = createAclOrch();
+        ASSERT_NO_FATAL_FAILURE(createTable(*orch));
+        orch->doAclRuleTask({
+            { tableName + "|" + ruleName, SET_COMMAND,
+              { { MATCH_SRC_IP, "192.0.2.1/32" }, { ACTION_DSCP, "46" }, { ACTION_TC, "5" } } }
+        });
+        EXPECT_FALSE(orch->getAclRule(tableName, ruleName));
+    }
+
+    TEST_F(AclDscpActionTest, InvalidValue)
+    {
+        auto orch = createAclOrch();
+        ASSERT_NO_FATAL_FAILURE(createTable(*orch));
+        for (const auto &dscp : { "64", "255", "256", "-1", "invalid", "1.5", "", "4294967296" })
+        {
+            SCOPED_TRACE(dscp);
+            orch->doAclRuleTask({
+                { tableName + "|" + ruleName, SET_COMMAND,
+                  { { MATCH_SRC_IP, "192.0.2.1/32" }, { ACTION_DSCP, dscp } } }
+            });
+            EXPECT_FALSE(orch->getAclRule(tableName, ruleName));
+        }
+    }
+
+    TEST_F(AclDscpActionTest, TableTypeWithoutDscp)
+    {
+        auto orch = createAclOrch();
+        ASSERT_NO_FATAL_FAILURE(createTable(*orch, MATCH_SRC_IP, ACTION_PACKET_ACTION));
+        orch->doAclRuleTask({
+            { tableName + "|" + ruleName, SET_COMMAND,
+              { { MATCH_SRC_IP, "192.0.2.1/32" }, { ACTION_DSCP, "46" } } }
+        });
+        EXPECT_FALSE(orch->getAclRule(tableName, ruleName));
+    }
+
+    TEST_F(AclDscpActionTest, UnsupportedStage)
+    {
+        const auto originalGet = sai_switch_api->get_switch_attribute;
+        auto spy = SpyOn<SAI_API_SWITCH, SAI_OBJECT_TYPE_SWITCH>(&sai_switch_api->get_switch_attribute);
+        spy->callFake([&](sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs) -> sai_status_t {
+            const auto status = originalGet(oid, count, attrs);
+            if (status == SAI_STATUS_SUCCESS)
+            {
+                for (uint32_t i = 0; i < count; ++i)
+                {
+                    if (attrs[i].id == SAI_SWITCH_ATTR_ACL_STAGE_EGRESS)
+                    {
+                        auto &actions = attrs[i].value.aclcapability.action_list;
+                        const auto end = remove_if(actions.list, actions.list + actions.count,
+                            [](int32_t action) {
+                                return action == SAI_ACL_ACTION_TYPE_SET_DSCP ||
+                                    action == SAI_ACL_ACTION_TYPE_SET_TC;
+                            });
+                        actions.count = static_cast<uint32_t>(end - actions.list);
+                    }
+                }
+            }
+            return status;
+        });
+        auto orch = createAclOrch();
+        ASSERT_FALSE(orch->m_aclOrch->isAclActionSupported(ACL_STAGE_EGRESS, SAI_ACL_ACTION_TYPE_SET_DSCP));
+        ASSERT_FALSE(orch->m_aclOrch->isAclActionSupported(ACL_STAGE_EGRESS, SAI_ACL_ACTION_TYPE_SET_TC));
+        for (const auto &action : { ACTION_DSCP, ACTION_TC })
+        {
+            orch->doAclTableTypeTask({
+                { tableType, SET_COMMAND,
+                  { { ACL_TABLE_TYPE_MATCHES, MATCH_SRC_IP },
+                    { ACL_TABLE_TYPE_ACTIONS, action },
+                    { ACL_TABLE_TYPE_BPOINT_TYPES, BIND_POINT_TYPE_PORT } } }
+            });
+            ASSERT_TRUE(orch->getAclTableType(tableType));
+            orch->doAclTableTask({
+                { tableName, SET_COMMAND,
+                  { { ACL_TABLE_TYPE, tableType },
+                    { ACL_TABLE_STAGE, STAGE_EGRESS },
+                    { ACL_TABLE_PORTS, "1,2" } } }
+            });
+            EXPECT_FALSE(orch->getAclTable(tableName));
+            orch->doAclTableTypeTask({ { tableType, DEL_COMMAND, {} } });
+        }
+    }
+
+    TEST_F(AclDscpActionTest, WithoutMetadataSupport)
+    {
+        setenv("platform", BRCM_PLATFORM_SUBSTRING, 1);
+        sai_cap_ut::AttrCapabilityOverrideGuard guard(
+            [](sai_object_type_t objectType, sai_attr_id_t attrId,
+               sai_attr_capability_t *cap, sai_status_t *status) -> bool {
+                if (objectType != SAI_OBJECT_TYPE_SWITCH || attrId != SAI_SWITCH_ATTR_ACL_USER_META_DATA_RANGE)
+                {
+                    return false;
+                }
+                *cap = {};
+                *status = SAI_STATUS_SUCCESS;
+                return true;
+            });
+        auto orch = createAclOrch();
+        ASSERT_FALSE(orch->m_aclOrch->isAclMetaDataSupported());
+        swss::Table capabilities(m_state_db.get(), STATE_ACL_STAGE_CAPABILITY_TABLE_NAME);
+        string actions;
+        ASSERT_TRUE(capabilities.hget(STAGE_INGRESS, "action_list", actions));
+        EXPECT_NE(actions.find(ACTION_DSCP), string::npos);
+        EXPECT_EQ(actions.find(ACTION_META_DATA), string::npos);
+        ASSERT_NO_FATAL_FAILURE(createTable(*orch));
+        orch->doAclRuleTask({
+            { tableName + "|" + ruleName, SET_COMMAND,
+              { { MATCH_SRC_IP, "192.0.2.1/32" }, { ACTION_DSCP, "46" } } }
+        });
+        const auto rule = orch->getAclRule(tableName, ruleName);
+        ASSERT_TRUE(rule);
+        EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP), "46");
+    }
+
+    TEST_F(AclDscpActionTest, UnderlayStillUsesMetadata)
+    {
+        auto orch = createAclOrch();
+        orch->doAclTableTask({
+            { tableName, SET_COMMAND,
+              { { ACL_TABLE_TYPE, TABLE_TYPE_UNDERLAY_SET_DSCP },
+                { ACL_TABLE_STAGE, STAGE_INGRESS },
+                { ACL_TABLE_PORTS, "1,2" } } }
+        });
+        ASSERT_TRUE(orch->getAclTable(tableName));
+        orch->doAclRuleTask({
+            { tableName + "|" + ruleName, SET_COMMAND,
+              { { MATCH_SRC_IP, "192.0.2.1/32" }, { ACTION_DSCP, "46" } } }
+        });
+        const auto rule = orch->getAclRule(tableName, ruleName);
+        ASSERT_TRUE(rule);
+        EXPECT_NE(dynamic_cast<const AclRuleUnderlaySetDscp *>(rule), nullptr);
+        const auto &actions = Portal::AclRuleInternal::getActions(rule);
+        EXPECT_EQ(actions.count(SAI_ACL_ENTRY_ATTR_ACTION_SET_ACL_META_DATA), 1U);
+        EXPECT_EQ(actions.count(SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP), 0U);
+        const auto egressTable = orch->getAclTable("EgressSetDSCP");
+        ASSERT_TRUE(egressTable);
+        ASSERT_EQ(egressTable->rules.size(), 1U);
+        EXPECT_EQ(getAclRuleSaiAttribute(*egressTable->rules.begin()->second,
+            SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP), "46");
+        orch->doAclRuleTask({ { tableName + "|" + ruleName, DEL_COMMAND, {} } });
+        EXPECT_TRUE(egressTable->rules.empty());
+    }
+
     // An ACL rule with POLICER_ACTION referencing a POLICER entry is realized as
     // SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER. A rule referencing a policer that
     // does not exist yet is deferred (relies on the m_toSync retry) and not created.
@@ -1900,6 +2380,64 @@ namespace aclorch_test
 
         tableIt = orch->getAclTables().find(tableOid);
         ASSERT_EQ(tableIt, orch->getAclTables().end());
+    }
+
+    TEST_F(AclOrchTest, AclRule_Counter_DeferredUntilWarmBootEnd)
+    {
+        string tableId = "acl_table_1";
+        WarmStart::getInstance().m_enabled = true;
+        auto orch = createAclOrch();
+        WarmStart::getInstance().m_enabled = false;
+        auto aclOrch = orch->m_aclOrch;
+        auto &installed = aclOrch->m_flex_counter_manager.installed_counters;
+        orch->doAclTableTask(deque<KeyOpFieldsValuesTuple>({{
+            tableId,
+            SET_COMMAND,
+            {
+                { ACL_TABLE_DESCRIPTION, "L3 table" },
+                { ACL_TABLE_TYPE, TABLE_TYPE_L3 },
+                { ACL_TABLE_STAGE, STAGE_INGRESS },
+                { ACL_TABLE_PORTS, "1,2" }
+            }
+        }}));
+        auto tableOid = orch->getTableById(tableId);
+        ASSERT_NE(tableOid, SAI_NULL_OBJECT_ID);
+        auto &tableObj = orch->getAclTables().find(tableOid)->second;
+        for (const string ruleId : { "acl_rule_1", "acl_rule_2" })
+        {
+            orch->doAclRuleTask(deque<KeyOpFieldsValuesTuple>({{
+                tableId + "|" + ruleId,
+                SET_COMMAND,
+                {
+                    { ACTION_PACKET_ACTION, PACKET_ACTION_FORWARD },
+                    { MATCH_SRC_IP, "1.2.3.4" }
+                }
+            }}));
+            ASSERT_NE(tableObj.rules.find(ruleId), tableObj.rules.end());
+        }
+        auto keptCounterOid = tableObj.rules.at("acl_rule_1")->getCounterOid();
+        auto removedCounterOid = tableObj.rules.at("acl_rule_2")->getCounterOid();
+        // Rules created during warm restore must not reach syncd before APPLY_VIEW
+        ASSERT_EQ(installed.count(keptCounterOid), 0);
+        ASSERT_EQ(installed.count(removedCounterOid), 0);
+        orch->doAclRuleTask(deque<KeyOpFieldsValuesTuple>({{
+            tableId + "|acl_rule_2",
+            DEL_COMMAND,
+            {}
+        }}));
+        aclOrch->onWarmBootEnd();
+        ASSERT_EQ(installed.count(keptCounterOid), 1);
+        ASSERT_EQ(installed.count(removedCounterOid), 0);
+        // Rules created after warm restore are registered immediately
+        orch->doAclRuleTask(deque<KeyOpFieldsValuesTuple>({{
+            tableId + "|acl_rule_3",
+            SET_COMMAND,
+            {
+                { ACTION_PACKET_ACTION, PACKET_ACTION_FORWARD },
+                { MATCH_SRC_IP, "1.2.3.5" }
+            }
+        }}));
+        ASSERT_EQ(installed.count(tableObj.rules.at("acl_rule_3")->getCounterOid()), 1);
     }
 
     TEST_F(AclOrchTest, AclTableType_Configuration)

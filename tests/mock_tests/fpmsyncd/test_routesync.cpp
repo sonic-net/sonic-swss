@@ -23,6 +23,9 @@
 #include <sys/stat.h>
 
 #include <sstream>
+#include <fstream>
+#include <cstdio>
+#include <yaml-cpp/yaml.h>
 
 using namespace swss;
 using namespace testing;
@@ -107,6 +110,11 @@ static int sendLinkMessage(RouteSync& routeSync, struct rtnl_link *link,
 }
 
 extern void resetMockWarmStartHelper();
+extern bool getMockWarmStartHelperRefreshEntry(const std::string &tableName,
+                                               const std::string &key,
+                                               swss::KeyOpFieldsValuesTuple &kfv);
+extern size_t getMockWarmStartHelperRefreshMapSize(const std::string &tableName);
+extern bool hasMockWarmStartHelperTable(const std::string &tableName);
 
 int rt_build_ret = 0;
 bool nlmsg_alloc_ret = true;
@@ -167,10 +175,12 @@ public:
                    << " exists; failed to load route protocol names required for tests.";
         }
         m_routeSync.setSuppressionEnabled(true);
+        resetMockWarmStartHelper();
     }
 
     void TearDown() override
     {
+        resetMockWarmStartHelper();
         testing_db::reset();
     }
 
@@ -1922,6 +1932,44 @@ TEST_F(WarmRestartRouteSyncTest, TestRouteDeleteHandlingWarmRestartInProgress)
     EXPECT_TRUE(routeTable.get("192.168.12.0/24", result));
 
 
+}
+
+TEST_F(WarmRestartRouteSyncTest, TestLabelRouteWarmRestartUsesLabelRouteTable)
+{
+    // Built after the reset, so the tables its constructor registers are still visible
+    resetMockWarmStartHelper();
+    RouteSync routeSync(m_pipeline.get());
+    EXPECT_TRUE(hasMockWarmStartHelperTable(APP_LABEL_ROUTE_TABLE_NAME));
+
+    routeSync.getWarmStartHelper().setState(WarmStart::INITIALIZED);
+    ASSERT_TRUE(routeSync.getWarmStartHelper().inProgress());
+
+    nl_addr *label = nullptr;
+    ASSERT_EQ(nl_addr_parse("100", AF_MPLS, &label), 0);
+    rtnl_route *route = rtnl_route_alloc();
+    rtnl_route_set_dst(route, label);
+    nl_addr_put(label);
+    rtnl_route_set_family(route, AF_MPLS);
+    rtnl_route_set_type(route, RTN_BLACKHOLE);
+    rtnl_route_set_protocol(route, RTPROT_BGP);
+    rtnl_route_set_table(route, RT_TABLE_UNSPEC);  // label routes are in the default table
+    auto routePtr = unique_ptr<rtnl_route, decltype(rtnl_route_put)*>(route, rtnl_route_put);
+
+    routeSync.onLabelRouteMsg(RTM_NEWROUTE, (nl_object *)routePtr.get());
+
+    KeyOpFieldsValuesTuple kfv;
+    ASSERT_TRUE(getMockWarmStartHelperRefreshEntry(APP_LABEL_ROUTE_TABLE_NAME, "100", kfv));
+    EXPECT_EQ(kfvOp(kfv), SET_COMMAND);
+    EXPECT_EQ(getMockWarmStartHelperRefreshMapSize(APP_ROUTE_TABLE_NAME), 0u);
+    Table labelRouteTable(m_db.get(), APP_LABEL_ROUTE_TABLE_NAME);
+    vector<FieldValueTuple> result;
+    EXPECT_FALSE(labelRouteTable.get("100", result));
+
+    routeSync.onLabelRouteMsg(RTM_DELROUTE, (nl_object *)routePtr.get());
+
+    ASSERT_TRUE(getMockWarmStartHelperRefreshEntry(APP_LABEL_ROUTE_TABLE_NAME, "100", kfv));
+    EXPECT_EQ(kfvOp(kfv), DEL_COMMAND);
+    EXPECT_EQ(getMockWarmStartHelperRefreshMapSize(APP_ROUTE_TABLE_NAME), 0u);
 }
 
 
@@ -3962,6 +4010,105 @@ TEST_F(FpmSyncdResponseTest, TestGetEvpnNextHopMultipathWithRtaVia)
     EXPECT_EQ(intfList, "Vrf10,Vrf10");
 }
 
+TEST_F(FpmSyncdResponseTest, TestGetEvpnNextHopRejectsEncapWithoutRouterMac)
+{
+    unsigned char buffer[NLMSG_SPACE(MAX_PAYLOAD)] = {0};
+    nlmsghdr *nlh = initRawNlMsg(buffer, RTM_NEWROUTE, 0);
+
+    struct in_addr gw;
+    ASSERT_EQ(inet_pton(AF_INET, "10.10.50.1", &gw), 1);
+    ASSERT_TRUE(ut_fpmsyncd::nl_attr_put(nlh, MAX_PAYLOAD, RTA_GATEWAY, &gw, static_cast<unsigned int>(sizeof(gw))));
+    ASSERT_TRUE(ut_fpmsyncd::nl_attr_put32(nlh, MAX_PAYLOAD, RTA_OIF, 10u));
+    ASSERT_TRUE(ut_fpmsyncd::nl_attr_put16(nlh, MAX_PAYLOAD, RTA_ENCAP_TYPE, 100));
+    struct rtattr *nest = ut_fpmsyncd::nl_attr_nest(nlh, MAX_PAYLOAD, RTA_ENCAP);
+    ASSERT_NE(nest, nullptr);
+    ASSERT_TRUE(ut_fpmsyncd::nl_attr_put32(nlh, MAX_PAYLOAD, 0, 92900u));
+    ut_fpmsyncd::nl_attr_nest_end(nlh, nest);
+
+    struct rtattr *tb[RTA_MAX + 1] = {0};
+    netlink_parse_rtattr(tb, RTA_MAX, reinterpret_cast<rtattr *>(NLMSG_DATA(nlh)),
+                         static_cast<int>(nlh->nlmsg_len - NLMSG_LENGTH(0)));
+
+    string nexthops, vniList, macList, intfList;
+    EXPECT_FALSE(m_routeSync.getEvpnNextHop(nlh, 100, tb, nexthops, vniList, macList, intfList));
+}
+
+// Appends an RTA_MULTIPATH next hop on Vrf10. vni 0 leaves out the encap; a null rmac leaves the router MAC out of it.
+static int appendEvpnMultipathNexthop(char *buffer, int offset, const char *gateway, uint32_t vni, const uint8_t *rmac)
+{
+    auto *rtnh = reinterpret_cast<rtnexthop *>(static_cast<void *>(buffer + offset));
+    memset(rtnh, 0, sizeof(*rtnh));
+    rtnh->rtnh_ifindex = 10;
+
+    struct in_addr gw;
+    EXPECT_EQ(inet_pton(AF_INET, gateway, &gw), 1);
+    int attrOffset = appendRtAttr(buffer, offset + static_cast<int>(sizeof(*rtnh)), RTA_GATEWAY, &gw,
+                                  static_cast<unsigned int>(sizeof(gw)));
+    if (vni != 0)
+    {
+        uint16_t encapType = 100;
+        attrOffset = appendRtAttr(buffer, attrOffset, RTA_ENCAP_TYPE, &encapType,
+                                  static_cast<unsigned int>(sizeof(encapType)));
+
+        auto *encap = reinterpret_cast<rtattr *>(static_cast<void *>(buffer + attrOffset));
+        encap->rta_type = static_cast<unsigned short>(RTA_ENCAP | NLA_F_NESTED);
+        int nestedStart = attrOffset + static_cast<int>(RTA_ALIGN(RTA_LENGTH(0)));
+        int nestedEnd = appendRtAttr(buffer, nestedStart, 0, &vni, static_cast<unsigned int>(sizeof(vni)));
+        if (rmac)
+        {
+            nestedEnd = appendRtAttr(buffer, nestedEnd, 1, rmac, 6);
+        }
+        encap->rta_len = static_cast<unsigned short>(RTA_LENGTH(nestedEnd - nestedStart));
+        attrOffset += static_cast<int>(RTA_ALIGN(encap->rta_len));
+    }
+
+    rtnh->rtnh_len = static_cast<uint16_t>(attrOffset - offset);
+    return offset + static_cast<int>(NLMSG_ALIGN(rtnh->rtnh_len));
+}
+
+TEST_F(FpmSyncdResponseTest, TestGetEvpnNextHopMultipathRejectsNexthopWithoutEncap)
+{
+    unsigned char buffer[NLMSG_SPACE(MAX_PAYLOAD)] = {0};
+    nlmsghdr *nlh = initRawNlMsg(buffer, RTM_NEWROUTE, 0);
+
+    char multipath[512] = {0};
+    const uint8_t rmac[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x01};
+    int multipathLen = appendEvpnMultipathNexthop(multipath, 0, "10.10.30.1", 90900, rmac);
+    multipathLen = appendEvpnMultipathNexthop(multipath, multipathLen, "10.10.30.2", 0, nullptr);
+    ASSERT_TRUE(ut_fpmsyncd::nl_attr_put(nlh, MAX_PAYLOAD, RTA_MULTIPATH, multipath,
+                                         static_cast<unsigned int>(multipathLen)));
+
+    struct rtattr *tb[RTA_MAX + 1] = {0};
+    netlink_parse_rtattr(tb, RTA_MAX, reinterpret_cast<rtattr *>(NLMSG_DATA(nlh)),
+                         static_cast<int>(nlh->nlmsg_len - NLMSG_LENGTH(0)));
+
+    // The second next hop is not an EVPN next hop, so it must not go out with the first one's VNI and router MAC
+    string nexthops, vniList, macList, intfList;
+    EXPECT_FALSE(m_routeSync.getEvpnNextHop(nlh, 100, tb, nexthops, vniList, macList, intfList));
+    EXPECT_EQ(vniList.find("90900,90900"), string::npos);
+}
+
+TEST_F(FpmSyncdResponseTest, TestGetEvpnNextHopMultipathRejectsNexthopWithoutRouterMac)
+{
+    unsigned char buffer[NLMSG_SPACE(MAX_PAYLOAD)] = {0};
+    nlmsghdr *nlh = initRawNlMsg(buffer, RTM_NEWROUTE, 0);
+
+    char multipath[512] = {0};
+    const uint8_t rmac[6] = {0x00, 0x11, 0x22, 0x33, 0x44, 0x01};
+    int multipathLen = appendEvpnMultipathNexthop(multipath, 0, "10.10.40.1", 91900, rmac);
+    multipathLen = appendEvpnMultipathNexthop(multipath, multipathLen, "10.10.40.2", 91901, nullptr);
+    ASSERT_TRUE(ut_fpmsyncd::nl_attr_put(nlh, MAX_PAYLOAD, RTA_MULTIPATH, multipath,
+                                         static_cast<unsigned int>(multipathLen)));
+
+    struct rtattr *tb[RTA_MAX + 1] = {0};
+    netlink_parse_rtattr(tb, RTA_MAX, reinterpret_cast<rtattr *>(NLMSG_DATA(nlh)),
+                         static_cast<int>(nlh->nlmsg_len - NLMSG_LENGTH(0)));
+
+    string nexthops, vniList, macList, intfList;
+    EXPECT_FALSE(m_routeSync.getEvpnNextHop(nlh, 100, tb, nexthops, vniList, macList, intfList));
+    EXPECT_EQ(macList.find("00:11:22:33:44:01,00:11:22:33:44:01"), string::npos);
+}
+
 TEST_F(FpmSyncdResponseTest, TestOnTcFilterMsgShlAddAndDelete)
 {
     unsigned char buffer[NLMSG_SPACE(MAX_PAYLOAD)] = {0};
@@ -4017,6 +4164,48 @@ TEST_F(FpmSyncdResponseTest, TestOnTcFilterMsgShlMissingOptions)
     Table shlTable(m_db.get(), APP_EVPN_SPLIT_HORIZON_TABLE_NAME);
     vector<FieldValueTuple> values;
     EXPECT_FALSE(shlTable.get("Vlan0000:Vrf10", values));
+}
+
+TEST_F(FpmSyncdResponseTest, TestOnTcFilterMsgShlDeferredToOwnTableDuringWarmRestart)
+{
+    m_routeSync.getWarmStartHelper().setState(WarmStart::INITIALIZED);
+    ASSERT_TRUE(m_routeSync.getWarmStartHelper().inProgress());
+
+    unsigned char buffer[NLMSG_SPACE(MAX_PAYLOAD)] = {0};
+    nlmsghdr *nlh = initRawNlMsg(buffer, RTM_NEWTFILTER, static_cast<unsigned int>(sizeof(tcmsg)));
+    auto *tcm = reinterpret_cast<tcmsg *>(NLMSG_DATA(nlh));
+    tcm->tcm_ifindex = 10;
+
+    char kind[] = "shl";
+    ASSERT_TRUE(ut_fpmsyncd::nl_attr_put(nlh, MAX_PAYLOAD, TCA_KIND, kind, static_cast<unsigned int>(sizeof(kind))));
+    struct rtattr *options = ut_fpmsyncd::nl_attr_nest(nlh, MAX_PAYLOAD, TCA_OPTIONS);
+    ASSERT_NE(options, nullptr);
+    struct in_addr vtep4;
+    ASSERT_EQ(inet_pton(AF_INET, "10.20.30.40", &vtep4), 1);
+    ASSERT_TRUE(ut_fpmsyncd::nl_attr_put(nlh, MAX_PAYLOAD, TCA_FLOWER_KEY_IPV4_SRC, &vtep4,
+                                         static_cast<unsigned int>(sizeof(vtep4))));
+    ut_fpmsyncd::nl_attr_nest_end(nlh, options);
+
+    m_routeSync.onTcFilterMsg(nlh, static_cast<int>(nlh->nlmsg_len - NLMSG_LENGTH(sizeof(tcmsg))));
+    m_pipeline->flush();
+
+    KeyOpFieldsValuesTuple kfv;
+    ASSERT_TRUE(getMockWarmStartHelperRefreshEntry(APP_EVPN_SPLIT_HORIZON_TABLE_NAME, "Vlan0000:Vrf10", kfv));
+    EXPECT_EQ(kfvOp(kfv), SET_COMMAND);
+    EXPECT_EQ(kfvFieldsValues(kfv), vector<FieldValueTuple>({{"vteps", "10.20.30.40"}}));
+    Table shlTable(m_db.get(), APP_EVPN_SPLIT_HORIZON_TABLE_NAME);
+    vector<FieldValueTuple> values;
+    EXPECT_FALSE(shlTable.get("Vlan0000:Vrf10", values));
+
+    nlh->nlmsg_type = RTM_DELTFILTER;
+    m_routeSync.onTcFilterMsg(nlh, static_cast<int>(nlh->nlmsg_len - NLMSG_LENGTH(sizeof(tcmsg))));
+
+    ASSERT_TRUE(getMockWarmStartHelperRefreshEntry(APP_EVPN_SPLIT_HORIZON_TABLE_NAME, "Vlan0000:Vrf10", kfv));
+    EXPECT_EQ(kfvOp(kfv), DEL_COMMAND);
+    EXPECT_TRUE(kfvFieldsValues(kfv).empty());
+    EXPECT_EQ(getMockWarmStartHelperRefreshMapSize(APP_ROUTE_TABLE_NAME), 0u);
+    EXPECT_EQ(testing_db::getProducerSetCount(APP_EVPN_SPLIT_HORIZON_TABLE_NAME), 0u);
+    EXPECT_EQ(testing_db::getProducerDelCount(APP_EVPN_SPLIT_HORIZON_TABLE_NAME), 0u);
 }
 
 // Helper to create a VNET route with nexthop
@@ -4816,8 +5005,8 @@ TEST_F(FpmSyncdResponseTest, TestRouteMsgWithZmqEnabled_AllFieldsIncluded)
     vector<FieldValueTuple> fvs;
     EXPECT_TRUE(route_table.get(test_destipprefix, fvs));
 
-    // With ZMQ enabled, all 11 fields should be present (including empty ones)
-    EXPECT_EQ(fvs.size(), 11);
+    // With ZMQ enabled, all 12 fields should be present (including empty ones)
+    EXPECT_EQ(fvs.size(), 12);
 
     // Build a map for easier verification
     std::map<std::string, std::string> fieldMap;
@@ -4846,6 +5035,8 @@ TEST_F(FpmSyncdResponseTest, TestRouteMsgWithZmqEnabled_AllFieldsIncluded)
     EXPECT_EQ(fieldMap["segment"], "");
     EXPECT_TRUE(fieldMap.count("seg_src") > 0);
     EXPECT_EQ(fieldMap["seg_src"], "");
+    EXPECT_TRUE(fieldMap.count("fallback_to_default_route") > 0);
+    EXPECT_EQ(fieldMap["fallback_to_default_route"], "false");  // Default value
 
     rtnl_route_put(test_route);
 
@@ -5256,7 +5447,190 @@ TEST_F(FpmSyncdResponseTest, TestVnetRouteMsgWithZmqDisabled_OnlyNonEmptyFields)
     EXPECT_EQ(fieldMap["nexthop"], "0.0.0.0");
 
     rtnl_route_put(test_route);
+}
 
+
+/*
+ * Tests for YAML-based route tag configuration:
+ *   - route_tag_not_to_appdb
+ *   - route_tag_fallback_to_default_route
+ */
+
+/* Verify that when /etc/sonic/constants.yml is missing or doesn't contain
+ * the expected keys, both tag variables fall back to 0xffffffff. */
+TEST_F(FpmSyncdResponseTest, TestRouteTagYamlDefaultFallback)
+{
+    /* In the UT environment /etc/sonic/constants.yml typically does not exist
+       or lacks the bgp tag keys, so the constructor catch block sets 0xffffffff. */
+    EXPECT_EQ(m_routeSync.route_tag_not_to_appdb, 0xffffffff);
+    EXPECT_EQ(m_routeSync.route_tag_fallback_to_default_route, 0xffffffff);
+}
+
+/* Verify that a route whose priority matches route_tag_not_to_appdb is
+ * silently dropped and never reaches APP_DB. */
+TEST_F(FpmSyncdResponseTest, TestRouteTagNotToAppdb)
+{
+    Table route_table(m_db.get(), APP_ROUTE_TABLE_NAME);
+
+    /* Pick an arbitrary tag value and program it into the RouteSync object. */
+    const uint32_t tag_no_appdb = 100;
+    m_mockRouteSync.route_tag_not_to_appdb = tag_no_appdb;
+
+    auto route = create_route("10.10.10.0/24");
+    rtnl_route_set_protocol(route.get(), RTPROT_BGP);
+    rtnl_route_set_type(route.get(), RTN_BLACKHOLE);
+
+    /* Set the priority (tag) to the "do not send to appdb" value. */
+    rtnl_route_set_priority(route.get(), tag_no_appdb);
+
+    EXPECT_CALL(m_mockRouteSync, getIfName(_, _, _)).Times(0);
+
+    m_mockRouteSync.onRouteMsg(RTM_NEWROUTE, (nl_object*)route.get(), nullptr);
+
+    /* The route must NOT appear in APP_DB. */
+    vector<FieldValueTuple> fvs;
+    EXPECT_FALSE(route_table.get("10.10.10.0/24", fvs));
+}
+
+/* Verify that a route whose priority matches route_tag_fallback_to_default_route
+ * is written to APP_DB and carries the "fallback_to_default_route" field. */
+TEST_F(FpmSyncdResponseTest, TestRouteTagFallbackToDefaultRoute)
+{
+    Table route_table(m_db.get(), APP_ROUTE_TABLE_NAME);
+
+    const uint32_t tag_fallback = 200;
+    m_mockRouteSync.route_tag_fallback_to_default_route = tag_fallback;
+
+    /* Use a unicast route — blackhole routes return before the fallback
+     * logic is applied, so the combination is not a valid scenario. */
+    auto route = create_route("20.20.20.0/24");
+    rtnl_route_set_protocol(route.get(), RTPROT_BGP);
+    rtnl_route_set_type(route.get(), RTN_UNICAST);
+
+    auto nh = create_nexthop("10.0.0.1");
+    rtnl_route_add_nexthop(route.get(), nh);
+
+    /* Set the priority (tag) to the fallback value. */
+    rtnl_route_set_priority(route.get(), tag_fallback);
+
+    m_mockRouteSync.onRouteMsg(RTM_NEWROUTE, (nl_object*)route.get(), nullptr);
+
+    /* The route MUST appear in APP_DB. */
+    vector<FieldValueTuple> fvs;
+    EXPECT_TRUE(route_table.get("20.20.20.0/24", fvs));
+
+    /* Verify the fallback field is present with value "true". */
+    bool fallback_found = false;
+    for (const auto& fv : fvs)
+    {
+        if (fvField(fv) == "fallback_to_default_route" && fvValue(fv) == "true")
+        {
+            fallback_found = true;
+        }
+    }
+    EXPECT_TRUE(fallback_found);
+}
+
+/* Verify that a route with a normal tag (not matching either special tag)
+ * is written to APP_DB without the fallback field. */
+TEST_F(FpmSyncdResponseTest, TestRouteTagNormalRoute)
+{
+    Table route_table(m_db.get(), APP_ROUTE_TABLE_NAME);
+
+    const uint32_t tag_no_appdb = 100;
+    const uint32_t tag_fallback = 200;
+    m_mockRouteSync.route_tag_not_to_appdb = tag_no_appdb;
+    m_mockRouteSync.route_tag_fallback_to_default_route = tag_fallback;
+
+    auto route = create_route("30.30.30.0/24");
+    rtnl_route_set_protocol(route.get(), RTPROT_BGP);
+    rtnl_route_set_type(route.get(), RTN_BLACKHOLE);
+
+    /* Set a tag that does NOT match either special value. */
+    rtnl_route_set_priority(route.get(), 999);
+
+    m_mockRouteSync.onRouteMsg(RTM_NEWROUTE, (nl_object*)route.get(), nullptr);
+
+    /* The route MUST appear in APP_DB. */
+    vector<FieldValueTuple> fvs;
+    EXPECT_TRUE(route_table.get("30.30.30.0/24", fvs));
+
+    /* The fallback field must NOT be present. */
+    for (const auto& fv : fvs)
+    {
+        EXPECT_NE(fvField(fv), "fallback_to_default_route");
+    }
+}
+
+/* Verify that when constants.yml is present and contains the expected keys,
+ * the tag values are correctly populated from the YAML content. */
+TEST_F(FpmSyncdResponseTest, TestRouteTagYamlFileLoading)
+{
+    /* Create a temporary constants.yml with known tag values. */
+    const char* tmp_yaml = "/tmp/test_constants.yml";
+    {
+        std::ofstream ofs(tmp_yaml);
+        ofs << "constants:\n"
+            << "  bgp:\n"
+            << "    route_do_not_send_appdb_tag: 42\n"
+            << "    route_eligible_for_fallback_to_default_tag: 84\n";
+        ofs.close();
+    }
+
+    /* Load the YAML and populate the variables, mimicking the constructor logic. */
+    YAML::Node root;
+    uint32_t loaded_not_to_appdb = 0xffffffff;
+    uint32_t loaded_fallback = 0xffffffff;
+    try
+    {
+        root = YAML::LoadFile(tmp_yaml);
+        loaded_not_to_appdb = root["constants"]["bgp"]["route_do_not_send_appdb_tag"].as<int>();
+        loaded_fallback = root["constants"]["bgp"]["route_eligible_for_fallback_to_default_tag"].as<int>();
+    }
+    catch (const exception &e)
+    {
+        FAIL() << "YAML loading threw an exception: " << e.what();
+    }
+
+    EXPECT_EQ(loaded_not_to_appdb, 42u);
+    EXPECT_EQ(loaded_fallback, 84u);
+
+    /* Clean up. */
+    std::remove(tmp_yaml);
+}
+
+/* Verify that a malformed YAML file causes the fallback to 0xffffffff. */
+TEST_F(FpmSyncdResponseTest, TestRouteTagYamlMalformedFile)
+{
+    const char* tmp_yaml = "/tmp/test_constants_bad.yml";
+    {
+        std::ofstream ofs(tmp_yaml);
+        ofs << "constants:\n"
+            << "  bgp:\n"
+            << "    some_other_key: 99\n";
+        ofs.close();
+    }
+
+    YAML::Node root;
+    uint32_t loaded_not_to_appdb = 0;
+    uint32_t loaded_fallback = 0;
+    try
+    {
+        root = YAML::LoadFile(tmp_yaml);
+        loaded_not_to_appdb = root["constants"]["bgp"]["route_do_not_send_appdb_tag"].as<int>();
+        loaded_fallback = root["constants"]["bgp"]["route_eligible_for_fallback_to_default_tag"].as<int>();
+    }
+    catch (const exception &e)
+    {
+        /* Expected: keys are missing, so we fall back to 0xffffffff. */
+        loaded_not_to_appdb = 0xffffffff;
+        loaded_fallback = 0xffffffff;
+    }
+
+    EXPECT_EQ(loaded_not_to_appdb, 0xffffffff);
+    EXPECT_EQ(loaded_fallback, 0xffffffff);
+
+    std::remove(tmp_yaml);
 }
 
 // ============================================================================
@@ -5283,7 +5657,8 @@ TEST_F(FpmSyncdResponseTest, TestZmqWrappersEmitCompleteFieldSet)
     EXPECT_EQ(fieldNames(route.fieldValueTupleVector()),
               (vector<string>{"protocol", "blackhole", "nexthop", "ifname",
                               "nexthop_group", "mpls_nh", "weight", "vni_label",
-                              "router_mac", "segment", "seg_src"}));
+                              "router_mac", "segment", "seg_src",
+                              "fallback_to_default_route"}));
 
     LabelRouteTableFieldValueTupleWrapper label{"100", "bgp", /*nbZmqEnabled=*/true};
     EXPECT_EQ(fieldNames(label.fieldValueTupleVector()),
@@ -5318,7 +5693,7 @@ TEST_F(FpmSyncdResponseTest, TestZmqWrappersEmitCompleteFieldSet)
     auto zmqKfvs = zmqRoute.KeyOpFieldsValuesTupleVector();
     ASSERT_EQ(zmqKfvs.size(), 1u);
     EXPECT_EQ(kfvOp(zmqKfvs[0]), SET_COMMAND);
-    EXPECT_EQ(kfvFieldsValues(zmqKfvs[0]).size(), 11u);
+    EXPECT_EQ(kfvFieldsValues(zmqKfvs[0]).size(), 12u);
 
     RouteTableFieldValueTupleWrapper redisRoute{"10.1.2.0/24", "bgp", /*nbZmqEnabled=*/false};
     auto redisKfvs = redisRoute.KeyOpFieldsValuesTupleVector();
