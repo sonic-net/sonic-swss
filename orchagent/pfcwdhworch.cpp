@@ -981,6 +981,9 @@ bool PfcWdHwOrch::disableHwWatchdog(const Port& port, bool bestEffort)
         }
 
         clearQueueCounterState(queueId);
+        // The hardware stops watching the queue, so a storm still open in the
+        // history ends here instead of waiting for a RECOVERED that cannot come.
+        interruptStorm(port.m_alias, tc);
         m_queueToPortMap.erase(queueId);
         m_stormedQueues.erase(queueId);
     }
@@ -999,6 +1002,7 @@ bool PfcWdHwOrch::disableHwWatchdog(const Port& port, bool bestEffort)
             }
 
             clearQueueCounterState(it->first);
+            interruptStorm(it->second.port_alias, it->second.queue_index);
             m_stormedQueues.erase(it->first);
             it = m_queueToPortMap.erase(it);
         }
@@ -1157,6 +1161,9 @@ void PfcWdHwOrch::initializeQueueStats(const Port& port, const set<uint8_t>& los
         }
         stats.operational = true;
         updateQueueStats(queueIdStr, stats);
+
+        // Close its history entry too
+        interruptStorm(port.m_alias, tc);
     }
 }
 
