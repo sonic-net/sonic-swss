@@ -921,6 +921,16 @@ bool OrchDaemon::init()
         // LCOV_EXCL_STOP
     }
 
+    // For FlexCounterOrch (PfcWdBaseOrch::setPollingEnabled).
+    for (auto *orch : m_orchList)
+    {
+        if (auto *pfcWdOrch = dynamic_cast<PfcWdBaseOrch *>(orch))
+        {
+            gDirectory.set(pfcWdOrch);
+            break;
+        }
+    }
+
     m_orchList.push_back(&CounterCheckOrch::getInstance(m_configDb));
 
     vector<string> p4rt_tables = {APP_P4RT_TABLE_NAME};

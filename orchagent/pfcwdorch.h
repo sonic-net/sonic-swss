@@ -23,6 +23,7 @@ extern "C" {
 #define PFC_WD_RECOVERY_MECHANISM       "RECOVERY_MECHANISM"
 #define PFC_WD_RECOVERY_SOFTWARE        "SOFTWARE"
 #define PFC_WD_RECOVERY_HARDWARE        "HARDWARE"
+#define PFC_WD_POLLING_STATE            "POLLING_STATE"
 #define PFC_WD_TC_MAX                   8
 
 // State and configuration table identifiers
@@ -74,6 +75,9 @@ public:
     virtual bool startWdOnPort(const Port& port,
             uint32_t detectionTime, uint32_t restorationTime, PfcWdAction action, string pfcStatHistory) = 0;
     virtual bool stopWdOnPort(const Port& port) = 0;
+    // FlexCounterOrch calls this before a PFCWD polling change reaches syncd.
+    // False: the watchdog holds the change and sends it itself.
+    virtual bool setPollingEnabled(bool enabled) { return true; }
 
     shared_ptr<Table> getCountersTable(void)
     {

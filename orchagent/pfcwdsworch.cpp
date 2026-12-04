@@ -11,6 +11,7 @@
 #include "notifier.h"
 #include "schema.h"
 #include "subscriberstatetable.h"
+#include "saihelper.h"
 
 #define BIG_RED_SWITCH_FIELD            "BIG_RED_SWITCH"
 #define PFC_WD_IN_STORM                 "storm"
@@ -166,6 +167,8 @@ void PfcWdSwOrch<DropHandler, ForwardHandler>::enableBigRedSwitchMode()
             entry.second.handler = nullptr;
         }
     }
+    // No queue is mitigated by the watchdog now.
+    applyHeldPollingDisable();
 
     // Create pfcwdaction handler on all the ports.
     for (auto & it: allPorts)
@@ -220,6 +223,12 @@ void PfcWdSwOrch<DropHandler, ForwardHandler>::enableBigRedSwitchMode()
 template <typename DropHandler, typename ForwardHandler>
 void PfcWdSwOrch<DropHandler, ForwardHandler>::clearPluginState(const Port& port, uint8_t tc)
 {
+    clearPluginState(port.m_queue_ids[tc], port.m_port_id, tc);
+}
+
+template <typename DropHandler, typename ForwardHandler>
+void PfcWdSwOrch<DropHandler, ForwardHandler>::clearPluginState(sai_object_id_t queueId, sai_object_id_t portId, uint8_t tc)
+{
     SWSS_LOG_ENTER();
 
     // The detect and restore plugins keep a countdown and the previous poll's
@@ -230,14 +239,14 @@ void PfcWdSwOrch<DropHandler, ForwardHandler>::clearPluginState(const Port& port
     string separator = this->getCountersTable()->getTableNameSeparator();
     string tableName = this->getCountersTable()->getTableName();
 
-    string queueKey = tableName + separator + sai_serialize_object_id(port.m_queue_ids[tc]);
+    string queueKey = tableName + separator + sai_serialize_object_id(queueId);
     this->getCountersDb()->hdel(queueKey, {
             "PFC_WD_DETECTION_TIME_LEFT",
             "PFC_WD_RESTORATION_TIME_LEFT",
             "SAI_QUEUE_STAT_PACKETS_last",
             "SAI_QUEUE_ATTR_PAUSE_STATUS_last"});
 
-    string portKey = tableName + separator + sai_serialize_object_id(port.m_port_id);
+    string portKey = tableName + separator + sai_serialize_object_id(portId);
     string pfcPrefix = "SAI_PORT_STAT_PFC_" + to_string(tc);
     this->getCountersDb()->hdel(portKey, {
             pfcPrefix + "_RX_PKTS_last",
@@ -309,7 +318,8 @@ bool PfcWdSwOrch<DropHandler, ForwardHandler>::registerInWdDb(const Port& port,
         }
 
         // Create internal entry
-        m_entryMap.emplace(queueId, PfcWdQueueEntry(action, port.m_port_id, i, port.m_alias));
+        auto ret = m_entryMap.emplace(queueId, PfcWdQueueEntry(action, port.m_port_id, i, port.m_alias));
+        ret.first->second.restorable = (action == PfcWdAction::PFC_WD_ACTION_ALERT) || (restorationTime != 0);
 
         // Initialize PFC WD related counters
         PfcWdActionHandler::initWdCounters(
@@ -385,6 +395,7 @@ void PfcWdSwOrch<DropHandler, ForwardHandler>::unregisterFromWdDb(const Port& po
         }
 
         m_entryMap.erase(queueId);
+        m_ignoredStorms.erase(queueId);
 
         // Clean up
         string countersKey = this->getCountersTable()->getTableName() + this->getCountersTable()->getTableNameSeparator() + sai_serialize_object_id(queueId);
@@ -476,7 +487,8 @@ PfcWdSwOrch<DropHandler, ForwardHandler>::PfcWdSwOrch(
     Orch::addExecutor(ssConsumer);
 
     // Mark software watchdog recovery in STATE_DB
-    this->updateStateTable(PFC_WD_RECOVERY_MECHANISM, PFC_WD_RECOVERY_SOFTWARE);
+    this->updateStateTable({ { PFC_WD_RECOVERY_MECHANISM, PFC_WD_RECOVERY_SOFTWARE },
+                             { PFC_WD_POLLING_STATE, "enabled" } });
 }
 
 template <typename DropHandler, typename ForwardHandler>
@@ -502,7 +514,11 @@ bool PfcWdSwOrch<DropHandler, ForwardHandler>::startWdOnPort(const Port& port,
 {
     SWSS_LOG_ENTER();
 
-    return registerInWdDb(port, detectionTime, restorationTime, action, pfcStatHistory);
+    bool ret = registerInWdDb(port, detectionTime, restorationTime, action, pfcStatHistory);
+    // A re-SET can make a stormed queue unrestorable, which then no longer holds a disable.
+    applyHeldPollingDisable();
+
+    return ret;
 }
 
 template <typename DropHandler, typename ForwardHandler>
@@ -511,6 +527,8 @@ bool PfcWdSwOrch<DropHandler, ForwardHandler>::stopWdOnPort(const Port& port)
     SWSS_LOG_ENTER();
 
     unregisterFromWdDb(port);
+    // A stopped queue no longer holds a disable.
+    applyHeldPollingDisable();
 
     return true;
 }
@@ -581,6 +599,12 @@ void PfcWdSwOrch<DropHandler, ForwardHandler>::doTask(Consumer& consumer)
                 }
 
                 SWSS_LOG_INFO("Port %s queue %s in status %s ", key.c_str(), q.c_str(), status.c_str());
+                auto stormed = m_entryMap.find(port.m_queue_ids[qIdx]);
+                if (!m_pollingEnabled && (stormed == m_entryMap.end() || stormed->second.handler == nullptr))
+                {
+                    // The storm is ignored below, so no mitigation follows.
+                    m_applDb->hdel(m_applTable->getTableName() + m_applTable->getTableNameSeparator() + key, q);
+                }
                 if (!startWdActionOnQueue(PFC_WD_IN_STORM, port.m_queue_ids[qIdx]))
                 {
                     SWSS_LOG_ERROR("Failed to start PFC watchdog %s action on port %s queue %d", PFC_WD_IN_STORM, key.c_str(), qIdx);
@@ -681,19 +705,38 @@ bool PfcWdSwOrch<DropHandler, ForwardHandler>::startWdActionOnQueue(const string
         return false;
     }
 
+    if (event == PFC_WD_IN_STORM && !m_pollingEnabled && entry->second.handler == nullptr)
+    {
+        // A new storm taken now would extend the held disable, or never restore.
+        if (m_ignoredStorms.insert(queueId).second)
+        {
+            SWSS_LOG_NOTICE("PFC watchdog counter polling is disabled, ignoring storms on port %s queue %d until it is enabled",
+                            entry->second.portAlias.c_str(), entry->second.index);
+        }
+        return true;
+    }
+
     SWSS_LOG_NOTICE("Receive notification, %s", event.c_str());
 
     // Contain handler-construction failures (e.g. ACL table create on a full
     // egress PMF) so no PFC event path aborts orchagent.
+    bool success = false;
     try
     {
-        return startWdActionOnQueueImpl(event, entry, info);
+        success = startWdActionOnQueueImpl(event, entry, info);
     }
     catch (const std::exception &e)
     {
         SWSS_LOG_ERROR("PFC watchdog %s action failed on queue 0x%" PRIx64 ": %s", event.c_str(), queueId, e.what());
-        return false;
     }
+
+    if (event == "restore")
+    {
+        // The last restore releases a held disable.
+        applyHeldPollingDisable();
+    }
+
+    return success;
 }
 
 template <typename DropHandler, typename ForwardHandler>
@@ -818,6 +861,99 @@ bool PfcWdSwOrch<DropHandler, ForwardHandler>::startWdActionOnQueueImpl(const st
     }
 
     return true;
+}
+
+template <typename DropHandler, typename ForwardHandler>
+size_t PfcWdSwOrch<DropHandler, ForwardHandler>::restorableStormCount() const
+{
+    size_t stormed = 0;
+    for (const auto &entry : m_entryMap)
+    {
+        if (entry.second.handler != nullptr && entry.second.restorable)
+        {
+            stormed++;
+        }
+    }
+    return stormed;
+}
+
+template <typename DropHandler, typename ForwardHandler>
+void PfcWdSwOrch<DropHandler, ForwardHandler>::setPollingState(const char *state)
+{
+    this->updateStateTable(PFC_WD_POLLING_STATE, state);
+}
+
+template <typename DropHandler, typename ForwardHandler>
+bool PfcWdSwOrch<DropHandler, ForwardHandler>::setPollingEnabled(bool enabled)
+{
+    SWSS_LOG_ENTER();
+
+    if (!enabled)
+    {
+        if (!m_pollingEnabled)
+        {
+            return !m_pollingDisablePending;
+        }
+        m_pollingEnabled = false;
+
+        // The restore plugin runs in this poll, so wait for the stormed
+        // queues it can restore.
+        size_t stormed = restorableStormCount();
+        if (stormed == 0)
+        {
+            setPollingState("disabled");
+            SWSS_LOG_NOTICE("PFC Watchdog counter polling disabled");
+            return true;
+        }
+        m_pollingDisablePending = true;
+        setPollingState("disable_pending");
+        SWSS_LOG_NOTICE("PFC Watchdog counter polling disable held until %zu stormed queue(s) restore", stormed);
+        return false;
+    }
+
+    if (m_pollingDisablePending)
+    {
+        // The group was never disabled.
+        m_pollingDisablePending = false;
+        m_pollingEnabled = true;
+        m_ignoredStorms.clear();
+        setPollingState("enabled");
+        SWSS_LOG_NOTICE("PFC Watchdog counter polling enabled, held disable cancelled");
+        return true;
+    }
+    if (m_pollingEnabled)
+    {
+        return true;
+    }
+    m_pollingEnabled = true;
+    m_ignoredStorms.clear();
+    setPollingState("enabled");
+
+    // Start every countdown afresh, as a new registration does, rather than
+    // against counters sampled before the gap.
+    for (const auto &entry : m_entryMap)
+    {
+        clearPluginState(entry.first, entry.second.portId, entry.second.index);
+    }
+
+    SWSS_LOG_NOTICE("PFC Watchdog counter polling enabled");
+    return true;
+}
+
+template <typename DropHandler, typename ForwardHandler>
+void PfcWdSwOrch<DropHandler, ForwardHandler>::applyHeldPollingDisable()
+{
+    SWSS_LOG_ENTER();
+
+    if (!m_pollingDisablePending || restorableStormCount() != 0)
+    {
+        return;
+    }
+    m_pollingDisablePending = false;
+
+    setFlexCounterGroupOperation(PFC_WD_FLEX_COUNTER_GROUP, "disable");
+    setPollingState("disabled");
+    SWSS_LOG_NOTICE("PFC Watchdog counter polling disabled, the last stormed queue has restored");
 }
 
 template <typename DropHandler, typename ForwardHandler>

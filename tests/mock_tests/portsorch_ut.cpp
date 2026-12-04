@@ -6980,8 +6980,9 @@ TEST_F(PfcWdHwOrchTest, StateDbRecoveryMechanismFollowsRestartIntoSoftware)
     ASSERT_TRUE(swOrch->getStateTable()->get(PFC_WD_STATE_KEY, fvs));
     map<string, string> swState(fvs.begin(), fvs.end());
     ASSERT_EQ(swState[PFC_WD_RECOVERY_MECHANISM], PFC_WD_RECOVERY_SOFTWARE);
+    ASSERT_EQ(swState[PFC_WD_POLLING_STATE], "enabled");
     // The hardware-only fields from the previous run are gone too.
-    ASSERT_EQ(swState.size(), 1u);
+    ASSERT_EQ(swState.size(), 2u);
 }
 
 // The restart back: a software-mode run has published its state before the
@@ -7007,6 +7008,8 @@ TEST_F(PfcWdHwOrchAfterSoftwareRunTest, StateDbRecoveryMechanismFollowsRestartIn
     map<string, string> hwState(fvs.begin(), fvs.end());
     ASSERT_EQ(hwState[PFC_WD_RECOVERY_MECHANISM], PFC_WD_RECOVERY_HARDWARE);
     ASSERT_EQ(hwState.count(PFC_WD_HW_DETECTION_TIME_MIN), 1u);
+    // The software run's polling state does not survive into hardware mode.
+    ASSERT_EQ(hwState.count(PFC_WD_POLLING_STATE), 0u);
 }
 
 TEST_F(PfcWdHwOrchTest, WarmRebootRecovery)
