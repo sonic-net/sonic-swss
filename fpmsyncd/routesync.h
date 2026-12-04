@@ -230,6 +230,12 @@ public:
         m_macsync = macsync;
     }
 
+    /* Cold start: nothing reconciles EVPN_DF_TABLE, so the rows of the keys
+     * MacSync takes as gone are deleted with them. Returns the seconds to wait
+     * before asking again, 0 when done. */
+    time_t onDfKeyExpiryTimer(
+        std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
+
     void setSuppressionEnabled(bool enabled);
 
     bool isSuppressionEnabled() const
