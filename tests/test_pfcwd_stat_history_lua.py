@@ -210,3 +210,47 @@ class TestPfcWdStatHistoryLua:
         wd.run(pattern((True, 1)))
         assert wd.port_field(TOTAL) == POLL_US
         assert wd.port_field(RECENT) == POLL_US
+
+    def reads(self, wd, values):
+        """polls with the queue reading unpaused and the RX counter at each value"""
+        for value in values:
+            wd.rx = value
+            wd.run([False])
+
+    def test_rx_rebound_after_a_stale_read_is_not_new_pfc(self, wd):
+        wd.setup("alert")
+        # an older read lands, then the next fresh read shows the same count
+        self.reads(wd, [20, 20, 15, 20])
+
+        assert wd.port_field(TOTAL) is None
+        assert wd.port_field(RECENT) is None
+        assert wd.port_field(RX + "_history_last") == 20
+        assert wd.port_field(RX + "_history_stepped_back") is None
+
+    def test_rx_stepping_back_during_a_pause_keeps_the_period(self, wd):
+        wd.setup("alert")
+        self.reads(wd, [0, 100, 200, 150, 300])
+
+        assert wd.port_field(TOTAL) == 4 * POLL_US
+        assert wd.port_field(RECENT) == 4 * POLL_US
+
+    def test_rx_reset_counts_pfc_from_the_low_read(self, wd):
+        wd.setup("alert")
+        # the first low read alone could be a stale one
+        self.reads(wd, [20, 20, 3])
+        assert wd.port_field(TOTAL) is None
+        assert wd.port_field(RX + "_history_last") == 20
+        assert wd.port_field(RX + "_history_stepped_back") == 3
+
+        self.reads(wd, [5])
+        assert wd.port_field(TOTAL) == POLL_US
+        assert wd.port_field(RECENT) == POLL_US
+        assert wd.port_field(RX + "_history_last") == 5
+        assert wd.port_field(RX + "_history_stepped_back") is None
+
+    def test_rx_reset_while_quiet_stays_quiet(self, wd):
+        wd.setup("alert")
+        self.reads(wd, [20, 20, 0, 0, 0])
+
+        assert wd.port_field(TOTAL) is None
+        assert wd.port_field(RX + "_history_last") == 0

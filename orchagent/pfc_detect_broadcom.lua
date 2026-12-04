@@ -415,17 +415,42 @@ for i = n, 1, -1 do
         if queue_index and port_id and queue_pause_status then
             local port_key = counters_table_name .. ':' .. port_id
             local pfc_rx_pkt_key = 'SAI_PORT_STAT_PFC_' .. queue_index .. '_RX_PKTS'
-            local hv = redis.call('HMGET', port_key, pfc_rx_pkt_key, pfc_rx_pkt_key .. '_history_last')
+            local stepped_back_key = pfc_rx_pkt_key .. '_history_stepped_back'
+            local hv = redis.call('HMGET', port_key, pfc_rx_pkt_key, pfc_rx_pkt_key .. '_history_last',
+                                  stepped_back_key)
             local pfc_rx_packets = tonumber(hv[1])
             local pfc_rx_packets_last = tonumber(hv[2])
+            local pfc_rx_packets_stepped_back = tonumber(hv[3])
             if pfc_rx_packets then
+                local paused_last = qv[QF.PFC_STAT_HISTORY_PAUSED_last]
+                -- The RX value the next poll compares with
+                local rx_baseline = pfc_rx_packets
+
                 -- PFC activity, or a paused queue, means paused for the whole
                 -- interval.  Pause status can read paused a poll before the RX
                 -- counter moves, and a queue the watchdog has acted on reads
                 -- unpaused while PFC keeps arriving, so either one counts.
-                local paused = (pfc_rx_packets_last ~= nil and pfc_rx_packets > pfc_rx_packets_last)
-                               or parse_boolean(queue_pause_status)
-                local paused_last = qv[QF.PFC_STAT_HISTORY_PAUSED_last]
+                local paused = parse_boolean(queue_pause_status)
+                if pfc_rx_packets_last == nil or pfc_rx_packets >= pfc_rx_packets_last then
+                    paused = (pfc_rx_packets_last ~= nil and pfc_rx_packets > pfc_rx_packets_last) or paused
+                    if pfc_rx_packets_stepped_back then
+                        redis.call('HDEL', port_key, stepped_back_key)
+                    end
+                elseif pfc_rx_packets_stepped_back then
+                    -- Lower than the baseline twice running: the counter reset,
+                    -- so the previous low read becomes the baseline
+                    paused = pfc_rx_packets > pfc_rx_packets_stepped_back or paused
+                    redis.call('HDEL', port_key, stepped_back_key)
+                else
+                    -- Another flex counter group can write the same RX counter
+                    -- from an older read. That read must not become the
+                    -- baseline, or the next fresh read would count as new PFC.
+                    -- The poll keeps the previous verdict and the baseline, and
+                    -- remembers the low read in case the counter has reset.
+                    paused = paused_last == 'true' or paused
+                    rx_baseline = pfc_rx_packets_last
+                    redis.call('HSET', port_key, stepped_back_key, pfc_rx_packets)
+                end
 
                 -- The first poll after registration only records the baselines
                 if pfc_rx_packets_last and paused_last and paused then
@@ -436,8 +461,8 @@ for i = n, 1, -1 do
                 end
 
                 -- Written only when they change, so a queue with no PFC costs one read
-                if pfc_rx_packets ~= pfc_rx_packets_last then
-                    redis.call('HSET', port_key, pfc_rx_pkt_key .. '_history_last', pfc_rx_packets)
+                if rx_baseline ~= pfc_rx_packets_last then
+                    redis.call('HSET', port_key, pfc_rx_pkt_key .. '_history_last', rx_baseline)
                 end
                 local paused_now = paused and 'true' or 'false'
                 if paused_now ~= paused_last then

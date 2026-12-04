@@ -448,7 +448,8 @@ class TestPfcwdFunc(object):
         # the previous-poll values pfc_detect_broadcom.lua keeps for PFC stat
         # history; the VS detect plugin never writes them, so they are set here
         queue_fields = {"PFC_STAT_HISTORY_PAUSED_last": "true"}
-        port_fields = {"SAI_PORT_STAT_PFC_3_RX_PKTS_history_last": "100"}
+        port_fields = {"SAI_PORT_STAT_PFC_3_RX_PKTS_history_last": "100",
+                       "SAI_PORT_STAT_PFC_3_RX_PKTS_history_stepped_back": "90"}
         try:
             test_queues = [3, 4]
             self.set_ports_pfc(pfc_queues=test_queues)

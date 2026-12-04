@@ -242,6 +242,7 @@ void PfcWdSwOrch<DropHandler, ForwardHandler>::clearPluginState(const Port& port
     this->getCountersDb()->hdel(portKey, {
             pfcPrefix + "_RX_PKTS_last",
             pfcPrefix + "_RX_PKTS_history_last",
+            pfcPrefix + "_RX_PKTS_history_stepped_back",
             pfcPrefix + "_ON2OFF_RX_PKTS_last",
             pfcPrefix + "_RX_PAUSE_DURATION_last",
             pfcPrefix + "_RX_PAUSE_DURATION_US_last"});
