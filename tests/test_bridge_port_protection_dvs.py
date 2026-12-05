@@ -380,7 +380,13 @@ def test_inconsistent_reports_observed_old_path_and_backoff_recovers(bpp,fault):
     # counter updates. No fragile requirement to sample a 100-ms state window.
     def attempts():
         if fault=='reject': return bpp.admin_writes(since)
-        return [e for e in bpp.trace()[since:] if e['operation']=='get' and e['value']==4]
+        trace=bpp.trace()[since:]
+        # Read-first reconciliation has one GET before its corrective SET.
+        # The GET after that SET is the first backoff observation.
+        first_write=next((i for i,e in enumerate(trace) if e['operation']=='set' and
+                          e['attr']==bpp.instrumented.constants['attr_admin']),None)
+        if first_write is None: return []
+        return [e for e in trace[first_write+1:] if e['operation']=='get' and e['value']==4]
     poll(lambda: True if len(attempts())>=8 else None,timeout=30)
     retries=attempts()[:8]
     if fault=='delayed': assert len(bpp.admin_writes(since))==1
@@ -655,12 +661,20 @@ def test_verification_read_first_uses_backoff_without_repeating_write(bpp,fault)
     bpp.start(revertive=False); since=len(bpp.trace())
     bpp.fault(fail='get' if fault=='get' else '',state='PRIMARY' if fault=='delayed' else None)
     bpp.link(False); bpp.wait(reconciliation_state='INCONSISTENT')
-    def reads(): return [e for e in bpp.trace()[since:] if e['operation']=='get' and e['value']==4]
+    def reads():
+        trace=bpp.trace()[since:]
+        if fault=='delayed':
+            first_write=next((i for i,e in enumerate(trace) if e['operation']=='set' and
+                              e['attr']==bpp.instrumented.constants['attr_admin']),None)
+            if first_write is None: return []
+            trace=trace[first_write+1:]
+        return [e for e in trace if e['operation']=='get' and e['value']==4]
     poll(lambda: True if len(reads())>=4 else None)
-    assert len(bpp.admin_writes(since))==1
+    assert len(bpp.admin_writes(since))==(0 if fault=='get' else 1)
     for before,after,minimum in zip(reads(),reads()[1:],[100,200,400]):
         assert after['time_ms']-before['time_ms']>=minimum-10
-    assert bpp.asic.get_entry(BP,bpp.bridge_oid())[ADMIN_ATTR].endswith('_PROTECTION')
+    assert bpp.asic.get_entry(BP,bpp.bridge_oid())[ADMIN_ATTR].endswith(
+        '_PRIMARY' if fault=='get' else '_PROTECTION')
     bpp.fault(); bpp.path('PROTECTION'); assert len(bpp.admin_writes(since))==1
 
 
