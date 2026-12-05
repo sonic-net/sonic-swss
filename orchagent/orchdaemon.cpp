@@ -383,6 +383,17 @@ bool OrchDaemon::init()
     gNhgOrch = new NhgOrch(m_applDb, APP_NEXTHOP_GROUP_TABLE_NAME);
     gCbfNhgOrch = new CbfNhgOrch(m_applDb, APP_CLASS_BASED_NEXT_HOP_GROUP_TABLE_NAME);
 
+    /*
+     * Force the protection-NHG capability probe during init. The accessors
+     * self-probe on first call and the probe publishes the NHG_PROTECTION_*
+     * fields to STATE_DB|SWITCH_CAPABILITY; without this they would not appear
+     * until the first protected route arrived. There is no global enable -- the
+     * real gate is the per-call-site isProtectionSupported() check.
+     */
+    SWSS_LOG_NOTICE("Protection NHG capability: protection=%d, hw_switchover=%d",
+                    gNhgOrch->isProtectionSupported() ? 1 : 0,
+                    gNhgOrch->isHwSwitchoverSupported() ? 1 : 0);
+
     gCoppOrch = new CoppOrch(m_applDb, APP_COPP_TABLE_NAME);
 
     vector<string> tunnel_tables = {
@@ -547,7 +558,7 @@ bool OrchDaemon::init()
      */
     m_orchList = { gSwitchOrch, gCrmOrch, gPortsOrch, gEvpnMhOrch, gBufferOrch, gFlowCounterRouteOrch, gIntfsOrch, gNeighOrch, gNhgMapOrch, gNhgOrch, gCbfNhgOrch, gFgNhgOrch, gRouteOrch, gCoppOrch, gQosOrch, wm_orch, gPolicerOrch, gTunneldecapOrch, sflow_orch, gDebugCounterOrch, gMacsecOrch, bgp_global_state_orch, gBfdOrch, gIcmpOrch, gSrv6Orch, gMuxOrch, mux_cb_orch, gMonitorOrch, gBfdMonitorOrch, gStpOrch, gL2NhgOrch, gNotifConsumerStatsOrch};
     bool initialize_dtel = false;
-    if (platform == BFN_PLATFORM_SUBSTRING || platform == VS_PLATFORM_SUBSTRING)
+    if (platform == VS_PLATFORM_SUBSTRING)
     {
         sai_attr_capability_t capability;
         capability.create_implemented = true;
@@ -729,7 +740,6 @@ bool OrchDaemon::init()
     else if ((platform == MRVL_TL_PLATFORM_SUBSTRING)
 	     || (platform == MRVL_PRST_PLATFORM_SUBSTRING)
              || (platform == CLX_PLATFORM_SUBSTRING)
-             || (platform == BFN_PLATFORM_SUBSTRING)
              || (platform == NPS_PLATFORM_SUBSTRING))
     {
 
@@ -767,16 +777,6 @@ bool OrchDaemon::init()
 	    (platform == NPS_PLATFORM_SUBSTRING))
         {
             m_orchList.push_back(new PfcWdSwOrch<PfcWdZeroBufferHandler, PfcWdLossyHandler>(
-                        m_configDb,
-                        pfc_wd_tables,
-                        portStatIds,
-                        queueStatIds,
-                        queueAttrIds,
-                        PFC_WD_POLL_MSECS));
-        }
-        else if (platform == BFN_PLATFORM_SUBSTRING)
-        {
-            m_orchList.push_back(new PfcWdSwOrch<PfcWdAclHandler, PfcWdLossyHandler>(
                         m_configDb,
                         pfc_wd_tables,
                         portStatIds,
@@ -850,12 +850,12 @@ bool OrchDaemon::init()
         if (pfcWdMode == PfcWdRecoveryMode::Hardware)
         {
             SWSS_LOG_NOTICE("Starting hardware-based pfc watchdog");
+            // The hardware watchdog reads a queue from SAI while that queue is
+            // in storm, so it registers no counters for polling.
             m_orchList.push_back(new PfcWdHwOrch(
                         m_configDb,
                         pfc_wd_tables,
-                        portStatIds,
-                        queueStatIds,
-                        queueAttrIds));
+                        portStatIds));
         }
         else if (pfcWdMode == PfcWdRecoveryMode::HybridDlr)
         {
