@@ -1370,6 +1370,7 @@ pub mod test {
         NEXT_RECV_ERRNO.store(errno as usize, Ordering::SeqCst);
     }
 
+    #[allow(deprecated)]
     pub(super) fn fail_socket_registration() -> bool {
         SOCKET_REGISTRATION_FAILURES
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
@@ -1378,6 +1379,7 @@ pub mod test {
             .is_ok()
     }
 
+    #[allow(deprecated)]
     pub(super) fn fail_socket_open() -> bool {
         SOCKET_OPEN_FAILURES
             .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
