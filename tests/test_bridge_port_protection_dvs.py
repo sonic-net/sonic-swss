@@ -866,15 +866,23 @@ def test_initial_policy_deadline_survives_late_binding_and_failed_get(bpp):
 def test_replacement_retries_cannot_extend_its_fresh_wtr_window(bpp,fault):
     bpp.start(revertive=True,wtr=5000); bpp.link(False); bpp.path('PROTECTION'); bpp.link(True)
     bpp.wait_log(wtr_state='WAIT_TO_RESTORE'); old=group_oid(bpp)
-    bpp.group(identifier=bpp.group_id+1); bpp.fault(fail=fault); bpp.mark_logs(); bpp.bind(bpp.group_id+1)
+    bpp.group(identifier=bpp.group_id+1); bpp.fault(fail=fault); bpp.mark_logs()
+    replacement_log_start=bpp.log_after
+    bpp.bind(bpp.group_id+1)
     due=bpp.wait_log(wtr_state='WAIT_TO_RESTORE')['wtr_deadline_monotonic_ms']
     bpp.wait(reconciliation_state='INCONSISTENT'); assert old in bpp.asic.get_keys(NHG)
-    poll(lambda: rows if (rows:=[e for e in bpp.events() if e['wtr_state']=='WAIT_TO_RESTORE' and
-                                e['wtr_deadline_monotonic_ms']==due and int(e['retry_attempts'])>=2]) else None)
+    if fault=='get':
+        poll(lambda: rows if (rows:=[e for e in bpp.events()[replacement_log_start:] if
+                                    e['wtr_state']=='WAIT_TO_RESTORE' and
+                                    e['wtr_deadline_monotonic_ms']==due and int(e['retry_attempts'])>=2]) else None)
+    else:
+        # The rejected mode SET can be redundant: the existing bridge port is
+        # already SOFTWARE, so the next GET may confirm the new group directly.
+        bpp.wait(reconciliation_state='STEADY')
     bpp.mark_logs(); bpp.wait_log(wtr_state='IDLE',desired_sai_admin_mode='PRIMARY')
-    # Every retry in this replacement episode retains the one original deadline.
-    running=[e for e in bpp.events()[bpp.log_after:] if e['wtr_state']=='WAIT_TO_RESTORE']
-    assert all(e['wtr_deadline_monotonic_ms']==due for e in running)
+    # All replacement events, including retries, retain the original deadline.
+    running=[e for e in bpp.events()[replacement_log_start:] if e['wtr_state']=='WAIT_TO_RESTORE']
+    assert running and all(e['wtr_deadline_monotonic_ms']==due for e in running)
     bpp.fault(); bpp.path('PRIMARY'); bpp.delete_app(OBJECTS,str(bpp.group_id))
     bpp.asic.wait_for_deleted_entry(NHG,old)
     assert bpp.latest_log()['wtr_state']=='IDLE'
