@@ -117,6 +117,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 mock_sai_fdb.cpp \
                 mock_sai_tunnel.cpp \
                 icmporch_ut.cpp \
+                bfdorch_ut.cpp \
                 mock_sai_capability_wrap.cpp \
                 notifications_ut.cpp \
                 asan_ut.cpp \

@@ -22,6 +22,9 @@
 
 #include <sstream>
 
+#include "mock_sai_capability_wrap.h"
+#include "notifications_orch_test_helper.h"
+
 // Add operator<< for vector<uint32_t> to support boost::variant printing in tests for SerdesValue
 namespace std {
     inline ostream& operator<<(ostream& os, const vector<uint32_t>& vec) {
@@ -1101,6 +1104,223 @@ namespace portsorch_test
             ASSERT_TRUE(port.m_oper_status == oper_status);
             ASSERT_TRUE(port.m_flap_count == count+1);
         }
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    /*
+     * PortsOrch in ZMQ mode.  Its consumers are in-process: a SAI notification
+     * reaches them through on_port_state_change() / on_port_host_tx_ready()
+     * and dispatchSaiNotification(), and the orchagent main loop then runs
+     * PortsOrch::doTask(NotificationConsumer&).  The mode has to be set before
+     * PortsOrch is constructed, because that is when its consumers are created.
+     */
+    struct PortsOrchZmqNotificationTest : public PortsOrchTest
+    {
+        std::unique_ptr<notifications_orch_test::ScopedZmqMode> m_zmq;
+
+        void SetUp() override
+        {
+            m_zmq.reset(new notifications_orch_test::ScopedZmqMode());
+            PortsOrchTest::SetUp();
+        }
+
+        void TearDown() override
+        {
+            PortsOrchTest::TearDown();
+            m_zmq.reset();
+        }
+
+        void configurePorts(bool initDone)
+        {
+            Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+            auto ports = ut_helper::getInitialSaiPorts();
+            for (const auto &it : ports)
+            {
+                portTable.set(it.first, it.second);
+            }
+            portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+            if (initDone)
+            {
+                portTable.set("PortInitDone", { { "lanes", "0" } });
+            }
+            gPortsOrch->addExistingData(&portTable);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+            static_cast<Orch *>(gPortsOrch)->doTask();
+        }
+
+        static sai_port_oper_status_notification_t makeStateChange(const Port &port, sai_port_oper_status_t state)
+        {
+            sai_port_oper_status_notification_t ntf;
+            memset(&ntf, 0, sizeof(ntf));
+            ntf.port_id = port.m_port_id;
+            ntf.port_state = state;
+            return ntf;
+        }
+    };
+
+    /*
+     * The SAI virtual switch and its ports are created once per test suite, and
+     * cleanupPorts() removes them, so only the first test of a suite finds ports
+     * to configure.  Each test below therefore has a suite of its own.
+     */
+    struct PortsOrchZmqStateChangeTest : public PortsOrchZmqNotificationTest {};
+    struct PortsOrchZmqNotReadyTest : public PortsOrchZmqNotificationTest {};
+
+    /*
+     * port_state_change goes callback -> in-process consumer -> doTask and
+     * updates the port's oper status and flap count.
+     */
+    TEST_F(PortsOrchZmqStateChangeTest, PortStateChangeDeliveredInProcess)
+    {
+        configurePorts(true);
+        ASSERT_TRUE(gPortsOrch->allPortsReady());
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        ASSERT_NE(port.m_oper_status, SAI_PORT_OPER_STATUS_UP);
+        ASSERT_EQ(port.m_flap_count, 0u);
+
+        auto *consumer = notifications_orch_test::getNotifierConsumer(gPortsOrch, "PORT_STATUS_NOTIFICATIONS");
+        ASSERT_NE(consumer, nullptr);
+        ASSERT_TRUE(consumer->isInProcessDelivery());
+
+        for (uint32_t count = 0; count < 5; count++)
+        {
+            sai_port_oper_status_t oper_status = (count % 2 == 0) ? SAI_PORT_OPER_STATUS_UP : SAI_PORT_OPER_STATUS_DOWN;
+            auto ntf = makeStateChange(port, oper_status);
+
+            on_port_state_change(1, &ntf);
+
+            ASSERT_TRUE(consumer->hasData());
+            ASSERT_TRUE(notifications_orch_test::runNotifier(gPortsOrch, "PORT_STATUS_NOTIFICATIONS"));
+            ASSERT_FALSE(consumer->hasData());
+
+            ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+            EXPECT_EQ(port.m_oper_status, oper_status);
+            EXPECT_EQ(port.m_flap_count, count + 1);
+        }
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    /*
+     * PortsOrch::doTask(NotificationConsumer&) does nothing until all ports are
+     * ready, and leaves the notification queued.  An in-process consumer is only
+     * selected again when something enqueues or wakes it, so PortsOrch calls
+     * wakeSaiNotificationConsumers() once it becomes ready.  This checks a
+     * notification that arrived before that point is applied after it.
+     */
+    TEST_F(PortsOrchZmqNotReadyTest, PortStateChangeHeldUntilPortsReadyThenWoken)
+    {
+        configurePorts(true);
+        ASSERT_TRUE(gPortsOrch->allPortsReady());
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        ASSERT_NE(port.m_oper_status, SAI_PORT_OPER_STATUS_UP);
+
+        auto *consumer = notifications_orch_test::getNotifierConsumer(gPortsOrch, "PORT_STATUS_NOTIFICATIONS");
+        ASSERT_NE(consumer, nullptr);
+
+        // Ports are not ready (as before PortInitDone is processed).
+        gPortsOrch->m_initDone = false;
+        ASSERT_FALSE(gPortsOrch->allPortsReady());
+
+        auto ntf = makeStateChange(port, SAI_PORT_OPER_STATUS_UP);
+        on_port_state_change(1, &ntf);
+
+        // The main loop wakes up, but doTask() leaves the notification queued.
+        ASSERT_TRUE(notifications_orch_test::runNotifier(gPortsOrch, "PORT_STATUS_NOTIFICATIONS"));
+        EXPECT_TRUE(consumer->hasData());
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        EXPECT_NE(port.m_oper_status, SAI_PORT_OPER_STATUS_UP);
+        EXPECT_EQ(port.m_flap_count, 0u);
+
+        // Nothing wakes the main loop again until the ports become ready.
+        EXPECT_FALSE(notifications_orch_test::runNotifier(gPortsOrch, "PORT_STATUS_NOTIFICATIONS", 100));
+
+        gPortsOrch->m_initDone = true;
+        ASSERT_TRUE(gPortsOrch->allPortsReady());
+        gPortsOrch->maybeWakeSaiNotificationConsumers();
+
+        ASSERT_TRUE(notifications_orch_test::runNotifier(gPortsOrch, "PORT_STATUS_NOTIFICATIONS"));
+        EXPECT_FALSE(consumer->hasData());
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        EXPECT_EQ(port.m_oper_status, SAI_PORT_OPER_STATUS_UP);
+        EXPECT_EQ(port.m_flap_count, 1u);
+
+        cleanupPorts(gPortsOrch);
+    }
+
+    /*
+     * port_host_tx_ready has its own consumer, which PortsOrch only creates when
+     * the ASIC supports CMIS module sync (host TX signal and the host TX ready
+     * notification).  Report both as supported before PortsOrch is constructed.
+     */
+    struct PortsOrchZmqHostTxReadyTest : public PortsOrchZmqNotificationTest
+    {
+        std::unique_ptr<sai_cap_ut::AttrCapabilityOverrideGuard> m_capability;
+
+        void SetUp() override
+        {
+            m_capability.reset(new sai_cap_ut::AttrCapabilityOverrideGuard(
+                [](sai_object_type_t object_type, sai_attr_id_t attr_id,
+                   sai_attr_capability_t *cap, sai_status_t *status) -> bool
+                {
+                    bool hostTxSignal = object_type == SAI_OBJECT_TYPE_PORT &&
+                                        attr_id == SAI_PORT_ATTR_HOST_TX_SIGNAL_ENABLE;
+                    bool hostTxReadyNotify = object_type == SAI_OBJECT_TYPE_SWITCH &&
+                                             attr_id == SAI_SWITCH_ATTR_PORT_HOST_TX_READY_NOTIFY;
+                    if (!hostTxSignal && !hostTxReadyNotify)
+                    {
+                        return false;
+                    }
+                    memset(cap, 0, sizeof(*cap));
+                    cap->create_implemented = true;
+                    cap->set_implemented = true;
+                    cap->get_implemented = true;
+                    *status = SAI_STATUS_SUCCESS;
+                    return true;
+                }));
+            PortsOrchZmqNotificationTest::SetUp();
+        }
+
+        void TearDown() override
+        {
+            PortsOrchZmqNotificationTest::TearDown();
+            m_capability.reset();
+        }
+    };
+
+    TEST_F(PortsOrchZmqHostTxReadyTest, PortHostTxReadyDeliveredInProcess)
+    {
+        ASSERT_TRUE(gPortsOrch->m_cmisModuleAsicSyncSupported);
+
+        configurePorts(true);
+        ASSERT_TRUE(gPortsOrch->allPortsReady());
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+
+        auto *consumer = notifications_orch_test::getNotifierConsumer(gPortsOrch, "PORT_HOST_TX_NOTIFICATIONS");
+        ASSERT_NE(consumer, nullptr);
+        ASSERT_TRUE(consumer->isInProcessDelivery());
+
+        Table portStateTable(m_state_db.get(), STATE_PORT_TABLE_NAME);
+        string value;
+
+        on_port_host_tx_ready(gSwitchId, port.m_port_id, SAI_PORT_HOST_TX_READY_STATUS_READY);
+        ASSERT_TRUE(consumer->hasData());
+        ASSERT_TRUE(notifications_orch_test::runNotifier(gPortsOrch, "PORT_HOST_TX_NOTIFICATIONS"));
+        EXPECT_FALSE(consumer->hasData());
+        ASSERT_TRUE(portStateTable.hget("Ethernet0", "host_tx_ready", value));
+        EXPECT_EQ(value, "true");
+
+        on_port_host_tx_ready(gSwitchId, port.m_port_id, SAI_PORT_HOST_TX_READY_STATUS_NOT_READY);
+        ASSERT_TRUE(notifications_orch_test::runNotifier(gPortsOrch, "PORT_HOST_TX_NOTIFICATIONS"));
+        ASSERT_TRUE(portStateTable.hget("Ethernet0", "host_tx_ready", value));
+        EXPECT_EQ(value, "false");
 
         cleanupPorts(gPortsOrch);
     }
@@ -7135,10 +7355,10 @@ TEST_F(PfcWdHwOrchTest, DldrLifecycle)
 }
 
 /*
- * The deadlock notification reaches the orch through the ASIC_DB
- * NOTIFICATIONS channel rather than the SAI callback thread, so drive it the
- * way it actually arrives: serialize, publish, and let doTask() consume it.
- * Calling onQueuePfcDeadlock() directly would not exercise the unpacking.
+ * Non-ZMQ mode subscribes to ASIC_DB NOTIFICATIONS. This fixture runs in
+ * that mode, so drive the consumer the way that path fills its queue:
+ * serialize, frame the message, and let doTask() consume it. Calling
+ * onQueuePfcDeadlock() directly would not exercise the unpacking.
  */
 TEST_F(PfcWdHwOrchTest, DeadlockNotificationThroughConsumer)
 {
@@ -7181,6 +7401,59 @@ TEST_F(PfcWdHwOrchTest, DeadlockNotificationThroughConsumer)
 
     gPfcWdHwOrch->doTask(*gPfcWdHwOrch->m_deadlockNotificationConsumer);
 
+    ASSERT_FALSE(gPfcWdHwOrch->isPortInStormedState(port));
+}
+
+/*
+ * ZMQ mode: PfcWdHwOrch's deadlock consumer is in-process and is fed by
+ * on_queue_pfc_deadlock().  The mode is set before the orchs are constructed,
+ * because that is when the consumer type is chosen.
+ */
+struct PfcWdHwOrchZmqTest : public PfcWdHwOrchTest
+{
+    std::unique_ptr<notifications_orch_test::ScopedZmqMode> m_zmq;
+
+    void SetUp() override
+    {
+        m_zmq.reset(new notifications_orch_test::ScopedZmqMode());
+        PfcWdHwOrchTest::SetUp();
+    }
+
+    void TearDown() override
+    {
+        PfcWdHwOrchTest::TearDown();
+        m_zmq.reset();
+    }
+};
+
+TEST_F(PfcWdHwOrchZmqTest, DeadlockNotificationDeliveredInProcess)
+{
+    bringUpPorts();
+    enablePfcOnPort("Ethernet0");
+    gPfcWdHwOrch->createEntry("Ethernet0", { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } });
+
+    Port port;
+    ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+    sai_object_id_t queueId = port.m_queue_ids[3];
+
+    ASSERT_NE(gPfcWdHwOrch->m_deadlockNotificationConsumer, nullptr);
+    ASSERT_TRUE(gPfcWdHwOrch->m_deadlockNotificationConsumer->isInProcessDelivery());
+    ASSERT_FALSE(gPfcWdHwOrch->isPortInStormedState(port));
+
+    sai_queue_deadlock_notification_data_t data;
+    memset(&data, 0, sizeof(data));
+    data.queue_id = queueId;
+    data.event    = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+
+    on_queue_pfc_deadlock(1, &data);
+    ASSERT_TRUE(gPfcWdHwOrch->m_deadlockNotificationConsumer->hasData());
+    ASSERT_TRUE(notifications_orch_test::runNotifier(gPfcWdHwOrch, "PFC_WD_HW_DEADLOCK_NOTIFICATIONS"));
+    ASSERT_FALSE(gPfcWdHwOrch->m_deadlockNotificationConsumer->hasData());
+    ASSERT_TRUE(gPfcWdHwOrch->isPortInStormedState(port));
+
+    data.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED;
+    on_queue_pfc_deadlock(1, &data);
+    ASSERT_TRUE(notifications_orch_test::runNotifier(gPfcWdHwOrch, "PFC_WD_HW_DEADLOCK_NOTIFICATIONS"));
     ASSERT_FALSE(gPfcWdHwOrch->isPortInStormedState(port));
 }
 
