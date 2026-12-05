@@ -803,15 +803,25 @@ def test_wtr_up_deadline_and_expiry_are_independent_of_backup_reconciliation(bpp
     bpp.link(False); bpp.wait(reconciliation_state='INCONSISTENT')
     bpp.mark_logs(); bpp.link(True)
     due=int(bpp.wait_log(wtr_state='WAIT_TO_RESTORE')['wtr_deadline_monotonic_ms'])
-    assert due>0; since=len(bpp.trace()); bpp.mark_logs()
+    assert due>0
+    was_backup=bpp.asic.get_entry(BP,bpp.bridge_oid())[ADMIN_ATTR].endswith('_PROTECTION')
+    since=len(bpp.trace()); bpp.mark_logs()
     bpp.wait_log(desired_sai_admin_mode='PRIMARY',wtr_state='IDLE')
     primary=bpp.instrumented.constants['admin_primary']
-    attempts=poll(lambda: rows if (rows:=[e for e in bpp.admin_writes(since) if e['value']==primary]) else None)
-    assert attempts[0]['time_ms']>=due
-    # Expiry supersedes old backup retries; subsequent commands remain PRIMARY.
-    later=[e for e in bpp.admin_writes(since) if e['time_ms']>=attempts[0]['time_ms']]
-    assert all(e['value']==primary for e in later)
+    # A spoofed admin read can already report PRIMARY while SAI still has
+    # PROTECTION. Clear that fault so read-first correction can see the truth.
     bpp.fault(); bpp.path('PRIMARY')
+    attempts=[e for e in bpp.admin_writes(since) if e['value']==primary]
+    if was_backup:
+        assert attempts
+        assert attempts[0]['time_ms']>=due
+    else:
+        # A failed backup SET can leave SAI on PRIMARY throughout WTR. The
+        # expiry still changes policy intent, but needs no redundant SET.
+        assert bpp.asic.get_entry(BP,bpp.bridge_oid())[ADMIN_ATTR].endswith('_PRIMARY')
+    # Expiry supersedes old backup retries; subsequent commands remain PRIMARY.
+    later=[e for e in bpp.admin_writes(since) if e['time_ms']>=due]
+    assert all(e['value']==primary for e in later)
     assert bpp.latest_log()['wtr_state']=='IDLE'
 
 
