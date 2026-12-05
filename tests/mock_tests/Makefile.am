@@ -60,6 +60,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 bulker_ut.cpp \
                 portmgr_ut.cpp \
                 sflowmgrd_ut.cpp \
+                stpmgr_ut.cpp \
                 policerorch_ut.cpp \
                 vnetorch_ut.cpp \
                 pfcactionhandler_ut.cpp \
@@ -198,6 +199,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 $(top_srcdir)/orchagent/nvgreorch.cpp \
                 $(top_srcdir)/cfgmgr/portmgr.cpp \
                 $(top_srcdir)/cfgmgr/sflowmgr.cpp \
+                $(top_srcdir)/cfgmgr/stpmgr.cpp \
                 $(top_srcdir)/orchagent/zmqorch.cpp \
                 $(top_srcdir)/orchagent/zmqrouteorch.cpp \
                 $(top_srcdir)/orchagent/namelabelmapper.cpp \
@@ -259,6 +261,8 @@ tests_SOURCES += $(P4_ORCH_DIR)/p4orch.cpp \
 
 tests_CFLAGS = $(DBGFLAGS) $(AM_CFLAGS) $(CFLAGS_COMMON) $(CFLAGS_GTEST) $(CFLAGS_SAI)
 tests_CPPFLAGS = $(DBGFLAGS) $(AM_CFLAGS) $(CFLAGS_COMMON) $(CFLAGS_GTEST) $(CFLAGS_SAI) $(tests_INCLUDES)
+tests_CPPFLAGS += -DSTPD_SOCK_NAME=\"/tmp/stpmgr_ut_stpd.sock\" \
+	-DSTPMGRD_SOCK_NAME=\"/tmp/stpmgr_ut_stpmgrd.sock\"
 tests_LDFLAGS = -Wl,--wrap=sai_query_stats_st_capability -Wl,--wrap=sai_query_attribute_capability \
                 -Wl,--wrap=sai_query_attribute_enum_values_capability -Wl,--wrap=sai_metadata_get_attr_metadata \
                 -Wl,--wrap=sai_query_stats_capability -Wl,--wrap=sai_object_type_get_availability
