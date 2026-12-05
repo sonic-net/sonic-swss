@@ -96,6 +96,7 @@ private:
         uint64_t wtrDeadline = 0;
         bool pathPending = false; // Selected path has not passed SAI readback yet.
         sai_object_id_t verificationGroup = SAI_NULL_OBJECT_ID;
+        unsigned pendingAttachWrite = 3; // First initial SET not confirmed; 3 means none.
         bool resetBackoffOnEvent = false; // A new config/port/binding event may retry immediately.
         unsigned retryAttempts = 0;
         uint64_t retryAt = 0;

@@ -158,6 +158,7 @@ void BpProtOrch::resetFsm(Attachment &attachment)
     attachment.pathPending = false;
     attachment.operDownOverride = false;
     attachment.verificationGroup = SAI_NULL_OBJECT_ID;
+    attachment.pendingAttachWrite = 3;
     attachment.resetBackoffOnEvent = false;
     attachment.retryAttempts = 0;
     attachment.retryAt = 0;
@@ -259,6 +260,7 @@ bool BpProtOrch::programProtectionAttrs(const std::string &ifname, Attachment &a
     if (attachment.verificationGroup != group)
     {
         attachment.verificationGroup = group;
+        attachment.pendingAttachWrite = 3;
         attachment.retryAttempts = 0;
         attachment.retryAt = 0;
     }
@@ -314,8 +316,20 @@ bool BpProtOrch::programProtectionAttrs(const std::string &ifname, Attachment &a
             needed[1] = attrs[1].value.s32 != SAI_BRIDGE_PORT_PROTECTION_MODE_SOFTWARE;
             needed[2] = attrs[2].value.s32 != selected;
             write = needed[0] || needed[1] || needed[2];
+            attachment.pendingAttachWrite = 3;
         }
-        // A failed GET has not proved that a corrective write is needed.
+        else if (attaching && attachment.pendingAttachWrite < 3)
+        {
+            // Some SAI implementations cannot GET an incomplete association.
+            // The failed SET is known, so finish only the unwritten suffix.
+            for (unsigned i = attachment.pendingAttachWrite; i < 3; ++i)
+            {
+                needed[i] = true;
+            }
+            write = true;
+        }
+        // Without a known failed initial SET, a failed GET alone does not
+        // justify another write.
     }
     if (write)
     {
@@ -332,7 +346,15 @@ bool BpProtOrch::programProtectionAttrs(const std::string &ifname, Attachment &a
             }
             if (written != SAI_STATUS_SUCCESS)
             {
+                if (attaching)
+                {
+                    attachment.pendingAttachWrite = i;
+                }
                 break;
+            }
+            if (attaching && attachment.pendingAttachWrite == i)
+            {
+                attachment.pendingAttachWrite = i + 1;
             }
         }
         // Read even after a retryable rejected write so the public path stays observed.
