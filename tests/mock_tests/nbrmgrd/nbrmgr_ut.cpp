@@ -353,4 +353,31 @@ namespace nbrmgr_ut
 
         EXPECT_EQ(nbrmgr.getExecutor(APP_NEIGH_FAILED_TABLE_NAME), nullptr);
     }
+
+    /*
+     * A CONFIG_DB NEIGH key with an invalid IP address, or without the IP part, must be
+     * dropped. It must not throw out of doTask, which stops nbrmgrd and restarts swss.
+     * Valid entries in the same batch are still installed.
+     */
+    TEST_F(NbrMgrTest, InvalidStaticNeighborKeyIsDropped)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        swss::Table stateIntfTable(m_state_db.get(), STATE_INTERFACE_TABLE_NAME);
+        stateIntfTable.set("Ethernet0", {{"vrf", ""}});
+
+        auto consumer = dynamic_cast<Consumer *>(nbrmgr.getExecutor(CFG_NEIGH_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync(std::deque<swss::KeyOpFieldsValuesTuple>{
+            {"Ethernet0|10.10.1.300", SET_COMMAND, {{"neigh", "02:11:22:33:44:30"}, {"family", "IPv4"}}},
+            {"Ethernet0", SET_COMMAND, {{"neigh", "02:11:22:33:44:31"}, {"family", "IPv4"}}},
+            {"Ethernet0|10.10.1.5", SET_COMMAND, {{"neigh", "02:11:22:33:44:05"}, {"family", "IPv4"}}}});
+        EXPECT_NO_THROW(nbrmgr.doTask());
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_PERMANENT);
+        EXPECT_EQ(capturedNeighborRequests[0].family, AF_INET);
+        EXPECT_TRUE(consumer->m_toSync.empty());
+    }
 }
