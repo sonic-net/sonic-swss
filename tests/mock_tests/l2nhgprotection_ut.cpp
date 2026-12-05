@@ -2427,6 +2427,26 @@ TEST_F(BpProtectionFsmTest, FailedReadRetriesGetOnlyAndHonorsBothTaskDeadlines)
     EXPECT_EQ(bridgeWrites.back().second, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE);
     EXPECT_FALSE(runtime().pathPending); EXPECT_EQ(runtime().retryAttempts, 0u);
 }
+TEST_F(BpProtectionFsmTest, IncompleteInitialWriteRecoversWhenSaiReadCannotDescribePartialState)
+{
+    bridgeFault = "mode";
+    start("AUTO", false);
+    EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+    const auto writes = bridgeWrites.size();
+
+    // A SAI implementation may reject GET while the initial association is
+    // only partially programmed. The known rejected SET must remain retryable.
+    bridgeFault = "get";
+    tick(100);
+    EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+    ASSERT_EQ(bridgeWrites.size(), writes + 2);
+    EXPECT_EQ(bridgeWrites[writes].second, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE);
+    EXPECT_EQ(bridgeWrites[writes + 1].second, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE);
+
+    bridgeFault.clear();
+    tick(200);
+    path("PRIMARY");
+}
 TEST_F(BpProtectionFsmTest, DelayedPathPollsAtBackoffWithoutRepeatingEitherAdminWrite)
 {
     start("AUTO", false);
