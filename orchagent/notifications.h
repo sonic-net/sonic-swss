@@ -5,6 +5,7 @@ extern "C" {
 #include "saiextensions.h"
 }
 
+#include <cstdint>
 #include <string>
 
 #include "dbconnector.h"
@@ -21,6 +22,9 @@ extern "C" {
  *
  * Either way the orch wraps the result in a Notifier and handles it in
  * doTask(NotificationConsumer&).
+ *
+ * An in-process consumer removes itself from the op registry when it is
+ * deleted, so the owner does not need to unregister it.
  */
 swss::NotificationConsumer *createSaiNotificationConsumer(
     swss::DBConnector *db,
@@ -29,17 +33,38 @@ swss::NotificationConsumer *createSaiNotificationConsumer(
 /*
  * Route SAI notifications with this op to the given consumer.  Does nothing
  * for Redis-subscribed consumers, so orchs can call it unconditionally.
- * Registering an op again replaces the earlier consumer.
+ * Registering an op again replaces the earlier consumer and logs a warning.
  */
 void registerSaiNotificationConsumer(const std::string &op, swss::NotificationConsumer *consumer);
 
 /*
- * Deliver a serialized SAI notification from a libsairedis callback thread:
- * into the registered in-process consumer for op if there is one, otherwise
- * onto the Redis NOTIFICATIONS channel.  sdata is the sai_serialize_*_ntf()
- * payload.
+ * Stop routing SAI notifications to the consumer, for every op it was
+ * registered for.  Returns after any dispatch that is using the consumer has
+ * finished, so the caller can delete it afterwards.  Does nothing if the
+ * consumer is not registered.
+ *
+ * Consumers from createSaiNotificationConsumer() call this when they are
+ * deleted, so orchs normally do not call it themselves.
+ */
+void unregisterSaiNotificationConsumer(swss::NotificationConsumer *consumer);
+
+/*
+ * Deliver a serialized SAI notification from a libsairedis callback thread
+ * (ZMQ mode) into the in-process consumer registered for op.  sdata is the
+ * sai_serialize_*_ntf() payload.
+ *
+ * If no consumer is registered for op, the notification is dropped: it is
+ * counted (see getUnregisteredSaiNotificationDropCount()) and logged at a limited
+ * rate.  It is not published to Redis, because no orchagent consumer in ZMQ
+ * mode reads it from there.
  */
 void dispatchSaiNotification(const std::string &op, const std::string &sdata);
+
+/*
+ * Number of notifications for op that dispatchSaiNotification() dropped
+ * because no consumer was registered for it.
+ */
+uint64_t getUnregisteredSaiNotificationDropCount(const std::string &op);
 
 /*
  * Wake registered in-process consumers that still hold queued entries.  Call

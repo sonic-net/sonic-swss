@@ -6,12 +6,14 @@ extern "C" {
 #include "notifications.h"
 #include "switchorch.h"
 
+#include <chrono>
+#include <cinttypes>
 #include <csignal>
+#include <cstdint>
+#include <memory>
 #include <mutex>
 #include <unordered_map>
 #include <vector>
-
-#include "notificationproducer.h"
 
 extern SwitchOrch *gSwitchOrch;
 extern sai_redis_communication_mode_t gRedisCommunicationMode;
@@ -32,26 +34,118 @@ namespace
 {
 
 /*
- * op -> in-process NotificationConsumer.  Written from orch constructors on
- * the orchagent main thread and read from the libsairedis callback thread, so
- * every access takes gConsumerRegistryMutex.
+ * The consumer registered for one op.  consumer is nullptr once it has been
+ * unregistered.
+ *
+ * mutex is held while the consumer is used (enqueue(), notifyPending()) and
+ * while it is unregistered or replaced.  That keeps the consumer alive for the
+ * duration of a call, without holding the registry lock across it: a slow
+ * enqueue() for one op does not delay dispatch for any other op.
+ *
+ * Lock order: gConsumerRegistryMutex, then ConsumerSlot::mutex.  Code that
+ * holds a slot mutex never takes the registry mutex.
+ */
+struct ConsumerSlot
+{
+    std::mutex mutex;
+    swss::NotificationConsumer *consumer = nullptr;
+};
+
+/*
+ * op -> slot.  Written from orch constructors and destructors on the
+ * orchagent main thread and read from the libsairedis callback thread, so
+ * every access takes gConsumerRegistryMutex.  Callers copy the slot's
+ * shared_ptr out under the lock and use the slot after releasing it.
  */
 std::mutex gConsumerRegistryMutex;
-std::unordered_map<std::string, swss::NotificationConsumer *> gConsumerRegistry;
+std::unordered_map<std::string, std::shared_ptr<ConsumerSlot>> gConsumerRegistry;
+
+/*
+ * Notifications dropped because no in-process consumer was registered for the
+ * op, with the time of the last log line for the op.  The count is exposed
+ * through getUnregisteredSaiNotificationDropCount().
+ */
+struct UnregisteredOpStats
+{
+    uint64_t count = 0;
+    std::chrono::steady_clock::time_point lastLog;
+};
+
+constexpr std::chrono::seconds kUnregisteredOpLogInterval(60);
+
+std::mutex gUnregisteredOpMutex;
+std::unordered_map<std::string, UnregisteredOpStats> gUnregisteredOps;
+
+/*
+ * Count a dropped notification and log it.  The first drop for an op is
+ * logged right away, later ones at most once per kUnregisteredOpLogInterval,
+ * so an op whose orch does not exist cannot flood the log from the callback
+ * thread.
+ */
+void countUnregisteredSaiNotification(const std::string &op)
+{
+    uint64_t total = 0;
+    bool logIt = false;
+
+    {
+        std::lock_guard<std::mutex> lock(gUnregisteredOpMutex);
+        auto &stats = gUnregisteredOps[op];
+        auto now = std::chrono::steady_clock::now();
+
+        stats.count++;
+        total = stats.count;
+        if (stats.count == 1 || now - stats.lastLog >= kUnregisteredOpLogInterval)
+        {
+            stats.lastLog = now;
+            logIt = true;
+        }
+    }
+
+    if (logIt)
+    {
+        SWSS_LOG_WARN("Dropped SAI notification for op %s: no in-process consumer is registered "
+                      "(%" PRIu64 " dropped for this op so far)",
+                      op.c_str(), total);
+    }
+}
+
+/*
+ * The consumer type createSaiNotificationConsumer() hands out.  It removes
+ * itself from the registry when it is destroyed, so whichever code deletes it
+ * (an Executor destructor, or an orch constructor error path) can never leave
+ * a dangling pointer for the callback thread.
+ */
+class SaiNotificationConsumer : public swss::NotificationConsumer
+{
+public:
+    using swss::NotificationConsumer::NotificationConsumer;
+
+    ~SaiNotificationConsumer()
+    {
+        if (isInProcessDelivery())
+        {
+            unregisterSaiNotificationConsumer(this);
+        }
+    }
+};
 
 } // namespace
 
 /*
- * Hand a SAI notification to the orch that owns it.
+ * Hand a SAI notification to the orch that owns it.  Runs on the libsairedis
+ * callback thread, in ZMQ mode only.
  *
- * ZMQ mode: the owning orch registered an in-process NotificationConsumer for
- * this op, so push straight into it; its executor runs the usual
+ * The owning orch registered an in-process NotificationConsumer for the op, so
+ * push straight into it; its executor runs the usual
  * doTask(NotificationConsumer&) on the orchagent main thread.
  *
- * No in-process consumer registered for the op (or its orch does not exist):
- * publish on the Redis NOTIFICATIONS channel.  In ZMQ mode the owning orch's
- * consumer is in-process, so this fallback does not deliver the notification
- * to an orch.  It covers an op that arrives before that orch has registered.
+ * If no consumer is registered for the op, the notification is dropped, and
+ * counted and logged (rate limited).  Publishing it to Redis would reach
+ * nothing: in ZMQ mode every orchagent consumer of SAI notifications is
+ * in-process.  This happens for an op that arrives before its orch has
+ * registered (the same notification would have been lost on the Redis
+ * channel before the orch subscribed), or for an op whose orch does not
+ * exist on this platform.
  */
 void dispatchSaiNotification(const std::string &op, const std::string &sdata)
 {
@@ -60,21 +154,31 @@ void dispatchSaiNotification(const std::string &op, const std::string &sdata)
         return;
     }
 
-    std::vector<swss::FieldValueTuple> values;
+    std::shared_ptr<ConsumerSlot> slot;
 
     {
         std::lock_guard<std::mutex> lock(gConsumerRegistryMutex);
         auto it = gConsumerRegistry.find(op);
         if (it != gConsumerRegistry.end())
         {
-            it->second->enqueue(op, sdata, values);
+            slot = it->second;
+        }
+    }
+
+    if (slot != nullptr)
+    {
+        // The registry lock is already released: only this op's slot is held
+        // while the message is built and queued.
+        std::lock_guard<std::mutex> slotLock(slot->mutex);
+        if (slot->consumer != nullptr)
+        {
+            std::vector<swss::FieldValueTuple> values;
+            slot->consumer->enqueue(op, sdata, values);
             return;
         }
     }
 
-    static thread_local swss::DBConnector db("ASIC_DB", 0);
-    static thread_local swss::NotificationProducer notifier(&db, "NOTIFICATIONS");
-    notifier.send(op, sdata, values);
+    countUnregisteredSaiNotification(op);
 }
 
 /*
@@ -93,18 +197,18 @@ swss::NotificationConsumer *createSaiNotificationConsumer(swss::DBConnector *db,
 {
     if (gRedisCommunicationMode == SAI_REDIS_COMMUNICATION_MODE_ZMQ_SYNC)
     {
-        return new swss::NotificationConsumer("NOTIFICATIONS", policy);
+        return new SaiNotificationConsumer("NOTIFICATIONS", policy);
     }
 
     if (policy == swss::NotificationQueuePolicy::Fifo)
     {
-        return new swss::NotificationConsumer(db, "NOTIFICATIONS");
+        return new SaiNotificationConsumer(db, "NOTIFICATIONS");
     }
 
-    return new swss::NotificationConsumer(db, "NOTIFICATIONS",
-                                          100,    // pri, same as the 2-arg ctor default
-                                          swss::DEFAULT_NC_POP_BATCH_SIZE,
-                                          policy);
+    return new SaiNotificationConsumer(db, "NOTIFICATIONS",
+                                       100,    // pri, same as the 2-arg ctor default
+                                       swss::DEFAULT_NC_POP_BATCH_SIZE,
+                                       policy);
 }
 
 void registerSaiNotificationConsumer(const std::string &op, swss::NotificationConsumer *consumer)
@@ -115,17 +219,86 @@ void registerSaiNotificationConsumer(const std::string &op, swss::NotificationCo
     }
 
     std::lock_guard<std::mutex> lock(gConsumerRegistryMutex);
-    gConsumerRegistry[op] = consumer;
+
+    auto &slot = gConsumerRegistry[op];
+    if (slot == nullptr)
+    {
+        slot = std::make_shared<ConsumerSlot>();
+    }
+
+    // Waits for a dispatch that is still using the consumer being replaced.
+    std::lock_guard<std::mutex> slotLock(slot->mutex);
+
+    if (slot->consumer != nullptr && slot->consumer != consumer)
+    {
+        SWSS_LOG_WARN("In-process SAI notification consumer for op %s is replaced by a different consumer; "
+                      "the earlier consumer no longer receives this op",
+                      op.c_str());
+    }
+
+    slot->consumer = consumer;
     SWSS_LOG_NOTICE("Registered in-process SAI notification consumer for op %s", op.c_str());
+}
+
+void unregisterSaiNotificationConsumer(swss::NotificationConsumer *consumer)
+{
+    if (consumer == nullptr)
+    {
+        return;
+    }
+
+    std::lock_guard<std::mutex> lock(gConsumerRegistryMutex);
+
+    // One consumer can serve more than one op (MACsec), so check every slot.
+    for (auto it = gConsumerRegistry.begin(); it != gConsumerRegistry.end();)
+    {
+        // Keep the slot alive until its lock is released, even though the
+        // entry may be erased below.
+        std::shared_ptr<ConsumerSlot> slot = it->second;
+
+        // Waits for a dispatch that is still using the consumer.
+        std::lock_guard<std::mutex> slotLock(slot->mutex);
+
+        if (slot->consumer == consumer)
+        {
+            slot->consumer = nullptr;
+            it = gConsumerRegistry.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
 }
 
 void wakeSaiNotificationConsumers()
 {
-    std::lock_guard<std::mutex> lock(gConsumerRegistryMutex);
-    for (auto &entry : gConsumerRegistry)
+    std::vector<std::shared_ptr<ConsumerSlot>> slots;
+
     {
-        entry.second->notifyPending();
+        std::lock_guard<std::mutex> lock(gConsumerRegistryMutex);
+        slots.reserve(gConsumerRegistry.size());
+        for (auto &entry : gConsumerRegistry)
+        {
+            slots.push_back(entry.second);
+        }
     }
+
+    for (auto &slot : slots)
+    {
+        std::lock_guard<std::mutex> slotLock(slot->mutex);
+        if (slot->consumer != nullptr)
+        {
+            slot->consumer->notifyPending();
+        }
+    }
+}
+
+uint64_t getUnregisteredSaiNotificationDropCount(const std::string &op)
+{
+    std::lock_guard<std::mutex> lock(gUnregisteredOpMutex);
+    auto it = gUnregisteredOps.find(op);
+    return it == gUnregisteredOps.end() ? 0 : it->second.count;
 }
 
 void on_fdb_event(uint32_t count, sai_fdb_event_notification_data_t *data)
