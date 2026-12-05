@@ -694,20 +694,33 @@ def test_read_first_corrects_only_reported_writable_attribute(bpp,attribute):
     bpp.link(False); bpp.wait(reconciliation_state='INCONSISTENT')
     expected=bpp.instrumented.constants['attr_'+attribute]
     def corrective():
-        events=bpp.trace()[since:]
-        # First command selects PROTECTION. Corrections follow GET feedback.
-        writes=[e for e in events if e['operation']=='set'][1:]
-        return writes if len(writes)>=2 else None
-    writes=poll(corrective)
-    assert all(e['attr']==expected for e in writes)
-    events=bpp.trace()[since:]
+        events=[e for e in bpp.trace()[since:] if e['operation']=='set' or
+                (e['operation']=='get' and e['value']==4)]
+        writes=[e for e in events if e['operation']=='set']
+        # The first read may require both the reported attribute and the real
+        # PRIMARY-to-PROTECTION admin transition. Wait for one later correction.
+        required=2 if attribute=='admin' else 3
+        return events if len(writes)>=required and events[-1]['operation']=='get' else None
+    events=poll(corrective)
+    writes=[e for e in events if e['operation']=='set']
+    admin=bpp.instrumented.constants['attr_admin']
+    initial=[admin] if attribute=='admin' else [expected,admin]
+    assert [e['attr'] for e in writes[:len(initial)]]==initial
+    assert all(e['attr']==expected for e in writes[len(initial):])
     for index,event in enumerate(events):
-        if event['operation']=='set' and index>0:
-            assert events[index-1]['operation']=='get'
-            assert events[index+1]['operation']=='get'
+        if event['operation']=='set' and (index==0 or events[index-1]['operation']!='set'):
+            assert index>0 and events[index-1]['operation']=='get'
+        if event['operation']=='set' and (index+1==len(events) or events[index+1]['operation']!='set'):
+            assert index+1<len(events) and events[index+1]['operation']=='get'
     assert group_oid(bpp) in bpp.asic.get_keys(NHG)
-    count=len([e for e in bpp.trace()[since:] if e['operation']=='set'])
     bpp.fault(); bpp.path('PROTECTION')
+    settled=[e for e in bpp.trace()[since:] if e['operation']=='set']
+    assert all(e['attr']==expected for e in settled[len(initial):])
+    count=len(settled)
+    stable(lambda: assert_no_new_bridge_writes(bpp,since,count))
+
+
+def assert_no_new_bridge_writes(bpp,since,count):
     assert len([e for e in bpp.trace()[since:] if e['operation']=='set'])==count
 
 
