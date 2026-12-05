@@ -496,7 +496,7 @@ void FdbOrch::update(sai_fdb_event_t        type,
             // Delayed LEARN notifications must obey the same intent-based
             // retention policy as aggregate link-DOWN, including pending intent.
             if (learn_port.m_oper_status == SAI_PORT_OPER_STATUS_DOWN &&
-                (!gBpProtOrch || gBpProtOrch->isProtectedBridgePort(learn_port.m_alias) == BpProtectionStatus::NONE))
+                (!gBpProtOrch || gBpProtOrch->fdbProtectionStatus(learn_port.m_alias) == BpProtectionStatus::NONE))
             {
                 SWSS_LOG_NOTICE("update: Port %s is still down for the learnt mac. Flush to remove mac=%s bv_id=0x%" PRIx64,
 						update.port.m_alias.c_str(), update.entry.mac.to_string().c_str(), entry->bv_id);
@@ -1197,7 +1197,7 @@ void FdbOrch::doTask(Consumer& consumer)
             string discard = "false";
             FdbDest dest_type = FdbDest::UNKNOWN;
             string dest_value;
-            string kernelL3Provenance, kernelL3Stage;
+            string kernelL3Provenance;
             bool kernelL3Field = false, hasRemoteDestination = false;
 
             for (auto i : kfvFieldsValues(t))
@@ -1210,7 +1210,6 @@ void FdbOrch::doTask(Consumer& consumer)
                 if (fvField(i) == "l3vni_neigh_sync")
                 {
                     kernelL3Field = true;
-                    kernelL3Stage = fvValue(i);
                 }
                 if (fvField(i) == "remote_vtep" || fvField(i) == "nexthop_group")
                     hasRemoteDestination = true;
@@ -1267,6 +1266,13 @@ void FdbOrch::doTask(Consumer& consumer)
                         }
                     }
                 }
+            }
+
+            if (kernelL3Field && type != "static" && type != "dynamic")
+            {
+                SWSS_LOG_ERROR("Invalid type for kernel L3 peer pin %s: %s", kfvKey(t).c_str(), type.c_str());
+                it = consumer.m_toSync.erase(it);
+                continue;
             }
 
             /* FDB type is either dynamic or static */
@@ -1331,12 +1337,12 @@ void FdbOrch::doTask(Consumer& consumer)
             if (kernelL3Field)
             {
                 Port access;
-                bool local = kernelL3Stage == "local";
-                bool peer = kernelL3Stage == "peer";
+                bool local = type == "dynamic";
+                bool peer = type == "static";
                 bool valid = origin == FDB_ORIGIN_VXLAN_ADVERTIZED &&
                     kernelL3Provenance == "true" && !hasRemoteDestination &&
                     dest_type == FdbDest::IFNAME && vni == 0 &&
-                    ((peer && type == "static") || (local && type == "dynamic"));
+                    (peer || local);
                 if (valid && !m_portsOrch->getPort(dest_value, access))
                 {
                     ++it;
@@ -1397,7 +1403,7 @@ void FdbOrch::doTask(Consumer& consumer)
             entry.port_name = port;
             if (addFdbEntry(entry, port, fdbData, kernelL3LocalHandoff))
             {
-                if (kernelL3Field && kernelL3Stage == "peer")
+                if (kernelL3Field && type == "static")
                     m_kernelL3PeerOwners[entry] = port;
                 else if (origin == FDB_ORIGIN_VXLAN_ADVERTIZED)
                     m_kernelL3PeerOwners.erase(entry);
@@ -1943,7 +1949,7 @@ void FdbOrch::updatePortOperState(const PortOperStateUpdate& update)
             return;
         }
 
-        if (gBpProtOrch && gBpProtOrch->isProtectedBridgePort(p.m_alias) != BpProtectionStatus::NONE)
+        if (gBpProtOrch && gBpProtOrch->fdbProtectionStatus(p.m_alias) != BpProtectionStatus::NONE)
         {
             SWSS_LOG_NOTICE("Ignoring fdb/ARP flush on protected or pending port:%s", p.m_alias.c_str());
             return;

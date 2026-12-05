@@ -208,8 +208,14 @@ public:
     bool createMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src);
     bool createTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src, bool with_term = true, sai_uint8_t encap_ttl=DEFAULT_TUNNEL_ENCAP_TTL);
     bool deleteTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src, bool with_term = true);
+    // Claim a protection RMAC for one Member ID on this active EVPN DIP tunnel.
+    // Reject conflicting owners; write SAI before recording a new owner.
     bool setProtectionRmac(uint32_t owner, const MacAddress &mac);
+    // Migrate only the full current owner set to a new RMAC. On SAI failure,
+    // keep the old ownership records so a later reconciliation may retry.
     bool updateProtectionRmac(const std::set<uint32_t> &owners, const MacAddress &mac);
+    // Release one Member ID. The final owner restores the switch default RMAC
+    // in SAI before dropping ownership; false retains the record for retry.
     bool releaseProtectionRmac(uint32_t owner);
     bool hasProtectionTunnelUsers() const
     {
@@ -230,8 +236,11 @@ public:
     int getDipTunnelCnt();
     bool createDynamicDIPTunnel(const string dip, tunnel_user_t usr);
     bool deleteDynamicDIPTunnel(const string dip, tunnel_user_t usr, bool update_refcnt = true);
+    enum class DipCleanupMode { RetryWithUser, DeferHardwareCleanup };
+    // Drop one logical tunnel user. Deferred cleanup retains zero users and
+    // queues a failed final SAI delete; retry mode restores the user count.
     bool deleteDynamicDIPTunnel(const string dip, tunnel_user_t usr, bool update_refcnt,
-                               bool defer_cleanup);
+                               DipCleanupMode cleanupMode);
     void cleanupDynamicDIPTunnel(const std::string remote_vtep);
     bool isTunnelReferenced(void);
     void updateRemoteEndPointIpRef(const std::string remote_vtep, bool inc);
@@ -385,6 +394,8 @@ public:
 
     unordered_set<string> generateTunnelCounterStats();
     void generateTunnelCounterMap();
+    // Queue failed last-user DIP tunnel removal and arm the cleanup timer once.
+    // This does not add a synthetic user or replace the caller's ownership.
     void deferDIPTunnelCleanup(const std::string &source, const std::string &dip);
     void addTunnelToFlexCounter(sai_object_id_t oid, const std::string &name);
     void removeTunnelFromFlexCounter(sai_object_id_t oid, const std::string &name);

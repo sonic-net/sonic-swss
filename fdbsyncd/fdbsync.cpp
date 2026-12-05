@@ -1567,14 +1567,12 @@ bool FdbSync::restoreKernelL3Owner(const string &key, const KernelL3Pin &pin)
 {
     // A plain local FDB event is not provenance. Cold replay additionally
     // requires this producer's durable prior-peer lease and matching topology.
-    string owner, stage, port, vni, type, remote;
+    string owner, port, vni, type, remote;
     if (!m_fdbTableRead.hget(key, "kernel_l3vni_sync", owner) || owner != "true" ||
-        !m_fdbTableRead.hget(key, "l3vni_neigh_sync", stage) ||
-        (stage != "peer" && stage != "local") ||
         !m_fdbTableRead.hget(key, "ifname", port) || port != pin.port ||
         !m_fdbTableRead.hget(key, "vni", vni) || vni != "0" ||
         !m_fdbTableRead.hget(key, "type", type) ||
-        type != (stage == "peer" ? "static" : "dynamic") ||
+        (type != "static" && type != "dynamic") ||
         m_fdbTableRead.hget(key, "remote_vtep", remote) ||
         m_fdbTableRead.hget(key, "nexthop_group", remote))
         return false;
@@ -1590,7 +1588,7 @@ void FdbSync::publishKernelL3Pin(const string &key, const KernelL3Pin &pin)
 {
     vector<FieldValueTuple> fields{{"ifname", pin.port}, {"vni", "0"},
         {"type", pin.stage == KernelL3Stage::Peer ? "static" : "dynamic"},
-        {"kernel_l3vni_sync", "true"}, {"l3vni_neigh_sync", pin.stage == KernelL3Stage::Peer ? "peer" : "local"}};
+        {"kernel_l3vni_sync", "true"}};
     m_mac[key] = {FdbDest::IFNAME, pin.stage == KernelL3Stage::Peer ? "static" : "dynamic",
                   0, pin.port, pin.port};
     if (m_AppRestartAssist && m_AppRestartAssist->isWarmStartInProgress())
@@ -1612,13 +1610,12 @@ void FdbSync::releaseKernelL3Pin(const string &key)
         m_appPipeline->flush();
         // A cached lease is not authority over a row another producer or a
         // newer stage has replaced. Revalidate the current APP identity.
-        string owner, stage, port, type, vni, remote;
+        string owner, port, type, vni, remote;
         auto owns = [&](Table &table) {
             return table.hget(key, "kernel_l3vni_sync", owner) && owner == "true" &&
-                table.hget(key, "l3vni_neigh_sync", stage) &&
-                stage == (pin->second.stage == KernelL3Stage::Peer ? "peer" : "local") &&
                 table.hget(key, "ifname", port) && port == pin->second.port &&
-                table.hget(key, "type", type) && type == (stage == "peer" ? "static" : "dynamic") &&
+                table.hget(key, "type", type) &&
+                type == (pin->second.stage == KernelL3Stage::Peer ? "static" : "dynamic") &&
                 table.hget(key, "vni", vni) && vni == "0" &&
                 !table.hget(key, "remote_vtep", remote) && !table.hget(key, "nexthop_group", remote);
         };

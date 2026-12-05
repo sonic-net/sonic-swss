@@ -26,7 +26,11 @@ enum SubjectType
     SUBJECT_TYPE_FDB_FLUSH_CHANGE,
     SUBJECT_TYPE_BFD_SESSION_STATE_CHANGE,
     SUBJECT_TYPE_L2_NHG_CHANGE,
+    // Synchronous veto before any destructive bridge-port step. Observers may
+    // set BridgePortRemovalUpdate::ready=false; no observer may reset a veto.
     SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE,
+    // A staged removal failed after observers released their own references.
+    // Observers may restore only resources belonging to the still-live port.
     SUBJECT_TYPE_BRIDGE_PORT_REMOVE_FAILED
 };
 

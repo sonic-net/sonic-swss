@@ -117,7 +117,7 @@ bool L2NhgOrch::isBridgePortNhgSupported()
     return m_bridgePortNhgSupported;
 }
 
-sai_object_id_t L2NhgOrch::createSaiNextHopGroup(bool protection)
+sai_object_id_t L2NhgOrch::createSaiNextHopGroup(bool skipStatusHandling)
 {
     SWSS_LOG_ENTER();
     sai_object_id_t nhg_oid = SAI_NULL_OBJECT_ID;
@@ -158,7 +158,10 @@ sai_object_id_t L2NhgOrch::createSaiNextHopGroup(bool protection)
     if (status != SAI_STATUS_SUCCESS)
     {
         SWSS_LOG_ERROR("Failed to create an L2 Next Hop Group of type Bridge port: rc: %d", status);
-        if (protection) return SAI_NULL_OBJECT_ID;
+        if (skipStatusHandling)
+        {
+            return SAI_NULL_OBJECT_ID;
+        }
         task_process_status handle_status = handleSaiCreateStatus(SAI_API_NEXT_HOP_GROUP, status);
         if (handle_status != task_success)
         {
@@ -172,7 +175,7 @@ sai_object_id_t L2NhgOrch::createSaiNextHopGroup(bool protection)
     return nhg_oid;
 }
 
-bool L2NhgOrch::removeSaiNextHopGroup(sai_object_id_t nhg_id, bool protection)
+bool L2NhgOrch::removeSaiNextHopGroup(sai_object_id_t nhg_id, bool skipStatusHandling)
 {
     SWSS_LOG_ENTER();
 
@@ -180,7 +183,10 @@ bool L2NhgOrch::removeSaiNextHopGroup(sai_object_id_t nhg_id, bool protection)
     if (status != SAI_STATUS_SUCCESS)
     {
         SWSS_LOG_ERROR("Failed to delete L2 Nexthop Group 0x%" PRIx64 ": rc: %d", nhg_id, status);
-        if (protection) return false;
+        if (skipStatusHandling)
+        {
+            return false;
+        }
         task_process_status handle_status = handleSaiRemoveStatus(SAI_API_NEXT_HOP_GROUP, status);
         if (handle_status != task_success)
         {
@@ -276,7 +282,10 @@ pair<sai_object_id_t, sai_object_id_t> L2NhgOrch::createSaiNextHop(sai_object_id
     sai_object_id_t nhgm_oid = SAI_NULL_OBJECT_ID;
 
     nh_oid = createSaiBridgeNextHop(tunnel_oid, remote_vtep_ip);
-    if (nh_oid == SAI_NULL_OBJECT_ID) return {SAI_NULL_OBJECT_ID, SAI_NULL_OBJECT_ID};
+    if (nh_oid == SAI_NULL_OBJECT_ID)
+    {
+        return {SAI_NULL_OBJECT_ID, SAI_NULL_OBJECT_ID};
+    }
     sai_status_t status;
 
     /* Add this l2 next hop to the next hop group */
@@ -888,7 +897,10 @@ void L2NhgOrch::doL2NhgTask(Consumer &consumer)
             for (const auto &fv : kfvFieldsValues(t)) fields[fvField(fv)] = fvValue(fv);
             const bool typed = fields.count(protectionTypeField) || hasProtectionGroupIdentity(key, fields) ||
                                hasFpmProtectionId(m_fpmL2Ids, key);
-            if (typed) status = updateProtectionRow(t);
+            if (typed)
+            {
+                status = updateProtectionRow(t);
+            }
             else if (m_protectionMembers.count(key) || m_protectionGroups.count(key))
             {
                 SWSS_LOG_ERROR("Legacy row conflicts with protection id %s", key.c_str());

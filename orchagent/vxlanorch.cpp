@@ -438,6 +438,8 @@ create_tunnel(
     if (status != SAI_STATUS_SUCCESS)
     {
         handleSaiCreateStatus(SAI_API_TUNNEL, status);
+        // sairedis releases the allocated OID on failure but can leave it in
+        // the output parameter. A handled status does not make that OID valid.
         SWSS_LOG_ERROR("Can't create a tunnel object");
         return SAI_NULL_OBJECT_ID;
     }
@@ -1270,9 +1272,17 @@ void VxlanTunnel::updateRemoteEndPointRefCnt(bool inc, tunnel_refcnt_t& tnl_refc
             break;
         }
         case TUNNEL_USER_PROTECTION:
-            if (inc) ++tnl_refcnts.protection_refcnt;
-            else if (tnl_refcnts.protection_refcnt) --tnl_refcnts.protection_refcnt;
+        {
+            if (inc)
+            {
+                ++tnl_refcnts.protection_refcnt;
+            }
+            else if (tnl_refcnts.protection_refcnt)
+            {
+                --tnl_refcnts.protection_refcnt;
+            }
             break;
+        }
         default : break;
     }
 }
@@ -1369,11 +1379,11 @@ bool VxlanTunnel::createDynamicDIPTunnel(const std::string dip, tunnel_user_t us
 bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t usr,
                                        bool update_refcnt)
 {
-    return deleteDynamicDIPTunnel(dip, usr, update_refcnt, false);
+    return deleteDynamicDIPTunnel(dip, usr, update_refcnt, DipCleanupMode::RetryWithUser);
 }
 
 bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t usr,
-                                       bool update_refcnt, bool defer_cleanup)
+                                       bool update_refcnt, DipCleanupMode cleanupMode)
 {
     uint8_t mapper_list = 0;
     tunnel_refcnt_t tnl_refcnts;
@@ -1406,7 +1416,8 @@ bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t us
         {
             SWSS_LOG_NOTICE("DIP = %s Not deleting tunnel from HW as tunnelPort is not yet deleted. fdbcount = %d",
                            dip.c_str(),tunnelPort.m_fdb_count);
-            if (defer_cleanup) tunnel_orch->deferDIPTunnelCleanup(tunnel_name_, dip);
+            if (cleanupMode == DipCleanupMode::DeferHardwareCleanup)
+                tunnel_orch->deferDIPTunnelCleanup(tunnel_name_, dip);
             return true;
         }
  
@@ -1422,7 +1433,7 @@ bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t us
         TUNNELMAP_SET_VRF(mapper_list);
         if (!dip_tunnel->deleteTunnelHw(mapper_list,TUNNEL_MAP_USE_COMMON_ENCAP_DECAP, false))
         {
-            if (defer_cleanup)
+            if (cleanupMode == DipCleanupMode::DeferHardwareCleanup)
             {
                 // Legacy callers have already retired their route/flood-list
                 // ownership. Keep zero logical users and retry HW cleanup
@@ -2081,7 +2092,8 @@ bool  VxlanTunnelOrch::addTunnelUser(const std::string remote_vtep, uint32_t vni
         {
             SWSS_LOG_ERROR("Failed to add bridge port for remote VTEP %s", remote_vtep.c_str());
             gPortsOrch->removeTunnel(tunnelPort);
-            vtep_ptr->deleteDynamicDIPTunnel(remote_vtep, usr);
+            vtep_ptr->deleteDynamicDIPTunnel(remote_vtep, usr, true,
+                                            VxlanTunnel::DipCleanupMode::DeferHardwareCleanup);
             return false;
         }
     }
@@ -2151,7 +2163,8 @@ bool  VxlanTunnelOrch::delTunnelUser(const std::string remote_vtep, uint32_t vni
         }
     }
 
-    vtep_ptr->deleteDynamicDIPTunnel(remote_vtep, usr, true, true);
+    vtep_ptr->deleteDynamicDIPTunnel(remote_vtep, usr, true,
+                                    VxlanTunnel::DipCleanupMode::DeferHardwareCleanup);
     SWSS_LOG_NOTICE("diprefcnt for remote %s = %d",
                      remote_vtep.c_str(), vtep_ptr->getRemoteEndPointRefCnt(remote_vtep));
 

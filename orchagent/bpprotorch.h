@@ -6,7 +6,6 @@
 #include <string>
 
 #include "orch.h"
-#include "logger.h"
 #include "l2nhgorch.h"
 
 class PortsOrch;
@@ -14,25 +13,13 @@ class PortsOrch;
 #ifndef CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME
 #define CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME "BRIDGE_PORT_PROTECTION"
 #endif
+#ifndef APP_BP_PROTECTION_BINDING_TABLE_NAME
 constexpr const char *APP_BP_PROTECTION_BINDING_TABLE_NAME = "EVPN_ES_BACKUP_NHG_TABLE";
+#endif
+#ifndef STATE_BRIDGE_PORT_PROTECTION_TABLE_NAME
 constexpr const char *STATE_BRIDGE_PORT_PROTECTION_TABLE_NAME = "BRIDGE_PORT_PROTECTION_STATE";
+#endif
 constexpr uint32_t DEFAULT_BP_PROTECTION_BINDING_HOLD_MS = 5000;
-
-// Independent filtering/output: Logger::write uses an orchagent-wide threshold.
-// Static callbacks remain valid for the lifetime of the DB logging observer.
-class BpProtLog
-{
-public:
-    static void initialize();
-    static void setPriority(const std::string &component, const std::string &value);
-    static void setOutput(const std::string &component, const std::string &value);
-    static void write(swss::Logger::Priority priority, const char *format, ...)
-        __attribute__((format(printf, 2, 3)));
-};
-
-#define BP_PROT_LOG(priority, format, ...) \
-    BpProtLog::write(swss::Logger::priority, ":- bpProtOrch: %s: " format, __FUNCTION__, ##__VA_ARGS__)
-#define BP_PROT_LOG_ENTER() BP_PROT_LOG(SWSS_DEBUG, "enter")
 
 enum class BpProtAdminMode
 {
@@ -67,23 +54,29 @@ public:
     void doTask() override;
     void doTask(swss::SelectableTimer &timer) override;
     const BpProtEntry *getEntry(const std::string &ifname) const;
-    BpProtectionStatus isProtectedBridgePort(const std::string &ifname);
+    // Includes pending policy and attachments still draining after withdrawal.
+    bool hasPortProtectionState(const std::string &ifname) const;
+    BpProtectionStatus fdbProtectionStatus(const std::string &ifname);
     void onFdbFlushDispatch(const std::string &ifname);
 
 private:
     struct Attachment
     {
         sai_object_id_t port = SAI_NULL_OBJECT_ID;
-        uint64_t generation = 0;
         bool removing = false;
+        // reference pins the confirmed group. replacement may already have
+        // been written to SAI but awaits readback; next is never written and
+        // can be discarded if a newer binding supersedes it.
         L2NhgReference reference;
         L2NhgReference replacement;
         L2NhgReference next; // Unwritten reservation while cancelling a partial replacement.
         bool active = false;
-        bool dirty = true;
+        bool dirty = true; // Current attachment needs a policy/binding/port evaluation.
         bool blocked = false; // Terminal programming failure; only validated CONFIG SET re-arms.
         bool partialFailure = false; // Terminal failure during unconfirmed attachment/replacement.
         bool cleanupBlocked = false; // Terminal clear/GET; keep references until explicit reapplication.
+        // cleanupPending holds all possibly written group pins until SAI
+        // confirms that the bridge port no longer refers to them.
         bool cleanupPending = false;
         unsigned cleanupRetryAttempts = 0;
         uint64_t cleanupRetryAt = 0;
@@ -94,16 +87,16 @@ private:
         bool linkUp = false;
         bool operDownOverride = false;
         BpProtEntry policy;
+        // WTR follows aggregate link and CONFIG intent, independent of SAI
+        // readback. Completed prevents restarting a window during steady UP.
         bool wtrRunning = false;
         bool wtrEligible = false;
         bool wtrCompleted = false; // One window per continuous eligible UP period.
         sai_object_id_t wtrGroup = SAI_NULL_OBJECT_ID; // Replacement resets timing once, not per SAI retry.
         uint64_t wtrDeadline = 0;
-        bool pathPending = false;
-        bool verificationPending = false; // Retry GET first after a successful write.
-        bool repairAttributes = false; // Failed group/mode correction must be retried.
+        bool pathPending = false; // Selected path has not passed SAI readback yet.
         sai_object_id_t verificationGroup = SAI_NULL_OBJECT_ID;
-        bool retryEvent = false;
+        bool resetBackoffOnEvent = false; // A new config/port/binding event may retry immediately.
         unsigned retryAttempts = 0;
         uint64_t retryAt = 0;
         std::string observed = "UNKNOWN";
@@ -111,18 +104,26 @@ private:
         std::string programmed = "UNKNOWN";
         std::string lastReason;
         std::string lastDiagnostic;
+        std::string lastProgramFailure;
         std::string lastResync;
     };
     void initializeFsmTimer();
+    void ensureObservers();
+    void scheduleFsmTimer();
     static uint64_t monotonicMs();
     std::function<uint64_t()> m_now = monotonicMs;
     swss::SelectableTimer *m_fsmTimer = nullptr; // Owned by ExecutableTimer/Orch.
     void resetFsm(Attachment &attachment);
-    void evaluatePath(Attachment &attachment, const BpProtEntry &policy, bool up);
-    void reconcilePath(const std::string &ifname, Attachment &attachment, sai_object_id_t group,
+    // Choose PRIMARY/PROTECTION from policy and aggregate oper state; update
+    // WTR deadlines without a SAI call. A changed choice marks pathPending.
+    void selectPath(Attachment &attachment, const BpProtEntry &policy, bool up);
+    void applySelectedPath(const std::string &ifname, Attachment &attachment, sai_object_id_t group,
         bool pendingReplacement = false);
-    bool getRetainedGroup(const std::string &ifname, const Attachment &attachment, sai_object_id_t &group) const;
-    bool reconcileProgramming(const std::string &ifname, Attachment &attachment, sai_object_id_t group, bool attaching);
+    bool groupToKeepDuringReplacement(const std::string &ifname, const Attachment &attachment, sai_object_id_t &group) const;
+    // Read SAI before a corrective write, then read back the resulting path.
+    // False leaves the attachment INCONSISTENT with bounded retry state;
+    // true means the requested SAI attributes were confirmed by readback.
+    bool programProtectionAttrs(const std::string &ifname, Attachment &attachment, sai_object_id_t group, bool attaching);
     PortsOrch *m_ports;
     L2NhgOrch *m_groups;
     bool m_observersAttached = false;
@@ -132,21 +133,30 @@ private:
     std::map<std::string, Attachment> m_attachments;
     std::set<std::string> m_fdbProtectionIntent;
     std::map<std::string, uint64_t> m_fdbPendingSince;
-    BpProtectionStatus pendingProtectionStatus(const std::string &ifname);
-    bool hasProtectionIntent(const std::string &ifname);
-    void updateProtectionIntent(const std::string &ifname);
+    BpProtectionStatus pendingFdbProtectionStatus(const std::string &ifname);
+    bool hasFdbProtectionIntent(const std::string &ifname);
+    void updateFdbProtectionIntent(const std::string &ifname);
     void consumeBinding(Consumer &consumer);
-    void reconcile(const std::string &ifname);
-    void reconcileAttachment(const std::string &ifname);
-    void groupEvent(const L2NhgUpdate &event);
+    void syncPort(const std::string &ifname);
+    // Match one CONFIG policy, APP binding and current bridge port. Keep a
+    // confirmed old group during an unready replacement SET; otherwise drain
+    // old SAI associations before releasing pins or activating a new group.
+    void syncAttachment(const std::string &ifname);
+    void onGroupChange(const L2NhgUpdate &event);
     std::string pendingDependencies(const std::string &ifname) const;
-    bool clearAttachment(const std::string &ifname, Attachment &attachment);
+    // Clear and read back the old SAI association before releasing any group
+    // hold. False retains ownership for retry or explicit reapplication.
+    bool detachProtectionGroup(const std::string &ifname, Attachment &attachment);
     void scheduleCleanupRetry(Attachment &attachment);
-    bool result(const std::string &ifname, Attachment &attachment, sai_status_t status,
+    // Classify a cleanup SAI result. False schedules bounded retry or blocks
+    // terminal failures while preserving all possibly written group holds.
+    bool handleCleanupStatus(const std::string &ifname, Attachment &attachment, sai_status_t status,
         const char *operation, const sai_attribute_t *attrs, unsigned count);
-    bool terminalResult(const std::string &ifname, Attachment &attachment, sai_status_t status,
+    // Latch unsupported SAI statuses and publish an INCONSISTENT diagnostic;
+    // return true only when status is terminal. A valid CONFIG SET re-arms.
+    bool handleUnsupportedStatus(const std::string &ifname, Attachment &attachment, sai_status_t status,
         const char *operation, const sai_attribute_t *attrs, unsigned count, bool cleanup, bool partial = false);
-    void publishRuntime(const std::string &ifname, const std::string &state, const std::string &reason,
+    void publishState(const std::string &ifname, const std::string &state, const std::string &reason,
         const std::string &observed = "UNKNOWN", const std::string &programmed = "UNKNOWN");
     void writeState(const std::string &ifname, const std::vector<swss::FieldValueTuple> &fields);
     void recordObservation(const std::string &ifname, Attachment &attachment, const std::string &observed);
@@ -154,5 +164,6 @@ private:
     swss::Table m_stateTable;
     std::map<std::string, BpProtEntry> m_entries;
     void publishConfig(const std::string &ifname, const BpProtEntry &entry);
+    static bool validPortChannelName(const std::string &ifname);
     void doTask(Consumer &consumer) override;
 };

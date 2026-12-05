@@ -11,6 +11,7 @@
 #include "gearboxutils.h"
 #include "vxlanorch.h"
 #include "evpnmhorch.h"
+#include "bpprotorch.h"
 #include "directory.h"
 #include "subintf.h"
 #include "notifications.h"
@@ -77,6 +78,7 @@ extern int32_t gVoqMySwitchId;
 extern string gMyHostName;
 extern string gMyAsicName;
 extern EvpnMhOrch *gEvpnMhOrch;
+extern BpProtOrch *gBpProtOrch;
 extern event_handle_t g_events_handle;
 extern bool isVoqChassisDbInUse();
 extern bool gMultiAsicVoq;
@@ -6019,9 +6021,16 @@ void PortsOrch::doVlanMemberTask(Consumer &consumer)
     // A VLAN member can be gone while final bridge cleanup is still deferred.
     // Keep its DEL until cleanup succeeds; unrelated missing-member DELs stay
     // idempotent and a bridge with other members must remain in use.
-    auto retireBridgePort = [&](Port &port, bool memberRemoved) {
-        return (!memberRemoved && !m_bridgePortRemovalPending.count(port.m_alias)) ||
-            getBridgePortReferenceCount(port) != 0 || removeBridgePort(port);
+    auto bridgePortReleased = [&](Port &port, bool memberRemoved) {
+        if (!memberRemoved && !m_bridgePortRemovalPending.count(port.m_alias))
+        {
+            return true;
+        }
+        if (getBridgePortReferenceCount(port) != 0)
+        {
+            return true;
+        }
+        return removeBridgePort(port);
     };
 
     auto it = consumer.m_toSync.begin();
@@ -6066,7 +6075,7 @@ void PortsOrch::doVlanMemberTask(Consumer &consumer)
         {
             if (op == DEL_COMMAND)
             {
-                if (getPort(port_alias, port) && !retireBridgePort(port, false))
+                if (getPort(port_alias, port) && !bridgePortReleased(port, false))
                     ++it;
                 else
                     it = consumer.m_toSync.erase(it);
@@ -6138,7 +6147,7 @@ void PortsOrch::doVlanMemberTask(Consumer &consumer)
                 ++it;
                 continue;
             }
-            if (!retireBridgePort(port, memberPresent))
+            if (!bridgePortReleased(port, memberPresent))
                 ++it;
             else
                 it = consumer.m_toSync.erase(it);
@@ -6545,8 +6554,16 @@ void PortsOrch::doLagMemberTask(Consumer &consumer)
                 // Skip adding port to LAG if the port is still a member of one or more VLANs.
                 if (m_portVlanMember[port.m_alias].size() > 0 || port.m_bridge_port_id != SAI_NULL_OBJECT_ID)
 				{
-                    SWSS_LOG_DEBUG("Port %s is still bridged (VLANs:%zu bridge:0x%" PRIx64 "), delaying LAG membership",
-                                   port.m_alias.c_str(), m_portVlanMember[port.m_alias].size(), port.m_bridge_port_id);
+                    if (m_bridgePortRemovalPending.count(port.m_alias))
+                    {
+                        SWSS_LOG_NOTICE("Port %s bridge-port retirement is pending; delaying LAG membership",
+                                        port.m_alias.c_str());
+                    }
+                    else
+                    {
+                        SWSS_LOG_DEBUG("Port %s is still bridged (VLANs:%zu bridge:0x%" PRIx64 "), delaying LAG membership",
+                                       port.m_alias.c_str(), m_portVlanMember[port.m_alias].size(), port.m_bridge_port_id);
+                    }
                     it++;
                     continue;
                 } 
@@ -7409,9 +7426,9 @@ bool PortsOrch::addBridgePort(Port &port)
     {
         Port current;
         const bool known = getPort(port.m_alias, current);
-        if ((!known && port.m_bridge_port_generation) || (known &&
-            (current.m_bridge_port_id != port.m_bridge_port_id ||
-             current.m_bridge_port_generation != port.m_bridge_port_generation))) return false;
+        if (known && current.m_bridge_port_id != port.m_bridge_port_id) return false;
+        auto owner = saiOidToAlias.find(port.m_bridge_port_id);
+        if (owner != saiOidToAlias.end() && owner->second != port.m_alias) return false;
         // A new add demand cancels a removal that was deferred or failed.
         if (m_bridgePortRemovalPending.count(port.m_alias))
         {
@@ -7432,12 +7449,6 @@ bool PortsOrch::addBridgePort(Port &port)
         }
         return true;
     }
-    if (m_nextBridgePortGeneration == std::numeric_limits<uint64_t>::max())
-    {
-        SWSS_LOG_ERROR("Bridge port incarnation exhausted for %s", port.m_alias.c_str());
-        return false;
-    }
-
     sai_attribute_t attr;
     vector<sai_attribute_t> attrs;
 
@@ -7553,7 +7564,6 @@ bool PortsOrch::addBridgePort(Port &port)
         }
     }
 
-    port.m_bridge_port_generation = ++m_nextBridgePortGeneration;
     if (!setHostIntfsStripTag(port, SAI_HOSTIF_VLAN_TAG_KEEP))
     {
         SWSS_LOG_ERROR("Failed to set %s for hostif of port %s",
@@ -7576,6 +7586,70 @@ uint64_t PortsOrch::bridgePortRemovalClock()
         std::chrono::steady_clock::now().time_since_epoch()).count());
 }
 
+// Preserve the pre-protection removal and SAI-failure contract for ports that
+// have no bridge-port protection policy or attachment.
+bool PortsOrch::removeBridgePortLegacy(Port &port)
+{
+    const auto removedOid = port.m_bridge_port_id;
+    BridgePortRemovalUpdate removal = { port };
+    notify(SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE, &removal);
+    auto restoreObservers = [&]() {
+        PortUpdate restore = { port, true };
+        notify(SUBJECT_TYPE_BRIDGE_PORT_REMOVE_FAILED, &restore);
+    };
+    if (!removal.ready)
+    {
+        restoreObservers();
+        return false;
+    }
+    sai_attribute_t attr{};
+    attr.id = SAI_BRIDGE_PORT_ATTR_ADMIN_STATE;
+    attr.value.booldata = false;
+    sai_status_t status = sai_bridge_api->set_bridge_port_attribute(removedOid, &attr);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("Failed to set bridge port %s admin status to DOWN, rv:%d", port.m_alias.c_str(), status);
+        const auto handled = handleSaiSetStatus(SAI_API_BRIDGE, status);
+        if (handled != task_success)
+        {
+            restoreObservers();
+            return parseHandleSaiStatusFailure(handled);
+        }
+    }
+
+    if (!setHostIntfsStripTag(port, SAI_HOSTIF_VLAN_TAG_STRIP))
+    {
+        SWSS_LOG_ERROR("Failed to set %s for hostif of port %s",
+                       hostif_vlan_tag[SAI_HOSTIF_VLAN_TAG_STRIP], port.m_alias.c_str());
+        restoreObservers();
+        return false;
+    }
+    gStpOrch->removeStpPorts(port);
+    // The legacy flush is best effort; a rejected per-port flush must not
+    // prevent an ordinary VLAN member from releasing its bridge port.
+    gFdbOrch->flushFDBEntries(removedOid, SAI_NULL_OBJECT_ID);
+    SWSS_LOG_INFO("Flush FDB entries for port %s", port.m_alias.c_str());
+
+    status = sai_bridge_api->remove_bridge_port(removedOid);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("Failed to remove bridge port %s from default 1Q bridge, rv:%d", port.m_alias.c_str(), status);
+        const auto handled = handleSaiRemoveStatus(SAI_API_BRIDGE, status);
+        if (handled != task_success)
+        {
+            restoreObservers();
+            return parseHandleSaiStatusFailure(handled);
+        }
+    }
+    saiOidToAlias.erase(removedOid);
+    port.m_bridge_port_id = SAI_NULL_OBJECT_ID;
+    PortUpdate update = {port, false, removedOid};
+    notify(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &update);
+    SWSS_LOG_NOTICE("Remove bridge port %s from default 1Q bridge", port.m_alias.c_str());
+    m_portList[port.m_alias] = port;
+    return true;
+}
+
 bool PortsOrch::removeBridgePort(Port &port)
 {
     SWSS_LOG_ENTER();
@@ -7583,22 +7657,38 @@ bool PortsOrch::removeBridgePort(Port &port)
 
     const auto alias = port.m_alias;
     const auto oid = port.m_bridge_port_id;
-    const auto generation = port.m_bridge_port_generation;
     Port current;
     const bool known = getPort(alias, current);
-    if ((!known && generation) || (known &&
-        (current.m_bridge_port_id != oid || current.m_bridge_port_generation != generation)))
+    auto owner = saiOidToAlias.find(oid);
+    if ((known && current.m_bridge_port_id != oid) ||
+        (owner != saiOidToAlias.end() && owner->second != alias))
     {
         SWSS_LOG_WARN("Refusing stale bridge-port removal for %s", alias.c_str());
         return false;
     }
 
+    if (!m_bridgePortRemovalPending.count(alias) &&
+        (!gBpProtOrch || !gBpProtOrch->hasPortProtectionState(alias)))
+    {
+        return removeBridgePortLegacy(port);
+    }
+    return removeProtectedBridgePort(port);
+}
+
+// Retire a protected bridge in stages so a failed SAI operation retains its
+// NHG and isolation owners. A new add can cancel the pending incarnation.
+bool PortsOrch::removeProtectedBridgePort(Port &port)
+{
+    const auto alias = port.m_alias;
+    const auto oid = port.m_bridge_port_id;
+    Port current;
+    const bool known = getPort(alias, current);
+
     auto &pending = m_bridgePortRemovalPending[alias];
-    if (!pending || pending->oid != oid || pending->generation != generation)
+    if (!pending || pending->oid != oid)
     {
         pending = std::make_shared<BridgePortRemovalState>();
         pending->oid = oid;
-        pending->generation = generation;
     }
     // Keep this incarnation alive across callbacks that may cancel retirement.
     const auto retirement = pending;
@@ -7606,8 +7696,8 @@ bool PortsOrch::removeBridgePort(Port &port)
         auto entry = m_bridgePortRemovalPending.find(alias);
         if (entry == m_bridgePortRemovalPending.end() || entry->second != retirement) return false;
         Port live;
-        if (!getPort(alias, live)) return !known && !generation;
-        return live.m_bridge_port_id == oid && live.m_bridge_port_generation == generation;
+        if (!getPort(alias, live)) return !known;
+        return live.m_bridge_port_id == oid;
     };
     // PRE_REMOVE can release isolation references while the bridge still exists.
     // Restore them after an unsuccessful attempt without cancelling protection
@@ -7616,10 +7706,10 @@ bool PortsOrch::removeBridgePort(Port &port)
         Port live;
         if (!getPort(alias, live))
         {
-            if (known || generation) return;
+            if (known) return;
             live = port;
         }
-        if (live.m_bridge_port_id != oid || live.m_bridge_port_generation != generation) return;
+        if (live.m_bridge_port_id != oid) return;
         PortUpdate restore = { live, true };
         notify(SUBJECT_TYPE_BRIDGE_PORT_REMOVE_FAILED, &restore);
     };
@@ -7635,13 +7725,15 @@ bool PortsOrch::removeBridgePort(Port &port)
         {
             SWSS_LOG_ERROR("Bridge-port retirement blocked for %s operation:%s status:%d; retaining ownership until new add demand",
                            alias.c_str(), operation, status);
+            const sai_api_t api = strcmp(operation, "strip_tags") == 0 ? SAI_API_HOSTIF :
+                                  strcmp(operation, "fdb_flush") == 0 ? SAI_API_FDB : SAI_API_BRIDGE;
+            handleSaiFailure(api, strcmp(operation, "remove") == 0 ? "remove" : "set", status, false);
             return false;
         }
-        if (retirement->attempts < std::numeric_limits<unsigned>::max()) ++retirement->attempts;
-        const uint64_t delay = std::min<uint64_t>(100ULL << std::min(retirement->attempts - 1, 6u), 5000);
-        const auto now = m_bridgePortRemovalNow();
-        retirement->retryAt = delay > std::numeric_limits<uint64_t>::max() - now ?
-            std::numeric_limits<uint64_t>::max() : now + delay;
+        ++retirement->attempts;
+        static constexpr uint64_t retryDelaysMs[] = {100, 200, 400, 800, 1600, 3200, 5000};
+        const uint64_t delay = retryDelaysMs[std::min(retirement->attempts - 1, 6u)];
+        retirement->retryAt = m_bridgePortRemovalNow() + delay;
         if (status == SAI_STATUS_OBJECT_IN_USE)
         {
             SWSS_LOG_NOTICE("Bridge-port retirement pending for %s operation:%s status:%d retry_ms:%" PRIu64,
@@ -7655,6 +7747,7 @@ bool PortsOrch::removeBridgePort(Port &port)
         return false;
     };
     if (retirement->blocked || retirement->inProgress || m_bridgePortRemovalNow() < retirement->retryAt) return false;
+    // A synchronous PRE_REMOVE observer can reenter removal for this alias.
     retirement->inProgress = true;
     struct ResetInProgress
     {
@@ -7716,10 +7809,9 @@ bool PortsOrch::removeBridgePort(Port &port)
             if (getPort(alias, current)) port = current;
             saiOidToAlias.erase(oid);
             port.m_bridge_port_id = SAI_NULL_OBJECT_ID;
-            port.m_bridge_port_generation = 0;
             m_bridgePortRemovalPending.erase(alias);
             m_portList[alias] = port;
-            PortUpdate update = { port, false, oid, generation };
+            PortUpdate update = { port, false, oid };
             notify(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &update);
             SWSS_LOG_NOTICE("Remove bridge port %s from default 1Q bridge", alias.c_str());
             return true;

@@ -427,7 +427,6 @@ bool getSystemPortConfigList(DBConnector *cfgDb, DBConnector *appDb, vector<sai_
 
 int main(int argc, char **argv)
 {
-    BpProtLog::initialize();
     swss::Logger::linkToDbNative("orchagent");
 
     SWSS_LOG_ENTER();

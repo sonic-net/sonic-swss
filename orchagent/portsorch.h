@@ -92,7 +92,6 @@ struct PortUpdate
     Port port;
     bool add;
     sai_object_id_t removedBridgePortId = SAI_NULL_OBJECT_ID;
-    uint64_t removedBridgePortGeneration = 0;
 };
 
 // Observers may set ready=false to defer removal. They must not reset a veto.
@@ -278,6 +277,11 @@ public:
     bool addL2NexthopGroup(string nhg_alias, sai_object_id_t nhg_oid);
     bool removeL2NexthopGroup(Port nhgPort);
     bool addBridgePort(Port &port);
+    // Stage observer veto, SAI admin-down, tag/STP/FDB cleanup and SAI remove.
+    // False means the bridge port remains owned (possibly partly disabled):
+    // retain it and retry after the pending backoff or a new add demand.
+    // On failure after PRE_REMOVE, notify REMOVE_FAILED so observers can restore
+    // resources without attaching to a replacement bridge-port OID.
     bool removeBridgePort(Port &port);
     bool addVlanMember(Port &vlan, Port &port, string& tagging_mode, string end_point_ip = "");
     bool removeVlanMember(Port &vlan, Port &port, string end_point_ip = "");
@@ -420,12 +424,10 @@ private:
     set<sai_vlan_flood_control_type_t> uuc_sup_flood_control_type;
     set<sai_vlan_flood_control_type_t> bc_sup_flood_control_type;
     map<string, uint32_t> m_bridge_port_ref_count;
-    uint64_t m_nextBridgePortGeneration = 0;
     struct BridgePortRemovalState
     {
         enum class Stage { ADMIN_DOWN, STRIP_TAGS, STP, FDB_FLUSH, REMOVE };
         sai_object_id_t oid = SAI_NULL_OBJECT_ID;
-        uint64_t generation = 0;
         Stage stage = Stage::ADMIN_DOWN;
         unsigned attempts = 0;
         uint64_t retryAt = 0;
@@ -433,6 +435,8 @@ private:
         bool inProgress = false;
     };
     map<string, std::shared_ptr<BridgePortRemovalState>> m_bridgePortRemovalPending;
+    bool removeBridgePortLegacy(Port &port);
+    bool removeProtectedBridgePort(Port &port);
     static uint64_t bridgePortRemovalClock();
     std::function<uint64_t()> m_bridgePortRemovalNow = bridgePortRemovalClock;
 
