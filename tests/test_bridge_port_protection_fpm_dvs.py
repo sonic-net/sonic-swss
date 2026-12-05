@@ -2,6 +2,9 @@
 
 The synthetic peer uses the shared-header encoder where specified. Identity
 assertions use public metadata, independently of the producer's private index.
+The wire layout and REPLAY_DONE contract follow SONiC bridge-port protection
+HLD revision 1.12, sections 8.1.3 and 11.
+https://github.com/sonic-net/SONiC/blob/1754f42ca82dfe133bc6b0fa74b7b028d0565056/doc/vxlan/EVPN/BridgePort_Protection_HLD.md
 """
 import socket
 import struct

@@ -300,6 +300,41 @@ namespace vxlanorch_test
         vxlan_orch->delTunnel("vxlan_tunnel_1");
     }
 
+    TEST_F(VxlanOrchTest, FailedTunnelCreateRejectsAllocatedObjectId)
+    {
+        initSwitchOrch();
+        initVxlanOrch();
+        VxlanTunnel tunnel("vxlan_existing", IpAddress("10.1.0.1"),
+                           IpAddress("20.1.0.1"), TNL_CREATION_SRC_CLI);
+        uint8_t maps = 0;
+        TUNNELMAP_SET_VLAN(maps);
+        TUNNELMAP_SET_VRF(maps);
+        const auto mapUse = TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP;
+
+        EXPECT_CALL(mock_sai_tunnel_, create_tunnel_map(_, _, _, _)).Times(4)
+            .WillRepeatedly(DoAll(SetArgPointee<0>(vxlan_tunnel_map_oid), Return(SAI_STATUS_SUCCESS)));
+        EXPECT_CALL(mock_sai_tunnel_, create_tunnel(_, _, _, _))
+            .WillOnce(Return(SAI_STATUS_ITEM_ALREADY_EXISTS));
+        EXPECT_CALL(mock_sai_tunnel_, remove_tunnel_map(vxlan_tunnel_map_oid)).Times(4)
+            .WillRepeatedly(Return(SAI_STATUS_SUCCESS));
+
+        EXPECT_FALSE(tunnel.createTunnelHw(maps, mapUse, false));
+        EXPECT_FALSE(tunnel.isActive());
+        EXPECT_EQ(tunnel.getTunnelId(), SAI_NULL_OBJECT_ID);
+        EXPECT_TRUE(testing::Mock::VerifyAndClearExpectations(&mock_sai_tunnel_));
+
+        EXPECT_CALL(mock_sai_tunnel_, create_tunnel_map(_, _, _, _)).Times(4)
+            .WillRepeatedly(DoAll(SetArgPointee<0>(vxlan_tunnel_map_oid), Return(SAI_STATUS_SUCCESS)));
+        EXPECT_CALL(mock_sai_tunnel_, create_tunnel(_, _, _, _))
+            .WillOnce(DoAll(SetArgPointee<0>(vxlan_tunnel_oid), Return(SAI_STATUS_ITEM_ALREADY_EXISTS)));
+        EXPECT_CALL(mock_sai_tunnel_, remove_tunnel_map(vxlan_tunnel_map_oid)).Times(4)
+            .WillRepeatedly(Return(SAI_STATUS_SUCCESS));
+
+        EXPECT_FALSE(tunnel.createTunnelHw(maps, mapUse, false));
+        EXPECT_FALSE(tunnel.isActive());
+        EXPECT_EQ(tunnel.getTunnelId(), SAI_NULL_OBJECT_ID);
+    }
+
     TEST_F(VxlanOrchTest, TunnelMapCreateFailure)
     {
         initSwitchOrch();
@@ -1028,6 +1063,8 @@ namespace vxlanorch_test
     static decltype(sai_tunnel_api->remove_tunnel) g_savedRemoveTunnel = nullptr;
     static bool g_failRemoveBridgePort = false;
     static decltype(sai_bridge_api->remove_bridge_port) g_savedRemoveBridgePort = nullptr;
+    static bool g_failCreateBridgePort = false;
+    static decltype(sai_bridge_api->create_bridge_port) g_savedCreateBridgePort = nullptr;
     static bool g_failL2mcGroupMember = false;
     static int g_l2mcGroupMemberCreates = 0;
     static decltype(sai_vlan_api->create_vlan_member) g_savedCreateVlanMember = nullptr;
@@ -1080,6 +1117,13 @@ namespace vxlanorch_test
         return g_failRemoveBridgePort ? SAI_STATUS_OBJECT_IN_USE : g_savedRemoveBridgePort(id);
     }
 
+    static sai_status_t stubCreateBridgePort(sai_object_id_t *id, sai_object_id_t sw,
+                                             uint32_t n, const sai_attribute_t *attrs)
+    {
+        return g_failCreateBridgePort ? SAI_STATUS_INSUFFICIENT_RESOURCES
+                                      : g_savedCreateBridgePort(id, sw, n, attrs);
+    }
+
     class EvpnRemoteVniTest : public MockOrchTest
     {
     protected:
@@ -1112,6 +1156,9 @@ namespace vxlanorch_test
             g_failP2pTunnel = false;
             g_failRemoveTunnel = false;
             g_failRemoveBridgePort = false;
+            g_failCreateBridgePort = false;
+            g_savedCreateBridgePort = sai_bridge_api->create_bridge_port;
+            sai_bridge_api->create_bridge_port = stubCreateBridgePort;
             g_savedRemoveBridgePort = sai_bridge_api->remove_bridge_port;
             sai_bridge_api->remove_bridge_port = stubRemoveBridgePort;
             g_savedRemoveTunnel = sai_tunnel_api->remove_tunnel;
@@ -1184,6 +1231,7 @@ namespace vxlanorch_test
             sai_tunnel_api->create_tunnel = g_savedCreateTunnel;
             sai_tunnel_api->remove_tunnel = g_savedRemoveTunnel;
             sai_bridge_api->remove_bridge_port = g_savedRemoveBridgePort;
+            sai_bridge_api->create_bridge_port = g_savedCreateBridgePort;
             sai_l2mc_group_api->create_l2mc_group_member = g_savedCreateL2mcGroupMember;
             // A non-retryable SAI failure in a test marks orchagent unhealthy.
             setSaiFailureStatus(false);
@@ -1299,6 +1347,24 @@ namespace vxlanorch_test
         EXPECT_EQ(source->getRemoteEndPointIPRefCnt(m_remoteVtep), 1);
         EXPECT_TRUE(m_VxlanTunnelOrch->delTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
         EXPECT_FALSE(dipTunnelExists());
+    }
+
+    TEST_F(EvpnRemoteVniTest, FailedBridgePortAddDoesNotPinTunnelAfterRetry)
+    {
+        auto source = m_nvoOrch->getEVPNVtep();
+        g_failCreateBridgePort = true;
+        g_failRemoveTunnel = true;
+        EXPECT_FALSE(m_VxlanTunnelOrch->addTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
+        EXPECT_TRUE(dipTunnelExists());
+        EXPECT_EQ(source->getRemoteEndPointIPRefCnt(m_remoteVtep), 0);
+
+        g_failCreateBridgePort = false;
+        g_failRemoveTunnel = false;
+        ASSERT_TRUE(m_VxlanTunnelOrch->addTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
+        EXPECT_EQ(source->getRemoteEndPointIPRefCnt(m_remoteVtep), 1);
+        EXPECT_TRUE(m_VxlanTunnelOrch->delTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
+        EXPECT_FALSE(dipTunnelExists());
+        EXPECT_EQ(source->getRemoteEndPointIPRefCnt(m_remoteVtep), -1);
     }
 
     TEST_F(EvpnRemoteVniTest, LastIpWithdrawalRetriesBridgePortBeforeTunnelCleanup)

@@ -137,7 +137,7 @@ def test_kernel_peer_pin_restart_and_withdrawal(peer_pin_portchannel, local_hand
     kernel_pin(dvs, "add")
     app.wait_for_field_match(APP_TABLE, KEY, {
         "ifname": PORTCHANNEL, "vni": "0", "type": "static",
-        "kernel_l3vni_sync": "true", "l3vni_neigh_sync": "peer",
+        "kernel_l3vni_sync": "true",
     })
     wait_for_result(lambda: (hardware_entry(dvs).get("SAI_FDB_ENTRY_ATTR_TYPE") == "SAI_FDB_ENTRY_TYPE_STATIC", None))
     before = hardware_entry(dvs)

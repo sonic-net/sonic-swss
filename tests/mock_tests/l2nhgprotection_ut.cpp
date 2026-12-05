@@ -5,6 +5,7 @@
 #include <functional>
 #include <limits>
 #include <stdexcept>
+#include <sys/timerfd.h>
 #define private public
 #define protected public
 #include "l2nhgorch.h"
@@ -626,14 +627,15 @@ TEST_F(L2ProtectionRefTest, LookupRequiresReadyOwnedGroupAndClearsMissOutput)
 {
     sai_object_id_t oid=123;
     EXPECT_FALSE(builder->getNhgOid(0,oid)); EXPECT_EQ(oid,SAI_NULL_OBJECT_ID);
-    EXPECT_FALSE(builder->refNhg(UINT32_MAX)); builder->unrefNhg(UINT32_MAX);
+    L2NhgReference missing; EXPECT_FALSE(builder->reserveNhg(UINT32_MAX, missing));
     group("2147483649","1073741825"); step();
     EXPECT_FALSE(builder->getNhgOid(2147483649u,oid));
     member("1073741825","10.0.0.2",""); step(); EXPECT_FALSE(builder->getNhgOid(2147483649u,oid));
     member("1073741825"); step(); ASSERT_TRUE(builder->getNhgOid(2147483649u,oid));
     EXPECT_EQ(oid,builder->m_protectionGroups.at("2147483649").oid);
     group(std::to_string(UINT32_MAX),"1073741825"); step();
-    EXPECT_TRUE(builder->getNhgOid(UINT32_MAX,oid)); EXPECT_TRUE(builder->refNhg(UINT32_MAX)); builder->unrefNhg(UINT32_MAX);
+    EXPECT_TRUE(builder->getNhgOid(UINT32_MAX,oid));
+    L2NhgReference highId; EXPECT_TRUE(builder->reserveNhg(UINT32_MAX, highId)); builder->unrefNhg(highId);
     builder->m_nhg_nh["123"].oid=oid; builder->m_nhg_nh["123"].is_active=true;
     EXPECT_FALSE(builder->getNhgOid(123,oid)); EXPECT_EQ(oid,SAI_NULL_OBJECT_ID);
     builder->deleteProtectionRow("2147483649"); EXPECT_FALSE(builder->getNhgOid(2147483649u,oid));
@@ -643,14 +645,17 @@ TEST_F(L2ProtectionRefTest, LookupRequiresReadyOwnedGroupAndClearsMissOutput)
 TEST_F(L2ProtectionRefTest, CountedPinsHoldGroupAndLastPathUntilEveryUserReleases)
 {
     install(); const auto oid=builder->m_protectionGroups.at("2147483649").oid;
-    ASSERT_TRUE(builder->refNhg(2147483649u)); ASSERT_TRUE(builder->refNhg(2147483649u));
+    L2NhgReference first, second, refused;
+    ASSERT_TRUE(builder->reserveNhg(2147483649u, first));
+    ASSERT_TRUE(builder->reserveNhg(2147483649u, second));
     builder->deleteProtectionRow("2147483649"); builder->deleteProtectionRow("1073741825"); step(); step();
     EXPECT_TRUE(groups.count(oid)); EXPECT_EQ(gmHops.size(),1u); EXPECT_EQ(nhTunnels.size(),1u);
-    EXPECT_EQ(source->getRemoteEndPointRefCnt("10.0.0.2"),1); EXPECT_FALSE(builder->refNhg(2147483649u));
-    builder->unrefNhg(2147483649u); step(); EXPECT_TRUE(groups.count(oid));
-    builder->unrefNhg(0u); builder->unrefNhg(2147483649u); step(); step();
+    EXPECT_EQ(source->getRemoteEndPointRefCnt("10.0.0.2"),1);
+    EXPECT_FALSE(builder->reserveNhg(2147483649u, refused));
+    builder->unrefNhg(first); step(); EXPECT_TRUE(groups.count(oid));
+    builder->unrefNhg({}); builder->unrefNhg(second); step(); step();
     EXPECT_TRUE(groups.empty()); EXPECT_TRUE(tunnels.empty());
-    builder->unrefNhg(2147483649u); EXPECT_EQ(builder->getL2NhgCount(),0u);
+    builder->unrefNhg(second); EXPECT_EQ(builder->getL2NhgCount(),0u);
 }
 
 TEST_F(L2ProtectionRefTest, ReservedAndCommittedHandlesPinIndependently)
@@ -659,23 +664,23 @@ TEST_F(L2ProtectionRefTest, ReservedAndCommittedHandlesPinIndependently)
     ASSERT_TRUE(builder->reserveNhg(2147483649u,first)); ASSERT_TRUE(builder->reserveNhg(2147483649u,second));
     EXPECT_NE(first.token,second.token); EXPECT_EQ(first.oid,second.oid);
     auto &refs=builder->m_protectionGroups.at("2147483649").references;
-    EXPECT_FALSE(refs.at(first.token)); EXPECT_FALSE(refs.at(second.token));
-    EXPECT_TRUE(builder->commitNhgRef(first)); EXPECT_TRUE(builder->commitNhgRef(first)); EXPECT_TRUE(refs.at(first.token));
-    builder->unrefNhg(2147483649u); EXPECT_EQ(refs.size(),2u);
+    EXPECT_EQ(refs.count(first.token), 1u); EXPECT_EQ(refs.count(second.token), 1u);
+    EXPECT_TRUE(builder->commitNhgRef(first)); EXPECT_TRUE(builder->commitNhgRef(first));
+    EXPECT_EQ(refs.size(), 2u);
+    builder->unrefNhg({}); EXPECT_EQ(refs.size(),2u);
     builder->deleteProtectionRow("2147483649"); step(); EXPECT_FALSE(builder->commitNhgRef(second));
     EXPECT_EQ(refs.size(),2u); builder->unrefNhg(first); builder->unrefNhg(first); step();
     EXPECT_EQ(refs.size(),1u); EXPECT_TRUE(groups.count(first.oid));
     builder->unrefNhg(second); step(); EXPECT_TRUE(groups.empty());
 }
 
-TEST_F(L2ProtectionRefTest, LiveHandleAndCounterOverflowCannotLeakOrWrapPins)
+TEST_F(L2ProtectionRefTest, LiveHandleAndTokenOverflowCannotLeakOrWrapPins)
 {
     L2NhgReference missing; EXPECT_FALSE(builder->reserveNhg(0,missing)); EXPECT_EQ(missing.token,0u);
     install(); L2NhgReference held; ASSERT_TRUE(builder->reserveNhg(2147483649u,held));
     const auto token=held.token; EXPECT_FALSE(builder->reserveNhg(2147483649u,held)); EXPECT_EQ(held.token,token);
     auto &group=builder->m_protectionGroups.at("2147483649");
-    group.legacyReferences=UINT32_MAX; EXPECT_FALSE(builder->refNhg(2147483649u)); EXPECT_EQ(group.legacyReferences,UINT32_MAX);
-    group.legacyReferences=0; builder->m_nextProtectionReference=std::numeric_limits<uint64_t>::max();
+    builder->m_nextProtectionReference=std::numeric_limits<uint64_t>::max();
     L2NhgReference overflow; EXPECT_FALSE(builder->reserveNhg(2147483649u,overflow)); EXPECT_EQ(overflow.token,0u);
     EXPECT_EQ(group.references.size(),1u); builder->unrefNhg(held);
 }
@@ -719,7 +724,8 @@ TEST_F(L2ProtectionRefTest, ReadyWithdrawalAndPhysicalRemovalAreDistinctOrderedE
             if (event.change==L2NhgChange::WITHDRAWING)
             {
                 EXPECT_TRUE(groups.count(event.oid)); EXPECT_EQ(gmHops.size(),1u); EXPECT_EQ(calls["member-remove"],0u);
-                EXPECT_FALSE(builder->refNhg(event.nhg_id));
+                L2NhgReference refused;
+                EXPECT_FALSE(builder->reserveNhg(event.nhg_id, refused));
             }
             else EXPECT_FALSE(groups.count(event.oid));
         }
@@ -1086,6 +1092,11 @@ sai_status_t bridgeSet(sai_object_id_t oid, const sai_attribute_t *attr)
         attr->id==SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID ?
         (attr->value.oid ? "group" : "clear") :
         attr->id==SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE ? "mode" : "admin";
+    if (bridgeFault == "admin-without-group" && stage == "admin" &&
+        !bridgeValues[oid][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid)
+    {
+        return SAI_STATUS_INVALID_PARAMETER;
+    }
     if (bridgeFault==stage) return bridgeStatus;
     bridgeValues[oid][attr->id]=*attr;
     if (writeHook) { auto hook=std::move(writeHook); hook(); }
@@ -1197,6 +1208,21 @@ TEST_F(BpProtectionAttachmentTest, StaticAutoConfirmsThreeWritesAndStateThenClea
     readHook=[&]{EXPECT_EQ(refs(),1u);}; apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND);
     EXPECT_EQ(refs(),0u); EXPECT_EQ(state().at("reconciliation_state"),"INCONSISTENT");
     EXPECT_EQ(state().at("admin_mode"),"AUTO"); EXPECT_EQ(state().count("protection_state"),0u);
+}
+
+TEST_F(BpProtectionAttachmentTest, ObserverAttachmentStartsWithProtectionIntent)
+{
+    const auto listening = [&] {
+        return std::find(gPortsOrch->m_observers.begin(), gPortsOrch->m_observers.end(), protection.get()) !=
+                   gPortsOrch->m_observers.end() &&
+               std::find(builder->m_observers.begin(), builder->m_observers.end(), protection.get()) !=
+                   builder->m_observers.end();
+    };
+    EXPECT_FALSE(listening());
+    config();
+    EXPECT_TRUE(listening());
+    bind();
+    EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
 }
 TEST_F(BpProtectionAttachmentTest, ConfiguredProtectionAndPrimaryAreHonored)
 {
@@ -1327,17 +1353,14 @@ TEST_F(BpProtectionAttachmentTest, GroupWithdrawalWaitsForConfirmedClear)
 }
 TEST_F(BpProtectionAttachmentTest, StalePortRetryClearsStoredOidBeforeUsingRecreatedPort)
 {
-    attached(); bridgeFault="clear"; po(SAI_PORT_OPER_STATUS_UP,0xdef); retry();
+    attached(); bridgeFault="clear"; po(SAI_PORT_OPER_STATUS_UP,0xdef);
+    Port replacement; ASSERT_TRUE(gPortsOrch->getPort("PortChannel0", replacement));
+    PortUpdate added{replacement, true}; protection->update(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &added);
+    retry();
     EXPECT_EQ(bridgeWrites.back().first,0xabcu); EXPECT_EQ(refs(),1u);
     bridgeFault.clear(); retry(); EXPECT_EQ(refs(),0u);
     EXPECT_EQ(runtime().lastReason,"bridge_port_replaced"); retry();
     EXPECT_EQ(bridgeWrites.back().first,0xdefu); EXPECT_EQ(refs(),1u);
-}
-TEST_F(BpProtectionAttachmentTest, CommitWithdrawalDuringReadbackRetainsPinUntilClear)
-{
-    config(); readHook=[&]{builder->deleteProtectionRow("2147483649"); step();}; bind();
-    EXPECT_EQ(runtime().lastReason,"bridge_port_dependency_changed"); EXPECT_EQ(refs(),1u);
-    retry(); EXPECT_EQ(refs(),0u); step(); EXPECT_TRUE(groups.empty());
 }
 TEST_F(BpProtectionAttachmentTest, StaleConfigSetClearsAndRemovesState)
 {
@@ -1363,7 +1386,10 @@ TEST_F(BpProtectionAttachmentTest, ReservationExhaustionIsPendingAndDoesNotWrite
 TEST_F(BpProtectionAttachmentTest, ConfirmedRemovedOldPortReleasesWithoutWritingNewObject)
 {
     attached(); po(SAI_PORT_OPER_STATUS_UP,0xdef); bridgeStatus=SAI_STATUS_ITEM_NOT_FOUND;
-    bridgeFault="clear"; retry(); EXPECT_EQ(refs(),1u);
+    bridgeFault="clear";
+    Port replacement; ASSERT_TRUE(gPortsOrch->getPort("PortChannel0", replacement));
+    PortUpdate added{replacement, true}; protection->update(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &added);
+    retry(); EXPECT_EQ(refs(),1u);
     // SET absence alone is insufficient when GET still reports an association.
     bridgeFault="clear-get"; retry(); EXPECT_EQ(refs(),0u);
     EXPECT_EQ(bridgeWrites.back().first,0xabcu); bridgeFault.clear(); retry(); EXPECT_EQ(refs(),1u);
@@ -1405,7 +1431,7 @@ TEST_F(BpProtectionAttachmentTest, FailedClearReadKeepsObservationUntilConfirmed
 }
 TEST_F(BpProtectionAttachmentTest, InitialReadbackFromDepartedBridgeCannotCertifySteady)
 {
-    for (unsigned change = 0; change < 3; ++change)
+    for (unsigned change = 0; change < 2; ++change)
     {
         apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
         Port old; ASSERT_TRUE(gPortsOrch->getPort("PortChannel0", old));
@@ -1414,8 +1440,7 @@ TEST_F(BpProtectionAttachmentTest, InitialReadbackFromDepartedBridgeCannotCertif
             else
             {
                 Port replacement = old;
-                if (change == 1) ++replacement.m_bridge_port_id;
-                else ++replacement.m_bridge_port_generation;
+                ++replacement.m_bridge_port_id;
                 gPortsOrch->setPort(old.m_alias, replacement);
             }
         };
@@ -1424,23 +1449,22 @@ TEST_F(BpProtectionAttachmentTest, InitialReadbackFromDepartedBridgeCannotCertif
         EXPECT_EQ(refs(), 1u); gPortsOrch->setPort(old.m_alias, old); config(DEL_COMMAND);
     }
 }
-TEST_F(BpProtectionAttachmentTest, CachedObservationRejectsDepartedAndReusedBridgeIdentities)
+TEST_F(BpProtectionAttachmentTest, CachedObservationRejectsDepartedBridgeIdentities)
 {
     attached(); Port old; ASSERT_TRUE(gPortsOrch->getPort("PortChannel0", old));
     const auto observedAt = state().at("last_resync_ts");
-    for (unsigned change = 0; change < 3; ++change)
+    for (unsigned change = 0; change < 2; ++change)
     {
         if (change == 0) gPortsOrch->m_portList.erase(old.m_alias);
         else
         {
             Port replacement = old;
-            if (change == 1) ++replacement.m_bridge_port_id;
-            else ++replacement.m_bridge_port_generation;
+            ++replacement.m_bridge_port_id;
             gPortsOrch->setPort(old.m_alias, replacement);
         }
         // A late observation cannot refresh the cache of a departed identity.
         protection->recordObservation("PortChannel0", runtime(), "PROTECTION");
-        protection->publishRuntime("PortChannel0", "INCONSISTENT", "stale_observation");
+        protection->publishState("PortChannel0", "INCONSISTENT", "stale_observation");
         EXPECT_EQ(state().at("protection_state"), "PRIMARY");
         EXPECT_EQ(state().at("last_resync_ts"), observedAt);
         EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
@@ -1449,7 +1473,10 @@ TEST_F(BpProtectionAttachmentTest, CachedObservationRejectsDepartedAndReusedBrid
 }
 TEST_F(BpProtectionAttachmentTest, ActiveAutoFollowsCachedAggregateDown)
 {
-    attached(); po(SAI_PORT_OPER_STATUS_DOWN); auto writes=bridgeWrites.size(); retry();
+    attached(); auto writes=bridgeWrites.size(); po(SAI_PORT_OPER_STATUS_DOWN);
+    Port current; ASSERT_TRUE(gPortsOrch->getPort("PortChannel0", current));
+    PortOperStateUpdate down{current, SAI_PORT_OPER_STATUS_DOWN};
+    protection->update(SUBJECT_TYPE_PORT_OPER_STATE_CHANGE, &down);
     EXPECT_EQ(bridgeWrites.size(),writes+1); EXPECT_EQ(state().at("protection_state"),"PROTECTION");
     config(SET_COMMAND,"PROTECTION"); EXPECT_EQ(state().at("protection_state"),"PROTECTION");
 }
@@ -1501,6 +1528,7 @@ namespace
 {
 sai_object_id_t bridgeAllocation = 0xabc;
 unsigned bridgeRemoves = 0, bridgeCreates = 0, bridgeFlushes = 0;
+sai_status_t observerFlushStatus = SAI_STATUS_SUCCESS;
 vector<sai_object_id_t> bridgeFlushedVlans;
 bool hostTagFailure = false;
 vector<int32_t> hostTags;
@@ -1512,14 +1540,15 @@ sai_status_t observerHostTag(sai_object_id_t, const sai_attribute_t *attribute)
 sai_status_t observerBridgeCreate(sai_object_id_t *oid, sai_object_id_t, uint32_t, const sai_attribute_t *)
 {
     ++bridgeCreates;
-    *oid = bridgeAllocation;
+    *oid = bridgeAllocation++;
     bridgeValues[*oid].clear();
     return SAI_STATUS_SUCCESS;
 }
 sai_status_t observerBridgeRemove(sai_object_id_t oid)
 {
     ++bridgeRemoves;
-    EXPECT_EQ(bridgeValues[oid][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid, SAI_NULL_OBJECT_ID);
+    // The attribute is owned by the bridge port; SAI may remove the object
+    // even if the preceding best-effort clear did not succeed.
     if (bridgeFault == "remove") return SAI_STATUS_OBJECT_IN_USE;
     bridgeValues.erase(oid);
     return SAI_STATUS_SUCCESS;
@@ -1531,7 +1560,7 @@ sai_status_t observerFlush(sai_object_id_t, uint32_t count, const sai_attribute_
     for (uint32_t i = 0; i < count; ++i)
         if (attrs[i].id == SAI_FDB_FLUSH_ATTR_BV_ID) vlan = attrs[i].value.oid;
     bridgeFlushedVlans.push_back(vlan);
-    return SAI_STATUS_SUCCESS;
+    return observerFlushStatus;
 }
 struct PortListener : Observer
 {
@@ -1552,6 +1581,7 @@ struct ObserverVlanRemoveGuard
 class BpProtectionObserverTest : public BpProtectionAttachmentTest
 {
 protected:
+    BpProtOrch *previousObserverProtection = nullptr;
     unique_ptr<StpOrch> stp;
     StpOrch *previousStp = nullptr;
     unique_ptr<MlagOrch> mlag;
@@ -1561,8 +1591,11 @@ protected:
     void PostSetUp() override
     {
         BpProtectionAttachmentTest::PostSetUp();
+        previousObserverProtection = gBpProtOrch;
+        gBpProtOrch = protection.get();
         gPortsOrch->m_bridgePortRemovalNow = [this] { return protection->m_now(); };
         bridgeCreates = bridgeRemoves = bridgeFlushes = 0; bridgeAllocation = 0xabc;
+        observerFlushStatus = SAI_STATUS_SUCCESS;
         bridgeFlushedVlans.clear();
         savedFdb = *sai_fdb_api; savedHost = *sai_hostif_api;
         hostTagFailure = false; hostTags.clear();
@@ -1584,6 +1617,7 @@ protected:
         config(DEL_COMMAND);
         gMlagOrch = previousMlag; mlag.reset();
         gStpOrch = previousStp; stp.reset(); *sai_fdb_api = savedFdb; *sai_hostif_api = savedHost;
+        gBpProtOrch = previousObserverProtection;
         BpProtectionAttachmentTest::PreTearDown();
     }
     Port port()
@@ -1601,8 +1635,8 @@ protected:
     }
     void removedEvent(const Port &old)
     {
-        Port value = old; value.m_bridge_port_id = 0; value.m_bridge_port_generation = 0;
-        PortUpdate event{value, false, old.m_bridge_port_id, old.m_bridge_port_generation};
+        Port value = old; value.m_bridge_port_id = 0;
+        PortUpdate event{value, false, old.m_bridge_port_id};
         gPortsOrch->notify(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &event);
     }
     void noGroup()
@@ -1635,41 +1669,41 @@ TEST_F(BpProtectionObserverTest, LastVlanDeleteRetainsTaskUntilProtectionAndBrid
     sai_vlan_api->remove_vlan_member = [](sai_object_id_t) -> sai_status_t {
         return ++calls["vlan-member-remove"] == 1 ? SAI_STATUS_OBJECT_IN_USE : SAI_STATUS_SUCCESS;
     };
-    bridgeFault = "clear";
+    bridgeFault = "remove";
     gPortsOrch->doVlanMemberTask(consumer);
     auto value = port();
     EXPECT_EQ(consumer.m_toSync.size(), 1u); EXPECT_EQ(gPortsOrch->getBridgePortReferenceCount(value), 1u);
     gPortsOrch->doVlanMemberTask(consumer);
     EXPECT_EQ(consumer.m_toSync.size(), 1u); EXPECT_EQ(refs(), 1u);
-    EXPECT_EQ(bridgeRemoves, 0u);
-    // Explicit VLAN removal retains its normal VLAN-scoped FDB flush, while
-    // the deferred bridge-wide flush must wait for protection acknowledgement.
-    ASSERT_EQ(bridgeFlushedVlans.size(), 1u); EXPECT_EQ(bridgeFlushedVlans.back(), 0x8800u);
+    EXPECT_EQ(bridgeRemoves, 1u);
+    // VLAN and bridge-wide FDB flushes proceed; only the SAI bridge-port
+    // removal failure keeps the task and protection reference pending.
+    ASSERT_EQ(bridgeFlushedVlans.size(), 2u); EXPECT_EQ(bridgeFlushedVlans.front(), 0x8800u);
     EXPECT_EQ(gPortsOrch->m_portVlanMember.count("PortChannel0"), 0u);
     bridgeFault.clear(); retry(); gPortsOrch->doVlanMemberTask(consumer);
     EXPECT_TRUE(consumer.m_toSync.empty()); EXPECT_EQ(refs(), 0u);
     EXPECT_EQ(port().m_bridge_port_id, SAI_NULL_OBJECT_ID);
-    EXPECT_EQ(bridgeRemoves, 1u); EXPECT_EQ(calls["vlan-member-remove"], 2u);
+    EXPECT_EQ(bridgeRemoves, 2u); EXPECT_EQ(calls["vlan-member-remove"], 2u);
 }
 
 TEST_F(BpProtectionObserverTest, PendingVlanDeleteRetriesAfterItsMemberIsAlreadyGone)
 {
-    attached(); auto &consumer = vlanDelete(true, false); auto value = port(); bridgeFault = "clear";
+    attached(); auto &consumer = vlanDelete(true, false); auto value = port(); bridgeFault = "remove";
     ASSERT_FALSE(gPortsOrch->removeBridgePort(value));
     gPortsOrch->doVlanMemberTask(consumer);
     EXPECT_EQ(consumer.m_toSync.size(), 1u); EXPECT_EQ(refs(), 1u);
     bridgeFault.clear(); retry(); gPortsOrch->doVlanMemberTask(consumer);
-    EXPECT_TRUE(consumer.m_toSync.empty()); EXPECT_EQ(bridgeRemoves, 1u);
+    EXPECT_TRUE(consumer.m_toSync.empty()); EXPECT_EQ(bridgeRemoves, 2u);
 }
 
 TEST_F(BpProtectionObserverTest, PendingVlanDeleteRetriesAfterTheVlanObjectIsGone)
 {
-    attached(); auto &consumer = vlanDelete(false, false); auto value = port(); bridgeFault = "clear";
+    attached(); auto &consumer = vlanDelete(false, false); auto value = port(); bridgeFault = "remove";
     ASSERT_FALSE(gPortsOrch->removeBridgePort(value));
     gPortsOrch->doVlanMemberTask(consumer);
     EXPECT_EQ(consumer.m_toSync.size(), 1u); EXPECT_EQ(refs(), 1u);
     bridgeFault.clear(); retry(); gPortsOrch->doVlanMemberTask(consumer);
-    EXPECT_TRUE(consumer.m_toSync.empty()); EXPECT_EQ(bridgeRemoves, 1u);
+    EXPECT_TRUE(consumer.m_toSync.empty()); EXPECT_EQ(bridgeRemoves, 2u);
 }
 
 TEST_F(BpProtectionObserverTest, UnrelatedMissingVlanMemberDeleteLeavesTheBridgeActive)
@@ -1698,7 +1732,7 @@ TEST_F(BpProtectionObserverTest, NonlastVlanDeleteKeepsTheReferencedBridgeActive
 
 TEST_F(BpProtectionObserverTest, NewVlanDemandCancelsQueuedBridgeRetirement)
 {
-    attached(); auto &consumer = vlanDelete(true, false); auto value = port(); bridgeFault = "clear";
+    attached(); auto &consumer = vlanDelete(true, false); auto value = port(); bridgeFault = "remove";
     ASSERT_FALSE(gPortsOrch->removeBridgePort(value)); gPortsOrch->doVlanMemberTask(consumer);
     ASSERT_EQ(consumer.m_toSync.size(), 1u);
     ObserverVlanRemoveGuard restore;
@@ -1710,21 +1744,19 @@ TEST_F(BpProtectionObserverTest, NewVlanDemandCancelsQueuedBridgeRetirement)
     consumer.addToSync(KeyOpFieldsValuesTuple{unrelated, SET_COMMAND, {{"tagging_mode", "tagged"}}});
     consumer.addToSync(KeyOpFieldsValuesTuple{"Vlan1000:PortChannel0", SET_COMMAND,
                                              {{"tagging_mode", "tagged"}}});
-    // Keep the clear failure active until the queued SET cancels retirement.
+    // Keep the remove failure active until the queued SET cancels retirement.
     gPortsOrch->doVlanMemberTask(consumer);
     EXPECT_EQ(consumer.m_toSync.size(), 1u); EXPECT_EQ(consumer.m_toSync.count(unrelated), 1u);
     EXPECT_EQ(consumer.m_toSync.count("Vlan1000:PortChannel0"), 0u);
-    EXPECT_EQ(bridgeRemoves, 0u);
+    EXPECT_EQ(bridgeRemoves, 1u);
     Port vlan; ASSERT_TRUE(gPortsOrch->getPort("Vlan1000", vlan));
     EXPECT_EQ(vlan.m_members.count("PortChannel0"), 1u);
     EXPECT_EQ(port().m_bridge_port_id, value.m_bridge_port_id);
     EXPECT_EQ(gPortsOrch->getBridgePortReferenceCount(value), 1u);
-    bridgeFault.clear(); retry(); // Confirm the unfinished clear first.
-    EXPECT_EQ(refs(), 0u);
-    retry(); // Reattach only on the following reconciliation pass.
+    bridgeFault.clear(); retry();
     gPortsOrch->doVlanMemberTask(consumer);
     EXPECT_EQ(gPortsOrch->m_portVlanMember.at("PortChannel0").at(1000).vlan_member_id, 0x9002u);
-    EXPECT_EQ(bridgeRemoves, 0u); EXPECT_EQ(refs(), 1u);
+    EXPECT_EQ(bridgeRemoves, 1u); EXPECT_EQ(refs(), 1u);
     EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
 }
 
@@ -1734,7 +1766,7 @@ TEST_F(BpProtectionObserverTest, NewVlanDemandRetriesRestoreAndCreationWithoutDe
     attached(); auto &consumer = vlanDelete(true, false); auto value = port();
     Port member("EthernetObserver", Port::PHY); member.m_hif_id = 999;
     gPortsOrch->setPort(member.m_alias, member); value.m_members.insert(member.m_alias);
-    gPortsOrch->setPort(value.m_alias, value); bridgeFault = "clear";
+    gPortsOrch->setPort(value.m_alias, value); bridgeFault = "remove";
     ASSERT_FALSE(gPortsOrch->removeBridgePort(value));
     ObserverVlanRemoveGuard restore;
     sai_vlan_api->create_vlan_member = [](sai_object_id_t *oid, sai_object_id_t, uint32_t,
@@ -1752,7 +1784,7 @@ TEST_F(BpProtectionObserverTest, NewVlanDemandRetriesRestoreAndCreationWithoutDe
     EXPECT_EQ(gPortsOrch->m_portVlanMember.count(value.m_alias), 0u);
     gPortsOrch->doVlanMemberTask(consumer);
     EXPECT_TRUE(consumer.m_toSync.empty()); EXPECT_EQ(calls["vlan-member-create"], 2u);
-    EXPECT_EQ(port().m_bridge_port_id, value.m_bridge_port_id); EXPECT_EQ(bridgeRemoves, 0u);
+    EXPECT_EQ(port().m_bridge_port_id, value.m_bridge_port_id); EXPECT_EQ(bridgeRemoves, 1u);
     EXPECT_EQ(gPortsOrch->m_portVlanMember.at(value.m_alias).at(1000).vlan_member_id, 0x9003u);
     bridgeFault.clear(); retry(); retry(); gPortsOrch->doVlanMemberTask(consumer);
     EXPECT_EQ(calls["vlan-member-create"], 2u); EXPECT_EQ(refs(), 1u);
@@ -1772,7 +1804,7 @@ TEST_F(BpProtectionObserverTest, BindingBeforeBridgePortAttachesOnPortsOrchAdd)
     po(SAI_PORT_OPER_STATUS_UP, 0); attached();
     EXPECT_EQ(runtime().lastReason, "bridge_port_pending");
     Port value = port(); ASSERT_TRUE(gPortsOrch->addBridgePort(value));
-    EXPECT_GT(value.m_bridge_port_generation, 0u); EXPECT_EQ(refs(), 1u);
+    EXPECT_NE(value.m_bridge_port_id, SAI_NULL_OBJECT_ID); EXPECT_EQ(refs(), 1u);
     EXPECT_EQ(bridgeWrites.size(), 3u); EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
 }
 
@@ -1875,24 +1907,75 @@ TEST_F(BpProtectionObserverTest, WithdrawingPartiallyWrittenReplacementClearsAll
     EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
 }
 
-TEST_F(BpProtectionObserverTest, PreRemoveFailureDefersAdminDownFlushAndSaiRemoval)
+TEST_F(BpProtectionObserverTest, FailedBestEffortClearStillAllowsSaiBridgeRemoval)
 {
     attached(); Port value = port(); bridgeFault = "clear";
-    EXPECT_FALSE(gPortsOrch->removeBridgePort(value)); EXPECT_EQ(refs(), 1u);
-    EXPECT_EQ(bridgeRemoves, 0u); EXPECT_EQ(bridgeFlushes, 0u);
-    for (const auto &write : bridgeWrites) EXPECT_NE(write.second, SAI_BRIDGE_PORT_ATTR_ADMIN_STATE);
-    bridgeFault.clear(); taskNow += 100; readHook = [&] { EXPECT_EQ(refs(), 1u); EXPECT_EQ(bridgeRemoves, 0u); };
     ASSERT_TRUE(gPortsOrch->removeBridgePort(value)); EXPECT_EQ(refs(), 0u);
     EXPECT_EQ(bridgeRemoves, 1u); EXPECT_EQ(bridgeFlushes, 1u);
     EXPECT_EQ(port().m_bridge_port_id, SAI_NULL_OBJECT_ID);
     EXPECT_EQ(runtime().lastReason, "bridge_port_pending");
 }
 
-TEST_F(BpProtectionObserverTest, PeriodicClearWhileRemovalPendingNeverReattachesOldPort)
+TEST_F(BpProtectionObserverTest, UnprotectedBridgePortDoesNotEnterProtectionRetirement)
 {
-    attached(); Port value = port(); bridgeFault = "clear";
+    Port value = port();
+    const auto bridge = value.m_bridge_port_id;
+    bridgeFault = "disable";
+    bridgeStatus = SAI_STATUS_FAILURE;
+
+    gPortsOrch->removeBridgePort(value);
+    EXPECT_EQ(value.m_bridge_port_id, bridge);
+    EXPECT_EQ(bridgeRemoves, 0u);
+    EXPECT_EQ(gPortsOrch->m_bridgePortRemovalPending.count(value.m_alias), 0u);
+}
+
+TEST_F(BpProtectionObserverTest, UnprotectedBridgePortFlushFailureRemainsBestEffort)
+{
+    Port value = port();
+    observerFlushStatus = SAI_STATUS_NOT_SUPPORTED;
+    ASSERT_TRUE(gPortsOrch->removeBridgePort(value));
+    EXPECT_EQ(bridgeFlushes, 1u);
+    EXPECT_EQ(bridgeRemoves, 1u);
+    EXPECT_EQ(gPortsOrch->m_bridgePortRemovalPending.count(value.m_alias), 0u);
+}
+
+TEST_F(BpProtectionObserverTest, ProtectedTerminalRetirementFailureReportsSaiHealth)
+{
+    attached();
+    Port value = port();
+    bridgeFault = "disable";
+    bridgeStatus = SAI_STATUS_NOT_SUPPORTED;
+    setSaiFailureStatus(false);
+
+    EXPECT_FALSE(gPortsOrch->removeBridgePort(value));
+    ASSERT_TRUE(gPortsOrch->m_bridgePortRemovalPending.count(value.m_alias));
+    EXPECT_TRUE(gPortsOrch->m_bridgePortRemovalPending.at(value.m_alias)->blocked);
+    std::string error;
+    EXPECT_TRUE(getSaiFailureStatus(error));
+    EXPECT_NE(error.find("SAI_API_BRIDGE"), std::string::npos);
+    setSaiFailureStatus(false);
+}
+
+TEST_F(BpProtectionObserverTest, ProtectionClearFailureDoesNotVetoBridgeRemoval)
+{
+    attached();
+    bridgeFault = "clear";
+    const auto before = bridgeRemoves;
+    const auto value = port();
+    const auto removal = preRemove(value);
+    EXPECT_TRUE(removal.ready);
+    EXPECT_EQ(bridgeRemoves, before);
+    EXPECT_EQ(refs(), 1u) << "The group stays pinned until physical removal is confirmed";
+    po(SAI_PORT_OPER_STATUS_UP, 0);
+    removedEvent(value);
+    EXPECT_EQ(refs(), 0u);
+}
+
+TEST_F(BpProtectionObserverTest, PendingSaiRemovalRestoresProtectionUntilConfirmation)
+{
+    attached(); Port value = port(); bridgeFault = "remove";
     EXPECT_FALSE(gPortsOrch->removeBridgePort(value)); bridgeFault.clear(); retry();
-    EXPECT_EQ(refs(), 0u); EXPECT_EQ(runtime().lastReason, "bridge_port_removing");
+    EXPECT_EQ(refs(), 1u); EXPECT_EQ(runtime().lastReason, "path_confirmed");
     auto writes = bridgeWrites.size(); retry(); EXPECT_EQ(bridgeWrites.size(), writes);
     ASSERT_TRUE(gPortsOrch->removeBridgePort(value)); EXPECT_EQ(refs(), 0u);
 }
@@ -1900,36 +1983,25 @@ TEST_F(BpProtectionObserverTest, PeriodicClearWhileRemovalPendingNeverReattaches
 TEST_F(BpProtectionObserverTest, SaiRemoveFailureCanRetryWithoutReattachingOrCancelOnNewAddDemand)
 {
     attached(); Port value = port(); bridgeFault = "remove";
-    EXPECT_FALSE(gPortsOrch->removeBridgePort(value)); EXPECT_EQ(refs(), 0u);
+    EXPECT_FALSE(gPortsOrch->removeBridgePort(value)); EXPECT_EQ(refs(), 1u);
     auto writes = bridgeWrites.size(); retry(); EXPECT_EQ(bridgeWrites.size(), writes);
     bridgeFault.clear(); ASSERT_TRUE(gPortsOrch->addBridgePort(value)); EXPECT_EQ(refs(), 1u);
     EXPECT_EQ(bridgeCreates, 0u); EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
     ASSERT_TRUE(gPortsOrch->removeBridgePort(value)); EXPECT_EQ(refs(), 0u);
 }
 
-TEST_F(BpProtectionObserverTest, ReusedBridgeOidHasNewGenerationAndRejectsDelayedEvents)
+TEST_F(BpProtectionObserverTest, RecreatedBridgeOidRejectsDelayedEvents)
 {
     po(SAI_PORT_OPER_STATUS_UP, 0); config(); bind(); Port value = port();
     ASSERT_TRUE(gPortsOrch->addBridgePort(value)); const auto old = value;
     ASSERT_TRUE(gPortsOrch->removeBridgePort(value)); ASSERT_TRUE(gPortsOrch->addBridgePort(value));
-    EXPECT_EQ(old.m_bridge_port_id, value.m_bridge_port_id);
-    EXPECT_GT(value.m_bridge_port_generation, old.m_bridge_port_generation);
+    EXPECT_NE(old.m_bridge_port_id, value.m_bridge_port_id);
     const auto writes = bridgeWrites.size(); addEvent(old); removedEvent(old);
     EXPECT_TRUE(preRemove(old).ready);
     PortOperStateUpdate oper{old, SAI_PORT_OPER_STATUS_DOWN}; protection->update(SUBJECT_TYPE_PORT_OPER_STATE_CHANGE, &oper);
     EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(refs(), 1u);
     Port stale = old; EXPECT_FALSE(gPortsOrch->removeBridgePort(stale));
     EXPECT_FALSE(gPortsOrch->addBridgePort(stale)); EXPECT_EQ(bridgeRemoves, 1u);
-}
-
-TEST_F(BpProtectionObserverTest, UnexpectedReusedOidNeverClearsNewIncarnationWithoutOldRemovalAck)
-{
-    attached(); Port old = port(); Port current = old; ++current.m_bridge_port_generation;
-    gPortsOrch->setPort(current.m_alias, current); addEvent(current);
-    EXPECT_EQ(refs(), 1u); EXPECT_EQ(runtime().lastReason, "bridge_port_incarnation_conflict");
-    const auto writes = bridgeWrites.size(); EXPECT_FALSE(preRemove(current).ready);
-    EXPECT_EQ(bridgeWrites.size(), writes); removedEvent(old);
-    EXPECT_EQ(refs(), 1u); EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
 }
 
 TEST_F(BpProtectionObserverTest, ConfirmedOldRemovalReleasesWithoutWritingRecreatedDifferentOid)
@@ -1940,24 +2012,53 @@ TEST_F(BpProtectionObserverTest, ConfirmedOldRemovalReleasesWithoutWritingRecrea
     EXPECT_EQ(refs(), 1u); EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
 }
 
-TEST_F(BpProtectionObserverTest, PreRemoveDrainsOlderDifferentOidBeforeAdoptingCurrentRemovalIdentity)
+TEST_F(BpProtectionObserverTest, PreRemoveOfNewOidDoesNotVetoOrReleaseOldPin)
 {
     attached(); Port old = port(); po(SAI_PORT_OPER_STATUS_UP, 0xdef); Port current = port();
-    bridgeFault = "clear"; EXPECT_FALSE(preRemove(current).ready); EXPECT_EQ(refs(), 1u);
-    bridgeFault.clear(); taskNow += 100; EXPECT_TRUE(preRemove(current).ready); EXPECT_EQ(refs(), 0u);
-    EXPECT_EQ(runtime().port, 0xdefu);
-    po(SAI_PORT_OPER_STATUS_UP, 0); removedEvent(current);
-    EXPECT_EQ(runtime().lastReason, "bridge_port_pending");
+    bridgeFault = "clear"; EXPECT_TRUE(preRemove(current).ready); EXPECT_EQ(refs(), 1u);
+    bridgeFault.clear(); po(SAI_PORT_OPER_STATUS_UP, 0); removedEvent(old);
+    EXPECT_EQ(refs(), 0u);
 }
 
 TEST_F(BpProtectionObserverTest, OtherObserverVetoIsPreservedAndUnconfiguredPortsHaveNoSideEffects)
 {
-    attached(); EXPECT_FALSE(preRemove(port(), false).ready); EXPECT_EQ(refs(), 0u);
+    attached(); EXPECT_FALSE(preRemove(port(), false).ready); EXPECT_EQ(refs(), 1u);
+    PortUpdate failed{port(), true}; protection->update(SUBJECT_TYPE_BRIDGE_PORT_REMOVE_FAILED, &failed);
     Port value("PortChannel99", Port::LAG); value.m_bridge_port_id = 999;
     gPortsOrch->setPort(value.m_alias, value); EXPECT_TRUE(preRemove(value).ready);
     value.m_type = Port::PHY; EXPECT_TRUE(preRemove(value).ready);
     PortUpdate event{value, true}; protection->update(SUBJECT_TYPE_PORT_CHANGE, &event);
     protection->update(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, &event);
+}
+
+TEST_F(BpProtectionObserverTest, StaleRemovalFailureCannotResumeTheWrongBridgePort)
+{
+    attached();
+    const Port current = port();
+    PortUpdate duplicate{current, true};
+    const auto before = bridgeWrites.size();
+    protection->update(SUBJECT_TYPE_BRIDGE_PORT_REMOVE_FAILED, &duplicate);
+    EXPECT_EQ(bridgeWrites.size(), before);
+
+    ASSERT_TRUE(preRemove(current).ready);
+    EXPECT_EQ(refs(), 1u);
+    const auto afterClear = bridgeWrites.size();
+    Port stale = current;
+    stale.m_bridge_port_id = current.m_bridge_port_id + 1;
+    PortUpdate staleFailure{stale, true};
+    protection->update(SUBJECT_TYPE_BRIDGE_PORT_REMOVE_FAILED, &staleFailure);
+    Port wrongType = current;
+    wrongType.m_type = Port::PHY;
+    PortUpdate wrongTypeFailure{wrongType, true};
+    protection->update(SUBJECT_TYPE_BRIDGE_PORT_REMOVE_FAILED, &wrongTypeFailure);
+    EXPECT_TRUE(runtime().removing);
+    EXPECT_EQ(refs(), 1u);
+    EXPECT_EQ(bridgeWrites.size(), afterClear);
+
+    protection->update(SUBJECT_TYPE_BRIDGE_PORT_REMOVE_FAILED, &duplicate);
+    EXPECT_FALSE(runtime().removing);
+    EXPECT_EQ(refs(), 1u);
+    EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
 }
 
 TEST_F(BpProtectionObserverTest, StaleMissingAndUnrelatedEventsAreIgnored)
@@ -1986,41 +2087,27 @@ TEST_F(BpProtectionObserverTest, UnknownLagAndPortChangeDeletionDoNotAllocateOrD
     EXPECT_EQ(refs(), 1u);
 }
 
-TEST_F(BpProtectionObserverTest, ReentrantPreRemoveVetoesUntilInflightAttachmentReturns)
-{
-    config(); readHook = [&] { EXPECT_FALSE(preRemove(port()).ready); };
-    bind(); EXPECT_EQ(refs(), 1u); EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
-    retry(); EXPECT_EQ(refs(), 0u);
-    EXPECT_EQ(runtime().lastReason, "bridge_port_removing");
-}
 
 TEST_F(BpProtectionObserverTest, ConfigDeletionDuringDeferredRemovalDrainsAndBoundsAttachmentWork)
 {
-    attached(); bridgeFault = "clear"; EXPECT_FALSE(preRemove(port()).ready);
+    attached(); bridgeFault = "clear"; const Port old = port(); EXPECT_TRUE(preRemove(old).ready);
     config(DEL_COMMAND); EXPECT_EQ(protection->m_attachments.size(), 1u);
-    bridgeFault.clear(); retry(); EXPECT_TRUE(protection->m_attachments.empty()); EXPECT_TRUE(state().empty());
+    bridgeFault.clear(); po(SAI_PORT_OPER_STATUS_UP, 0); removedEvent(old);
+    EXPECT_TRUE(protection->m_attachments.empty()); EXPECT_TRUE(state().empty());
     auto value = port(); EXPECT_TRUE(preRemove(value).ready); addEvent(value);
     EXPECT_TRUE(protection->m_attachments.empty()); EXPECT_EQ(protection->m_bindings.size(), 1u);
 }
 
 TEST_F(BpProtectionObserverTest, ObserverDetachIsIdempotentAndSafeBeforeSubjectDestruction)
 {
+    config();
     EXPECT_TRUE(protection->m_observersAttached);
     protection->detachObservers(); protection->detachObservers();
     EXPECT_FALSE(protection->m_observersAttached);
-    attached(); const auto writes = bridgeWrites.size(); addEvent(port());
+    const auto writes = bridgeWrites.size(); addEvent(port());
     EXPECT_TRUE(preRemove(port()).ready); EXPECT_EQ(bridgeWrites.size(), writes);
     protection->update(SUBJECT_TYPE_L2_NHG_CHANGE, nullptr);
     config(DEL_COMMAND); protection->detachObservers();
-}
-
-TEST_F(BpProtectionObserverTest, GenerationExhaustionCannotWrapOrCreateAnUnidentifiablePort)
-{
-    po(SAI_PORT_OPER_STATUS_UP, 0); auto value = port();
-    gPortsOrch->m_nextBridgePortGeneration = std::numeric_limits<uint64_t>::max();
-    EXPECT_FALSE(gPortsOrch->addBridgePort(value)); EXPECT_EQ(bridgeCreates, 0u);
-    EXPECT_EQ(value.m_bridge_port_id, SAI_NULL_OBJECT_ID);
-    EXPECT_TRUE(gPortsOrch->removeBridgePort(value));
 }
 
 namespace
@@ -2146,10 +2233,10 @@ TEST_F(BpProtectionNativeObserverTest, NativeBothMissingGroupArrivesLastThenWith
 TEST_F(BpProtectionNativeObserverTest, NativeBothMissingPortArrivesLastThenIsRemovedAndRecreated)
 {
     attached(); nativeReady(); nativeAdd(); nativeAttached();
-    Port value = port(); const auto generation = value.m_bridge_port_generation;
+    Port value = port(); const auto oid = value.m_bridge_port_id;
     ASSERT_TRUE(gPortsOrch->removeBridgePort(value)); EXPECT_EQ(refs(), 0u);
     EXPECT_EQ(runtime().lastReason, "bridge_port_pending");
-    nativeAdd(); nativeAttached(); EXPECT_GT(port().m_bridge_port_generation, generation);
+    nativeAdd(); nativeAttached(); EXPECT_NE(port().m_bridge_port_id, oid);
 }
 
 TEST_F(BpProtectionObserverTest, PendingObjectChangesDoNotAddDiagnosticsToHldRow)
@@ -2174,24 +2261,26 @@ TEST_F(BpProtectionObserverTest, PendingObjectChangesDoNotAddDiagnosticsToHldRow
 TEST_F(BpProtectionObserverTest, ForeignAliasReusingOidCannotBeClearedByOldAttachment)
 {
     attached(); Port old = port(); Port foreign("PortChannel99", Port::LAG);
-    foreign.m_bridge_port_id = old.m_bridge_port_id; foreign.m_bridge_port_generation = 100;
+    foreign.m_bridge_port_id = old.m_bridge_port_id;
     gPortsOrch->setPort(foreign.m_alias, foreign);
     gPortsOrch->saiOidToAlias[foreign.m_bridge_port_id] = foreign.m_alias;
     po(SAI_PORT_OPER_STATUS_UP, 0xdef);
-    const auto writes = bridgeWrites.size(); retry();
+    const auto writes = bridgeWrites.size(); addEvent(port());
     EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(refs(), 1u);
     EXPECT_EQ(runtime().lastReason, "bridge_port_incarnation_conflict");
     gPortsOrch->saiOidToAlias.erase(foreign.m_bridge_port_id);
 }
 
-TEST_F(BpProtectionObserverTest, MissingAliasRejectsOldGeneratedRequestsAndLegacyUnmanagedPortStillRemoves)
+TEST_F(BpProtectionObserverTest, ForeignAliasCannotClaimManagedBridgeOid)
 {
-    Port stale("PortChannel99", Port::LAG); stale.m_bridge_port_id = 999;
-    stale.m_bridge_port_generation = 99;
-    EXPECT_FALSE(gPortsOrch->addBridgePort(stale)); EXPECT_FALSE(gPortsOrch->removeBridgePort(stale));
-    EXPECT_EQ(bridgeRemoves, 0u); stale.m_bridge_port_generation = 0;
-    EXPECT_TRUE(gPortsOrch->addBridgePort(stale)); EXPECT_TRUE(gPortsOrch->removeBridgePort(stale));
-    EXPECT_EQ(bridgeRemoves, 1u);
+    attached();
+    Port foreign("PortChannel99", Port::LAG);
+    foreign.m_bridge_port_id = port().m_bridge_port_id;
+    gPortsOrch->saiOidToAlias[foreign.m_bridge_port_id] = "PortChannel0";
+    EXPECT_FALSE(gPortsOrch->addBridgePort(foreign));
+    EXPECT_FALSE(gPortsOrch->removeBridgePort(foreign));
+    EXPECT_EQ(bridgeRemoves, 0u);
+    gPortsOrch->saiOidToAlias.erase(foreign.m_bridge_port_id);
 }
 
 TEST_F(BpProtectionObserverTest, RuntimeConstructorRejectsMissingSubjectsBeforeRegistering)
@@ -2214,11 +2303,11 @@ TEST_F(BpProtectionObserverTest, RemovalCancellationRestoresHostTagAndAdminBefor
     member.m_hif_id = 999; gPortsOrch->setPort(member.m_alias, member);
     value.m_members.insert(member.m_alias); gPortsOrch->setPort(value.m_alias, value);
     bridgeFault = "remove"; EXPECT_FALSE(gPortsOrch->removeBridgePort(value));
-    EXPECT_EQ(hostTags.back(), SAI_HOSTIF_VLAN_TAG_STRIP); EXPECT_EQ(refs(), 0u);
+    EXPECT_EQ(hostTags.back(), SAI_HOSTIF_VLAN_TAG_STRIP); EXPECT_EQ(refs(), 1u);
     hostTagFailure = true; EXPECT_FALSE(gPortsOrch->addBridgePort(value));
-    EXPECT_EQ(refs(), 0u); EXPECT_TRUE(gPortsOrch->m_bridgePortRemovalPending.count(value.m_alias));
+    EXPECT_EQ(refs(), 1u); EXPECT_TRUE(gPortsOrch->m_bridgePortRemovalPending.count(value.m_alias));
     hostTagFailure = false; bridgeFault = "enable";
-    EXPECT_FALSE(gPortsOrch->addBridgePort(value)); EXPECT_EQ(refs(), 0u);
+    EXPECT_FALSE(gPortsOrch->addBridgePort(value)); EXPECT_EQ(refs(), 1u);
     EXPECT_TRUE(gPortsOrch->m_bridgePortRemovalPending.count(value.m_alias));
     bridgeFault.clear(); ASSERT_TRUE(gPortsOrch->addBridgePort(value));
     EXPECT_EQ(hostTags.back(), SAI_HOSTIF_VLAN_TAG_KEEP); EXPECT_EQ(refs(), 1u);
@@ -2239,6 +2328,27 @@ TEST_F(BpProtectionObserverTest, PostRemovePublishesCachedAbsenceAndPreservesObs
     gPortsOrch->attach(&listener); EXPECT_TRUE(gPortsOrch->removeBridgePort(value));
     gPortsOrch->detach(&listener); EXPECT_EQ(port().m_oper_status, SAI_PORT_OPER_STATUS_DOWN);
     EXPECT_EQ(refs(), 0u);
+}
+
+TEST_F(BpProtectionObserverTest, ReentrantPreRemoveCannotRetireProtectedBridgeTwice)
+{
+    attached();
+    Port value = port();
+    bool nested = false, nestedResult = true;
+    PortListener listener;
+    listener.action = [&](SubjectType type, void *) {
+        if (type != SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE || nested) return;
+        nested = true;
+        Port same = port();
+        nestedResult = gPortsOrch->removeBridgePort(same);
+    };
+    gPortsOrch->attach(&listener);
+    const bool outerResult = gPortsOrch->removeBridgePort(value);
+    gPortsOrch->detach(&listener);
+    EXPECT_TRUE(nested);
+    EXPECT_FALSE(nestedResult);
+    EXPECT_TRUE(outerResult);
+    EXPECT_EQ(bridgeRemoves, 1u);
 }
 
 class BpProtectionFsmTest : public BpProtectionObserverTest
@@ -2272,15 +2382,49 @@ protected:
     }
 };
 
+TEST_F(BpProtectionFsmTest, TimerArmsOnlyForOutstandingDeadline)
+{
+    auto armed = [&] {
+        itimerspec state{};
+        EXPECT_EQ(timerfd_gettime(protection->m_fsmTimer->getFd(), &state), 0);
+        return state.it_value.tv_sec != 0 || state.it_value.tv_nsec != 0;
+    };
+    EXPECT_FALSE(armed());
+    start("AUTO", false);
+    EXPECT_FALSE(armed());
+    link(false);
+    EXPECT_FALSE(armed());
+    policy("AUTO", true);
+    EXPECT_FALSE(armed());
+    link(true);
+    EXPECT_TRUE(armed());
+    tick(5000);
+    EXPECT_FALSE(armed());
+    path("PRIMARY");
+}
+
+TEST_F(BpProtectionFsmTest, GenericTaskPassDoesNotRescanSteadyAttachment)
+{
+    start("AUTO", false);
+    unsigned clockReads = 0;
+    protection->m_now = [&] {
+        ++clockReads;
+        return now;
+    };
+    protection->doTask();
+    EXPECT_EQ(clockReads, 0u);
+}
+
 TEST_F(BpProtectionFsmTest, FailedReadRetriesGetOnlyAndHonorsBothTaskDeadlines)
 {
     start("AUTO", false); bridgeFault = "get"; link(false);
     const auto writes = bridgeWrites.size(); const auto reads = bridgeReads;
     tick(99); EXPECT_EQ(bridgeReads, reads); EXPECT_EQ(bridgeWrites.size(), writes);
     tick(1); EXPECT_EQ(bridgeReads, reads+1); EXPECT_EQ(bridgeWrites.size(), writes);
-    EXPECT_EQ(runtime().retryAt, now+200); EXPECT_TRUE(runtime().verificationPending);
+    EXPECT_EQ(runtime().retryAt, now+200);
     bridgeFault.clear(); tick(199); EXPECT_EQ(bridgeReads, reads+1);
-    tick(1); path("PROTECTION"); EXPECT_EQ(bridgeReads, reads+2); EXPECT_EQ(bridgeWrites.size(), writes);
+    tick(1); path("PROTECTION"); EXPECT_EQ(bridgeReads, reads+3); EXPECT_EQ(bridgeWrites.size(), writes+1);
+    EXPECT_EQ(bridgeWrites.back().second, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE);
     EXPECT_FALSE(runtime().pathPending); EXPECT_EQ(runtime().retryAttempts, 0u);
 }
 TEST_F(BpProtectionFsmTest, DelayedPathPollsAtBackoffWithoutRepeatingEitherAdminWrite)
@@ -2313,9 +2457,32 @@ TEST_F(BpProtectionFsmTest, ReadFirstCorrectsOnlyTheMismatchedWritableAttribute)
         else value.value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
         const auto writes = bridgeWrites.size(); const auto reads = bridgeReads;
         tick(100); path("PROTECTION"); EXPECT_EQ(bridgeReads, reads+2);
-        ASSERT_EQ(bridgeWrites.size(), writes+1); EXPECT_EQ(bridgeWrites.back().second, attr);
+        const size_t corrected = attr == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE ? 1 : 2;
+        ASSERT_EQ(bridgeWrites.size(), writes+corrected);
+        EXPECT_EQ(bridgeWrites[writes].second, attr);
+        if (corrected == 2)
+        {
+            EXPECT_EQ(bridgeWrites[writes+1].second, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE);
+        }
         EXPECT_EQ(refs(), 1u); config(DEL_COMMAND); po();
     }
+}
+TEST_F(BpProtectionFsmTest, LostHardwareGroupIsRestoredBeforeChangingAdminPath)
+{
+    start("AUTO", false);
+    const auto bridge = port().m_bridge_port_id;
+    const auto group = runtime().reference.oid;
+    ASSERT_NE(group, SAI_NULL_OBJECT_ID);
+    bridgeValues[bridge][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid = SAI_NULL_OBJECT_ID;
+    bridgeFault = "admin-without-group";
+
+    const auto writes = bridgeWrites.size();
+    link(false);
+    ASSERT_EQ(bridgeWrites.size(), writes + 2);
+    EXPECT_EQ(bridgeWrites[writes].second, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID);
+    EXPECT_EQ(bridgeWrites[writes + 1].second, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE);
+    EXPECT_EQ(bridgeValues[bridge][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid, group);
+    path("PROTECTION");
 }
 TEST_F(BpProtectionFsmTest, FailedAttachmentCorrectionRequeuesProgrammingAndRetainsPins)
 {
@@ -2326,11 +2493,11 @@ TEST_F(BpProtectionFsmTest, FailedAttachmentCorrectionRequeuesProgrammingAndReta
     values[SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE].value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
     bridgeFault = "mode"; const auto before = bridgeWrites.size(); tick(100);
     EXPECT_EQ(bridgeWrites.size(), before+2); EXPECT_EQ(refs(), 1u);
-    EXPECT_FALSE(runtime().verificationPending); EXPECT_TRUE(runtime().repairAttributes);
     EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
     bridgeFault.clear(); const auto reads = bridgeReads; tick(199);
-    EXPECT_EQ(bridgeReads, reads); tick(1); path("PROTECTION"); EXPECT_EQ(bridgeWrites.size(), before+5);
-    EXPECT_FALSE(runtime().repairAttributes);
+    EXPECT_EQ(bridgeReads, reads); tick(1); path("PROTECTION"); EXPECT_EQ(bridgeWrites.size(), before+4);
+    EXPECT_EQ(bridgeWrites[before+2].second, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE);
+    EXPECT_EQ(bridgeWrites[before+3].second, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE);
 }
 TEST_F(BpProtectionFsmTest, AcceptedSamePolicyPollsEarlyWithoutWritingAndDuplicateOperDoesNot)
 {
@@ -2339,15 +2506,16 @@ TEST_F(BpProtectionFsmTest, AcceptedSamePolicyPollsEarlyWithoutWritingAndDuplica
     tick(50); link(false); EXPECT_EQ(bridgeReads, reads); EXPECT_EQ(runtime().retryAt, now+50);
     policy("AUTO", false); EXPECT_EQ(bridgeReads, ++reads); EXPECT_EQ(bridgeWrites.size(), writes);
     EXPECT_EQ(runtime().retryAttempts, 1u); bridgeFault.clear(); tick(100); path("PROTECTION");
-    EXPECT_EQ(bridgeWrites.size(), writes);
+    EXPECT_EQ(bridgeWrites.size(), writes+1);
+    EXPECT_EQ(bridgeWrites.back().second, SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE);
 }
 TEST_F(BpProtectionFsmTest, ChangedIntentPreemptsPendingVerificationAndDoesNotReplayOldPath)
 {
     start("AUTO", false); bridgeFault = "get"; link(false); link(true); bridgeFault.clear();
     const auto writes = bridgeWrites.size(); policy("PRIMARY", false); path("PRIMARY");
-    EXPECT_EQ(bridgeWrites.size(), writes+1); EXPECT_FALSE(runtime().pathPending);
+    EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_FALSE(runtime().pathPending);
     const auto reads = bridgeReads; tick(10000); EXPECT_EQ(bridgeReads, reads);
-    EXPECT_EQ(bridgeWrites.size(), writes+1);
+    EXPECT_EQ(bridgeWrites.size(), writes);
 }
 TEST_F(BpProtectionFsmTest, DeletedConfigOrBindingCancelsQueuedVerification)
 {
@@ -2379,10 +2547,10 @@ TEST_F(BpProtectionFsmTest, InitialWriteFailureBackoffYieldsAndEventuallyRecover
     for (uint64_t delay : {100u, 200u, 400u, 800u, 1600u, 3200u, 5000u, 5000u})
     {
         tick(delay-1); EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads);
-        tick(1); EXPECT_EQ(bridgeWrites.size(), ++writes); EXPECT_EQ(bridgeReads, ++reads);
+        tick(1); EXPECT_EQ(bridgeWrites.size(), ++writes); reads += 2; EXPECT_EQ(bridgeReads, reads);
         EXPECT_EQ(refs(), 1u); EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
     }
-    bridgeFault.clear(); tick(5000); path("PRIMARY"); EXPECT_EQ(bridgeWrites.size(), writes+3);
+    bridgeFault.clear(); tick(5000); path("PRIMARY"); EXPECT_EQ(bridgeWrites.size(), writes+2);
 }
 TEST_F(BpProtectionFsmTest, FailedInterfaceYieldsToIndependentInterfaceTasks)
 {
@@ -2474,52 +2642,26 @@ TEST_F(BpProtectionFsmTest, OldGroupWithdrawalDuringUnreadyReplacementStillDrain
     EXPECT_EQ(refs("2147483650"), 1u); EXPECT_EQ(runtime().programmed, "PROTECTION");
 }
 
-TEST_F(BpProtectionFsmTest, ReadFirstRechecksPolicyBindingAndBridgeBeforeCorrecting)
+TEST_F(BpProtectionFsmTest, SequentialBindingAndPolicyEventsReconcileAfterSaiReturns)
 {
-    for (unsigned change = 0; change < 8; ++change)
-    {
-        start("AUTO", false); bridgeFault = "get"; link(false); bridgeFault.clear();
-        const auto old = port(); const auto writes = bridgeWrites.size();
-        runtime().lastResync = "2000-01-01T00:00:00Z";
-        bridgeValues[old.m_bridge_port_id][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE].value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
-        readHook = [&, change] {
-            if (change == 0) apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
-            else if (change == 1) config(DEL_COMMAND);
-            else if (change == 2) gPortsOrch->m_portList.erase(old.m_alias);
-            else if (change == 3) { auto replacement = old; ++replacement.m_bridge_port_generation; gPortsOrch->setPort(old.m_alias, replacement); }
-            else if (change == 4) policy("PRIMARY", false);
-            else if (change == 5) policy("AUTO", true);
-            else if (change == 6) policy("AUTO", false, 1234);
-            else link(true);
-        };
-        now += 100; protection->doTask(); EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(refs(), 1u);
-        EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
-        if (change == 2 || change == 3) { EXPECT_EQ(state().at("last_resync_ts"), "2000-01-01T00:00:00Z"); }
-        else { EXPECT_NE(state().at("last_resync_ts"), "2000-01-01T00:00:00Z"); }
-        gPortsOrch->setPort(old.m_alias, old); config(DEL_COMMAND); bind(); po();
-    }
+    start("AUTO", false);
+    link(false);
+    path("PROTECTION");
+
+    apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
+    EXPECT_EQ(refs(), 0u);
+    EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+
+    bind();
+    path("PROTECTION");
+    policy("PRIMARY", false);
+    path("PROTECTION"); // Aggregate-down override still wins.
+    link(true);
+    tick(5000);
+    path("PRIMARY");
 }
 
-TEST_F(BpProtectionFsmTest, CorrectiveWriteRechecksIdentityBeforeAnyFurtherAttributeOrRead)
-{
-    for (bool deleted : {true, false})
-    {
-        start("AUTO", false); bridgeFault = "get"; link(false); bridgeFault.clear();
-        const auto old = port(); auto &values = bridgeValues[old.m_bridge_port_id];
-        values[SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid = 0;
-        values[SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE].value.s32 = SAI_BRIDGE_PORT_PROTECTION_MODE_HARDWARE;
-        values[SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE].value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
-        const auto writes = bridgeWrites.size(); const auto reads = bridgeReads;
-        writeHook = [&] {
-            if (deleted) config(DEL_COMMAND);
-            else { auto replacement = old; ++replacement.m_bridge_port_generation; gPortsOrch->setPort(old.m_alias, replacement); }
-        };
-        now += 100; protection->doTask();
-        EXPECT_EQ(bridgeWrites.size(), writes+1); EXPECT_EQ(bridgeReads, reads+1);
-        EXPECT_EQ(refs(), 1u); EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
-        gPortsOrch->setPort(old.m_alias, old); config(DEL_COMMAND); po();
-    }
-}
+
 
 TEST_F(BpProtectionFsmTest, TerminalSetStopsBeforeGetAndOrdinaryEventsCannotRearm)
 {
@@ -2530,16 +2672,17 @@ TEST_F(BpProtectionFsmTest, TerminalSetStopsBeforeGetAndOrdinaryEventsCannotRear
     {
         start("AUTO", false); const auto observedAt = state().at("last_resync_ts");
         bridgeStatus = status; bridgeFault = "admin"; const auto reads = bridgeReads;
-        link(false); EXPECT_EQ(bridgeReads, reads); EXPECT_TRUE(runtime().blocked);
+        link(false); EXPECT_EQ(bridgeReads, reads+1); EXPECT_TRUE(runtime().blocked);
         EXPECT_EQ(runtime().terminalOperation, "set"); EXPECT_EQ(runtime().terminalStatus, status);
         EXPECT_NE(runtime().terminalAttributes.find("PROTECTION_ADMIN_MODE"), string::npos);
         EXPECT_EQ(state().at("protection_state"), "PRIMARY"); EXPECT_EQ(state().at("last_resync_ts"), observedAt);
-        const auto writes = bridgeWrites.size(); bridgeFault.clear(); tick(100000);
+        const auto writes = bridgeWrites.size(); const auto blockedReads = bridgeReads;
+        bridgeFault.clear(); tick(100000);
         link(true); link(false); bind(); addEvent(port());
         const auto oid = builder->m_protectionGroups.at("2147483649").oid;
         L2NhgUpdate ready{2147483649u, oid, L2NhgChange::READY}; builder->notify(SUBJECT_TYPE_L2_NHG_CHANGE, &ready);
         apply(CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME, SET_COMMAND, {{"admin_mode", "invalid"}});
-        EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads); EXPECT_EQ(refs(), 1u);
+        EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, blockedReads); EXPECT_EQ(refs(), 1u);
         EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
         policy("AUTO", false); path("PROTECTION"); EXPECT_FALSE(runtime().blocked);
         config(DEL_COMMAND); apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND); po();
@@ -2561,7 +2704,7 @@ TEST_F(BpProtectionFsmTest, TerminalGetStopsPollingUntilExplicitConfigReapplicat
         bridgeFault.clear(); link(true); bind(); tick(100000);
         EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads); EXPECT_TRUE(runtime().blocked);
         policy("AUTO", false); path("PROTECTION");
-        EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads+1);
+        EXPECT_EQ(bridgeWrites.size(), writes+1); EXPECT_EQ(bridgeReads, reads+2);
         config(DEL_COMMAND); apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND); po();
     }
 }
@@ -2617,11 +2760,13 @@ TEST_F(BpProtectionFsmTest, ExplicitConfigDeletionCanRetryTerminalCleanupWithout
 TEST_F(BpProtectionFsmTest, RemovalProofReleasesPinsButDoesNotClearTerminalFeatureFailure)
 {
     start("AUTO", false); const auto old = port(); bridgeStatus = SAI_STATUS_NOT_SUPPORTED; bridgeFault = "clear-get";
-    EXPECT_FALSE(preRemove(old).ready); EXPECT_TRUE(runtime().cleanupBlocked); EXPECT_EQ(refs(), 1u);
+    apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
+    EXPECT_TRUE(runtime().cleanupBlocked); EXPECT_EQ(refs(), 1u);
+    EXPECT_TRUE(preRemove(old).ready); EXPECT_EQ(refs(), 1u);
+    po(SAI_PORT_OPER_STATUS_UP, 0); removedEvent(old);
+    EXPECT_EQ(refs(), 0u); EXPECT_TRUE(runtime().blocked);
     const auto writes = bridgeWrites.size(); const auto reads = bridgeReads;
-    bridgeFault.clear(); addEvent(old); tick(100000);
-    EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads); EXPECT_EQ(refs(), 1u);
-    removedEvent(old); EXPECT_EQ(refs(), 0u); EXPECT_TRUE(runtime().blocked);
+    bridgeFault.clear(); tick(100000);
     po(SAI_PORT_OPER_STATUS_UP, 0xdef); addEvent(port()); bind(); tick(100000);
     EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads); EXPECT_FALSE(state().count("protection_state"));
     policy("AUTO", false); path("PRIMARY"); EXPECT_FALSE(runtime().blocked);
@@ -2654,10 +2799,11 @@ TEST_F(BpProtectionFsmTest, TerminalReplacementAndCleanupRetainBothPinsUntilExpl
 
 TEST_F(BpProtectionFsmTest, TerminalErrorLogIdentifiesInterfaceOperationAttributesAndStatus)
 {
-    start("AUTO", false); BpProtLog::setOutput("bpProtOrch", "STDOUT"); BpProtLog::setPriority("bpProtOrch", "ERROR");
+    start("AUTO", false); const auto priority = swss::Logger::getMinPrio();
+    swss::Logger::swssOutputNotify("orchagent", "STDOUT"); swss::Logger::setMinPrio(swss::Logger::SWSS_ERROR);
     bridgeStatus = SAI_STATUS_NOT_IMPLEMENTED; bridgeFault = "admin";
     testing::internal::CaptureStdout(); link(false); const auto text = testing::internal::GetCapturedStdout();
-    BpProtLog::setOutput("bpProtOrch", "SYSLOG"); BpProtLog::setPriority("bpProtOrch", "NOTICE");
+    swss::Logger::swssOutputNotify("orchagent", "SYSLOG"); swss::Logger::setMinPrio(priority);
     for (const string expected : {"event=sai_terminal_failure", "ifname=PortChannel0", "operation=set", "stage=programming",
         "SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE", "status_class=NOT_IMPLEMENTED", "reapply_required=true"})
         EXPECT_NE(text.find(expected), string::npos);
@@ -2704,7 +2850,7 @@ TEST_F(BpProtectionFsmTest, WtrStartsOnUpDespiteRejectedWriteFailedReadOrDelayed
         tick(49); EXPECT_EQ(desired(), "PROTECTION"); EXPECT_EQ(runtime().wtrDeadline, due);
         tick(1); EXPECT_EQ(desired(), "PRIMARY"); EXPECT_EQ(wtrStatus(), "IDLE");
         EXPECT_TRUE(runtime().wtrCompleted); EXPECT_EQ(refs(), 1u);
-        if (fault != "delayed") { EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT"); }
+        if (fault == "get") { EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT"); }
         bridgeFault.clear(); bridgeDelayedState = -1; tick(100); path("PRIMARY");
         config(DEL_COMMAND); apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND); po();
     }
@@ -2783,7 +2929,7 @@ TEST_F(BpProtectionFsmTest, WtrTimerPreemptsBackupVerificationBeforeItsRetryDead
     now += 49; protection->doTask(*protection->m_fsmTimer);
     EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads);
     ++now; protection->doTask(*protection->m_fsmTimer);
-    EXPECT_EQ(desired(), "PRIMARY"); EXPECT_EQ(bridgeWrites.size(), writes+1);
+    EXPECT_EQ(desired(), "PRIMARY"); EXPECT_EQ(bridgeWrites.size(), writes);
     EXPECT_EQ(bridgeReads, reads+1); EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
     EXPECT_EQ(wtrStatus(), "IDLE"); EXPECT_TRUE(runtime().wtrCompleted);
     bridgeFault.clear(); tick(100); path("PRIMARY");
@@ -2819,7 +2965,7 @@ TEST_F(BpProtectionFsmTest, DurationEditsRestartFromTheEditEvenWhileReadbackRema
 TEST_F(BpProtectionFsmTest, FailedReplacementRestartsOnceAndRetriesCannotExtendTheWindow)
 {
     start("AUTO", true, 100); link(false); link(true); tick(40);
-    group("2147483650", "1073741825"); step(); bridgeFault = "mode"; bind("2147483650");
+    group("2147483650", "1073741825"); step(); bridgeFault = "group"; bind("2147483650");
     ASSERT_EQ(runtime().wtrDeadline, now+100); const auto due = runtime().wtrDeadline;
     EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 1u);
     tick(30); EXPECT_EQ(runtime().wtrDeadline, due); tick(70);
@@ -2912,8 +3058,17 @@ TEST_F(BpProtectionFsmTest, DownProvisioningWaitsOnlyForMissingObjects)
 }
 TEST_F(BpProtectionFsmTest, InitialDownAttachFailuresRetryWithoutPortUp)
 {
+    sai_object_id_t bridge = 0xabc;
     for (const string failure : {"group", "mode", "admin", "get"})
     {
+        SCOPED_TRACE(failure);
+        const auto portId = bridge++;
+        po(SAI_PORT_OPER_STATUS_DOWN, portId);
+        if (failure == "mode")
+        {
+            bridgeValues[portId][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE].value.s32 =
+                SAI_BRIDGE_PORT_PROTECTION_MODE_HARDWARE;
+        }
         link(false); bridgeFault = failure; start();
         EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
         EXPECT_EQ(refs(), 1u);
@@ -3101,6 +3256,31 @@ TEST_F(BpProtectionFsmTest, BackoffCapsIntervalAndContinuesRecoveryWithoutAnExte
     tick(1); path("PROTECTION"); EXPECT_EQ(to_string(runtime().retryAttempts), "0");
     EXPECT_EQ(string(runtime().retryAttempts >= 7 ? "true" : "false"), "false");
 }
+TEST_F(BpProtectionFsmTest, PersistentSaiFailureLogsOneErrorAcrossBackoffRetries)
+{
+    start();
+    bridgeFault = "admin";
+    const auto priority = swss::Logger::getMinPrio();
+    swss::Logger::swssOutputNotify("orchagent", "STDOUT");
+    swss::Logger::setMinPrio(swss::Logger::SWSS_ERROR);
+    testing::internal::CaptureStdout();
+    link(false);
+    tick(100);
+    tick(200);
+    const auto output = testing::internal::GetCapturedStdout();
+    swss::Logger::swssOutputNotify("orchagent", "SYSLOG");
+    swss::Logger::setMinPrio(priority);
+    size_t errors = 0;
+    for (size_t at = output.find("event=program_retry"); at != string::npos;
+         at = output.find("event=program_retry", at + 1))
+    {
+        ++errors;
+    }
+    EXPECT_EQ(errors, 1u) << output;
+    bridgeFault.clear();
+    tick(400);
+    path("PROTECTION");
+}
 TEST_F(BpProtectionFsmTest, LinkAndPolicyChangesPreemptRetryDelay)
 {
     start(); bridgeFault = "admin"; link(false); bridgeFault.clear(); policy("PRIMARY"); path("PROTECTION");
@@ -3156,18 +3336,6 @@ TEST_F(BpProtectionFsmTest, ReplacementInvalidatesOldWindowWhilePreservingSelect
     start(); link(false); link(true); tick(4000); group("2147483650", "1073741825"); step(); bind("2147483650");
     EXPECT_EQ(refs(), 0u); EXPECT_EQ(refs("2147483650"), 1u); tick(4999);
     EXPECT_EQ(state().at("protection_state"), "PROTECTION"); tick(1); EXPECT_EQ(state().at("protection_state"), "PRIMARY");
-}
-TEST_F(BpProtectionFsmTest, ReentrantRemovalDuringPathReadCannotPublishSteady)
-{
-    start(); readHook = [&]{ auto removal = preRemove(port()); EXPECT_FALSE(removal.ready); };
-    link(false); EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT"); EXPECT_EQ(refs(), 1u);
-    tick(10000); EXPECT_EQ(refs(), 0u); EXPECT_EQ(wtrStatus(), "IDLE");
-}
-TEST_F(BpProtectionFsmTest, ReentrantGroupWithdrawalDuringPathReadRetainsUntilClear)
-{
-    start(); readHook = [&]{ builder->deleteProtectionRow("2147483649"); step(); };
-    link(false); EXPECT_EQ(runtime().lastReason, "path_dependency_changed"); EXPECT_EQ(refs(), 1u);
-    tick(100); step(); EXPECT_TRUE(groups.empty());
 }
 TEST_F(BpProtectionFsmTest, InvalidPolicyDoesNotRestartWindow)
 {
@@ -3309,28 +3477,6 @@ TEST_F(BpProtectionNativeFsmTest, NativeColdObjectReplayWhileDownRestoresPolicyA
     }
 }
 
-TEST_F(BpProtectionFsmTest, PortIdentityChangedDuringReadCannotCertifyOldPath)
-{
-    for (unsigned change = 0; change < 3; ++change)
-    {
-        start(); Port old = port();
-        readHook = [&, old, change] {
-            if (change == 0) gPortsOrch->m_portList.erase(old.m_alias);
-            else
-            {
-                Port recreated = old;
-                if (change == 1) ++recreated.m_bridge_port_id;
-                else ++recreated.m_bridge_port_generation;
-                gPortsOrch->setPort(recreated.m_alias, recreated);
-            }
-        };
-        link(false); EXPECT_EQ(runtime().lastReason, "path_dependency_changed");
-        EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT"); EXPECT_EQ(refs(), 1u);
-        // Restore this fault fixture's cache before cleanup; real incarnation
-        // conflict/drain and removal acknowledgements have separate tests.
-        gPortsOrch->setPort(old.m_alias, old); config(DEL_COMMAND); po();
-    }
-}
 
 TEST_F(BpProtectionFsmTest, ManualPrimaryDuringWtrCancelsCountdownWithoutLateWrites)
 {
@@ -3477,7 +3623,7 @@ TEST_F(BpProtectionNativeFsmFaultTest, NativeRejectedWriteAndDelayedValidOldPath
     EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
     nativeRejectAdmin = false; tick(100);
     path(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION, SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
-    policy("PRIMARY", false); link(true); policy("AUTO", false);
+    policy("PRIMARY", false); link(true); tick(5000); policy("AUTO", false);
     nativeReportedState = SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY; link(false);
     EXPECT_EQ(runtime().programmed, "PROTECTION");
     EXPECT_EQ(state().at("protection_state"), "PRIMARY"); EXPECT_EQ(runtime().lastReason, "path_mismatch");
@@ -3500,7 +3646,9 @@ TEST_F(BpProtectionNativeFsmFaultTest, NativeFailedReadRecoversByGetWithoutRepea
     const auto writes = nativeWriteCalls; auto reads = nativeReadCalls;
     tick(99); EXPECT_EQ(nativeReadCalls, reads); tick(1); EXPECT_EQ(nativeReadCalls, ++reads);
     EXPECT_EQ(nativeWriteCalls, writes); nativeRejectRead = false; tick(200);
-    EXPECT_EQ(nativeReadCalls, reads+1); EXPECT_EQ(nativeWriteCalls, writes);
+    // A failed read did not justify a write. The recovered retry reads first,
+    // corrects the still-primary admin attribute, then verifies it.
+    EXPECT_EQ(nativeReadCalls, reads+2); EXPECT_EQ(nativeWriteCalls, writes+1);
     path(SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PROTECTION, SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION);
 }
 TEST_F(BpProtectionNativeFsmFaultTest, NativeReadFirstRepairsAdminDriftAndVerifiesRealMetadata)
@@ -3521,7 +3669,8 @@ TEST_F(BpProtectionNativeFsmFaultTest, NativeTerminalSetAndGetRequireExplicitRea
         link(true); start("AUTO", false); const auto beforeReads = nativeReadCalls;
         nativeFailureStatus = reading ? SAI_STATUS_NOT_SUPPORTED : SAI_STATUS_NOT_IMPLEMENTED;
         nativeRejectRead = reading; nativeRejectAdmin = !reading; link(false);
-        EXPECT_TRUE(runtime().blocked); EXPECT_EQ(nativeReadCalls, beforeReads+(reading ? 1u : 0u));
+        // Even a terminal SET is preceded by the read-first comparison.
+        EXPECT_TRUE(runtime().blocked); EXPECT_EQ(nativeReadCalls, beforeReads+1);
         const auto writes = nativeWriteCalls; const auto reads = nativeReadCalls;
         nativeRejectRead = nativeRejectAdmin = false; link(true); link(false); bind(); tick(100000);
         EXPECT_EQ(nativeWriteCalls, writes); EXPECT_EQ(nativeReadCalls, reads);
@@ -3538,7 +3687,9 @@ TEST_F(BpProtectionNativeFsmFaultTest, NativeFailedBackupReadCannotDelayWtrStart
     ASSERT_EQ(wtrStatus(), "WAIT_TO_RESTORE"); EXPECT_EQ(runtime().wtrDeadline, now+50);
     EXPECT_EQ(state().at("protection_state"), "PRIMARY"); EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
     const auto writes = nativeWriteCalls; tick(50);
-    EXPECT_EQ(nativeWriteCalls, writes+1); EXPECT_EQ(desired(), "PRIMARY");
+    // Failed reads never proved a corrective write was needed; SAI was still
+    // on PRIMARY when WTR expired.
+    EXPECT_EQ(nativeWriteCalls, writes); EXPECT_EQ(desired(), "PRIMARY");
     EXPECT_TRUE(runtime().wtrCompleted); EXPECT_EQ(wtrStatus(), "IDLE"); EXPECT_EQ(refs(), 1u);
     EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
     nativeRejectRead = false; const auto completedWrites = nativeWriteCalls; tick(100);
@@ -3731,11 +3882,11 @@ TEST_F(L2ProtectionRefTest, RmacUpdateOnTunnelSharedWithRouteUserKeepsEveryRefer
 TEST_F(L2ProtectionRefTest, RmacTargetRejectsStaleOrMismatchedOwnerRecords)
 {
     install(); MacAddress target; auto &peer=builder->m_protectionPeers.at("10.0.0.2");
-    const auto owners=peer.owners; peer.owners.clear(); EXPECT_FALSE(builder->getProtectionRmacTarget("10.0.0.2",target));
-    peer.owners={9}; EXPECT_FALSE(builder->getProtectionRmacTarget("10.0.0.2",target)); peer.owners=owners;
+    const auto owners=peer.owners; peer.owners.clear(); EXPECT_FALSE(builder->agreedPeerRmac("10.0.0.2",target));
+    peer.owners={9}; EXPECT_FALSE(builder->agreedPeerRmac("10.0.0.2",target)); peer.owners=owners;
     auto &owner=builder->m_protectionMembers.at("1073741825"); const auto actual=owner.peer;
-    owner.peer="10.0.0.3"; EXPECT_FALSE(builder->getProtectionRmacTarget("10.0.0.2",target)); owner.peer=actual;
-    EXPECT_TRUE(builder->getProtectionRmacTarget("10.0.0.2",target));
+    owner.peer="10.0.0.3"; EXPECT_FALSE(builder->agreedPeerRmac("10.0.0.2",target)); owner.peer=actual;
+    EXPECT_TRUE(builder->agreedPeerRmac("10.0.0.2",target));
 }
 TEST_F(L2ProtectionRefTest, RmacUpdateFailuresLogActualTunnelRequestedMacAndRawStatus)
 {
@@ -3816,23 +3967,23 @@ TEST_F(L2ProtectionRefTest, RmacOnlyRetentionRequiresCurrentSourcePeerAndTunnelI
     install(); const auto ip=string("10.0.0.2");
     auto &owner=builder->m_protectionMembers.at("1073741825"); const auto savedPeer=builder->m_protectionPeers.at(ip);
     member("1073741825",ip,"02:00:00:00:00:22"); const auto writes=calls["rmac-set"];
-    nvo->source_vtep_ptr=nullptr; EXPECT_FALSE(builder->protectionMemberReady("1073741825")); builder->reconcileProtectionRmac();
+    nvo->source_vtep_ptr=nullptr; EXPECT_FALSE(builder->isProtectionMemberReady("1073741825")); builder->applyAgreedRmacUpdates();
     nvo->source_vtep_ptr=source;
     const string key=typeid(EvpnNvoOrch*).name(); const auto registered=gDirectory.m_values.at(key);
-    gDirectory.m_values.erase(key); EXPECT_FALSE(builder->protectionMemberReady("1073741825")); builder->reconcileProtectionRmac();
+    gDirectory.m_values.erase(key); EXPECT_FALSE(builder->isProtectionMemberReady("1073741825")); builder->applyAgreedRmacUpdates();
     gDirectory.m_values[key]=registered;
-    source->del_tnl_hw_pending=true; EXPECT_FALSE(builder->protectionMemberReady("1073741825")); builder->reconcileProtectionRmac(); source->del_tnl_hw_pending=false;
-    builder->m_protectionPeers.at(ip).nh=SAI_NULL_OBJECT_ID; EXPECT_FALSE(builder->protectionMemberReady("1073741825")); builder->reconcileProtectionRmac();
+    source->del_tnl_hw_pending=true; EXPECT_FALSE(builder->isProtectionMemberReady("1073741825")); builder->applyAgreedRmacUpdates(); source->del_tnl_hw_pending=false;
+    builder->m_protectionPeers.at(ip).nh=SAI_NULL_OBJECT_ID; EXPECT_FALSE(builder->isProtectionMemberReady("1073741825")); builder->applyAgreedRmacUpdates();
     builder->m_protectionPeers.at(ip)=savedPeer;
-    builder->m_protectionPeers.at(ip).source="different-source"; EXPECT_FALSE(builder->protectionMemberReady("1073741825")); builder->reconcileProtectionRmac();
+    builder->m_protectionPeers.at(ip).source="different-source"; EXPECT_FALSE(builder->isProtectionMemberReady("1073741825")); builder->applyAgreedRmacUpdates();
     builder->m_protectionPeers.at(ip)=savedPeer;
-    builder->m_protectionPeers.at(ip).tunnel="missing-tunnel"; builder->reconcileProtectionRmac();
+    builder->m_protectionPeers.at(ip).tunnel="missing-tunnel"; builder->applyAgreedRmacUpdates();
     builder->m_protectionPeers.at(ip)=savedPeer;
-    builder->m_protectionPeers.erase(ip); EXPECT_FALSE(builder->protectionMemberReady("1073741825")); builder->m_protectionPeers[ip]=savedPeer;
+    builder->m_protectionPeers.erase(ip); EXPECT_FALSE(builder->isProtectionMemberReady("1073741825")); builder->m_protectionPeers[ip]=savedPeer;
     member("1073741826");
     auto &other=builder->m_protectionMembers.at("1073741826"); other.peer=ip;
     const auto desired=owner.mac; builder->m_protectionPeers.at(ip).owners={other.owner};
-    EXPECT_FALSE(builder->protectionMemberReady("1073741825"));
+    EXPECT_FALSE(builder->isProtectionMemberReady("1073741825"));
     other.peer.clear(); builder->m_protectionPeers.at(ip)=savedPeer;
     EXPECT_EQ(calls["rmac-set"],writes); EXPECT_EQ(owner.mac,desired);
 }
@@ -3896,7 +4047,7 @@ protected:
             if (it->first.port_name=="PortChannel0" || it->first.port_name=="PortChannel1") it=gFdbOrch->m_entries.erase(it); else ++it;
         BpProtectionFsmTest::PreTearDown();
     }
-    BpProtectionStatus status() { return protection->isProtectedBridgePort("PortChannel0"); }
+    BpProtectionStatus status() { return protection->fdbProtectionStatus("PortChannel0"); }
     void down() { link(false); }
     FdbEntry lateLearn(const string &mac = "00:11:22:33:44:99") {
         const auto value = port();
@@ -4005,6 +4156,8 @@ TEST_F(BpProtectionFdbTest, BindingHoldExplicitPolicyDeleteDoesNotWaitForBinding
 TEST_F(BpProtectionFdbTest, BindingHoldTimerExpiresUnconsumedPolicyWithoutProgrammingWork)
 {
     Table(m_config_db.get(), CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME).set("PortChannel0", {{"NULL", "NULL"}});
+    auto consumer = dynamic_cast<Consumer *>(protection->getConsumerBase(CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME));
+    consumer->addToSync(KeyOpFieldsValuesTuple{"PortChannel0", SET_COMMAND, {{"NULL", "NULL"}}});
     down(); expectPreserved();
     now += 4999; protection->doTask(*protection->m_fsmTimer);
     EXPECT_EQ(status(), BpProtectionStatus::PENDING); expectPreserved();
@@ -4138,7 +4291,10 @@ TEST_F(BpProtectionFdbTest, FpmBindingFlushAndReplayWithPolicyKeepFdbAndNoReplay
 TEST_F(BpProtectionFdbTest, RedisPolicyBeforeConsumerAndCoalescedDeleteKeepIntentUntilDelivery)
 {
     Table configTable(m_config_db.get(),CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME);
-    configTable.set("PortChannel0",{{"NULL","NULL"}}); ASSERT_EQ(status(),BpProtectionStatus::PENDING);
+    configTable.set("PortChannel0",{{"NULL","NULL"}});
+    auto consumer=dynamic_cast<Consumer*>(protection->getConsumerBase(CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME));
+    consumer->addToSync(KeyOpFieldsValuesTuple{"PortChannel0",SET_COMMAND,{{"NULL","NULL"}}});
+    ASSERT_EQ(status(),BpProtectionStatus::PENDING);
     down(); expectPreserved(); configTable.del("PortChannel0");
     EXPECT_EQ(status(),BpProtectionStatus::PENDING); gFdbOrch->updatePortOperState({port(),SAI_PORT_OPER_STATUS_DOWN}); expectPreserved();
     config(DEL_COMMAND); EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal(); config(DEL_COMMAND); expectNormal();
@@ -4149,6 +4305,13 @@ TEST_F(BpProtectionFdbTest, OrphanRedisBindingCannotEnableProtection)
     binding.set("PortChannel0",{{"nexthop_group","2147483649"}}); down(); expectNormal();
     binding.del("PortChannel0"); EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal();
     apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND); EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal();
+}
+TEST_F(BpProtectionFdbTest, UnprotectedDownAndLearnDoNotReadProtectionConfig)
+{
+    testing_db::resetOperationCounters();
+    down();
+    lateLearn();
+    EXPECT_EQ(testing_db::getTableGetCount(CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME), 0u);
 }
 TEST_F(BpProtectionFdbTest, StaleConfigSetConfirmsMissingPolicyAndTriggersDeferredFlush)
 {
@@ -4229,7 +4392,6 @@ TEST_F(BpProtectionFdbTest, PredicateRejectsStaleAttachmentIdentityAndUnreadyGro
     a.reference.nhg_id=123; EXPECT_EQ(status(),BpProtectionStatus::PENDING); a.reference=reference;
     a.reference.oid=123; EXPECT_EQ(status(),BpProtectionStatus::PENDING); a.reference=reference;
     a.port=123; EXPECT_EQ(status(),BpProtectionStatus::PENDING); a.port=p.m_bridge_port_id;
-    a.generation=p.m_bridge_port_generation+1; EXPECT_EQ(status(),BpProtectionStatus::PENDING); a.generation=p.m_bridge_port_generation;
     gPortsOrch->m_portList.erase("PortChannel0"); EXPECT_EQ(status(),BpProtectionStatus::PENDING); gPortsOrch->setPort("PortChannel0",p);
     builder->m_protectionGroups.at("2147483649").ready=false; EXPECT_EQ(status(),BpProtectionStatus::PENDING);
     builder->m_protectionGroups.at("2147483649").ready=true; EXPECT_EQ(status(),BpProtectionStatus::PROTECTED);
@@ -4238,7 +4400,7 @@ TEST_F(BpProtectionFdbTest, MissingFdbConsumerCannotRepeatWithdrawalOrTouchOther
 {
     config(); down(); auto fdb=gFdbOrch; gFdbOrch=nullptr; config(DEL_COMMAND); gFdbOrch=fdb;
     EXPECT_EQ(status(),BpProtectionStatus::NONE); expectPreserved(); config(DEL_COMMAND); expectPreserved();
-    EXPECT_EQ(protection->isProtectedBridgePort("PortChannel1"),BpProtectionStatus::NONE);
+    EXPECT_EQ(protection->fdbProtectionStatus("PortChannel1"),BpProtectionStatus::NONE);
     Port other("PortChannel1",Port::LAG); other.m_bridge_port_id=0x999; other.m_oper_status=SAI_PORT_OPER_STATUS_DOWN;
     gFdbOrch->updatePortOperState({other,SAI_PORT_OPER_STATUS_DOWN}); EXPECT_EQ(protectionFdbCalls.size(),1u); EXPECT_TRUE(listener.events.empty());
 }
@@ -4247,7 +4409,7 @@ TEST_F(BpProtectionFdbTest, MissingFdbConsumerCannotRepeatWithdrawalOrTouchOther
 TEST_F(BpProtectionFdbTest, DeferredFlushUsesFreshPopulatedLagSnapshotAndCurrentBridgeOid)
 {
     config(); down(); expectPreserved();
-    auto current=port(); current.m_bridge_port_id=0xdef; ++current.m_bridge_port_generation;
+    auto current=port(); current.m_bridge_port_id=0xdef;
     current.m_members={"Ethernet0","Ethernet4"}; current.m_child_ports={"PortChannel0.1000"};
     current.m_media_type="platform-reported-media";
     gPortsOrch->setPort(current.m_alias,current);

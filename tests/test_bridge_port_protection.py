@@ -251,13 +251,12 @@ def test_config_field_removal_reapplies_defaults(protection_portchannel):
 def test_real_logger_registration_and_hld_verbose_fields(protection_portchannel):
     dvs = protection_portchannel
     db = dvs.get_config_db()
-    component='bpProtOrch'
+    component='orchagent'
     previous = db.get_entry('LOGGER',component)
-    process_previous = db.get_entry('LOGGER','orchagent')
     marker = __import__('uuid').uuid4().hex
     try:
         assert 'RUNNING' in run(dvs,['supervisorctl','status','orchagent'])
-        db.create_entry('LOGGER',component,{'LOGLEVEL':'INFO','LOGOUTPUT':'SYSLOG'})
+        db.set_entry('LOGGER',component,{'LOGLEVEL':'INFO','LOGOUTPUT':'SYSLOG'})
         run(dvs,['logger','BPP-DVS-BEGIN-'+marker])
         run(dvs,['config','portchannel','protection',PORTCHANNEL,'admin_mode','primary'])
         check_policy(dvs,dict(DEFAULTS,admin_mode='PRIMARY'))
@@ -265,7 +264,7 @@ def test_real_logger_registration_and_hld_verbose_fields(protection_portchannel)
         def lines():
             output = run(dvs,['cat','/var/log/syslog'])
             return output.split('BPP-DVS-BEGIN-'+marker)[-1]
-        poll(lambda: True if 'bpProtOrch' in lines() and 'event=state_publish' in lines() else None)
+        poll(lambda: True if '#orchagent:' in lines() and 'event=state_publish' in lines() else None)
         run(dvs,['config','portchannel','protection',PORTCHANNEL,'delete'])
         dvs.get_state_db().wait_for_deleted_entry(STATE_TABLE,PORTCHANNEL)
         poll(lambda: True if 'event=config_del' in lines() else None)
@@ -296,10 +295,10 @@ def test_real_logger_registration_and_hld_verbose_fields(protection_portchannel)
         run(dvs,['config','portchannel','protection',PORTCHANNEL,'admin_mode','protection'])
         check_policy(dvs,dict(DEFAULTS,admin_mode='PROTECTION'))
         stable(lambda: assert_no_info(lines()),duration=1)
-        assert db.get_entry('LOGGER','orchagent') == process_previous
     finally:
         if previous: db.set_entry('LOGGER',component,previous)
         else: db.delete_entry('LOGGER',component)
+    assert db.get_entry('LOGGER',component) == previous
 
 
 def assert_no_info(text):

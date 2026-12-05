@@ -27,7 +27,7 @@ TEST(BpProtConfigDbIntegration, EmptyObjectLifecycle)
 
     BpProtOrch orch(&config, &state);
     // Native Redis policy is visible even before the CONFIG Consumer executes.
-    EXPECT_EQ(orch.isProtectedBridgePort("PortChannel0"), BpProtectionStatus::PENDING);
+    EXPECT_EQ(orch.fdbProtectionStatus("PortChannel0"), BpProtectionStatus::PENDING);
     ASSERT_EQ(orch.addExistingData(&configTable), 1u);
     static_cast<Orch &>(orch).doTask();
     ASSERT_NE(orch.getEntry("PortChannel0"), nullptr);
@@ -72,11 +72,11 @@ TEST(BpProtConfigDbIntegration, EmptyObjectLifecycle)
     drain();
     EXPECT_EQ(field("admin_mode"), "AUTO");
     configTable.del("PortChannel0");
-    EXPECT_EQ(orch.isProtectedBridgePort("PortChannel0"), BpProtectionStatus::PENDING);
+    EXPECT_EQ(orch.fdbProtectionStatus("PortChannel0"), BpProtectionStatus::PENDING);
     drain();
     EXPECT_EQ(orch.getEntry("PortChannel0"), nullptr);
     EXPECT_FALSE(stateTable.get("PortChannel0", fields));
-    EXPECT_EQ(orch.isProtectedBridgePort("PortChannel0"), BpProtectionStatus::NONE);
+    EXPECT_EQ(orch.fdbProtectionStatus("PortChannel0"), BpProtectionStatus::NONE);
 }
 
 int main(int argc, char **argv)

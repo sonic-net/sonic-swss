@@ -20,8 +20,6 @@ protected:
     void SetUp() override
     {
         testing_db::reset();
-        BpProtLog::setPriority("bpProtOrch", "NOTICE");
-        BpProtLog::setOutput("bpProtOrch", "SYSLOG");
         configDb = std::make_unique<DBConnector>("CONFIG_DB", 0);
         stateDb = std::make_unique<DBConnector>("STATE_DB", 0);
         orch = std::make_unique<BpProtOrch>(configDb.get(), stateDb.get());
@@ -32,8 +30,6 @@ protected:
     void TearDown() override
     {
         orch.reset();
-        BpProtLog::setPriority("bpProtOrch", "NOTICE");
-        BpProtLog::setOutput("bpProtOrch", "SYSLOG");
         stateDb.reset();
         configDb.reset();
         testing_db::reset();
@@ -405,26 +401,40 @@ TEST_F(BpProtOrchTest, DeleteClearsOnlyMatchingStateRow)
     EXPECT_EQ(state("PortChannel1").at("admin_mode"), "AUTO");
 }
 
-TEST_F(BpProtOrchTest, ComponentLoggerLoadsConfigAndDoesNotChangeProcessLevel)
+TEST_F(BpProtOrchTest, OrchagentLoggerCarriesConfigAndStateEvents)
 {
     const auto before = Logger::getMinPrio();
-    Table table(configDb.get(), "LOGGER");
-    table.set("bpProtOrch", {{"LOGLEVEL", "DEBUG"}, {"LOGOUTPUT", "STDOUT"}});
-    BpProtLog::initialize();
-    EXPECT_EQ(Logger::getMinPrio(), before);
+    Logger::setMinPrio(Logger::SWSS_DEBUG);
+    Logger::swssOutputNotify("orchagent", "STDOUT");
     testing::internal::CaptureStdout();
     apply("PortChannel0", SET_COMMAND);
     const auto output = testing::internal::GetCapturedStdout();
-    EXPECT_NE(output.find("bpProtOrch:"), std::string::npos);
+    Logger::swssOutputNotify("orchagent", "SYSLOG");
+    Logger::setMinPrio(before);
     EXPECT_NE(output.find("enter"), std::string::npos);
     EXPECT_NE(output.find("event=config_set ifname=PortChannel0 config_admin_mode=AUTO"), std::string::npos);
     for (const auto &field : state("PortChannel0"))
         EXPECT_NE(output.find("field=" + field.first + " value=" + field.second), std::string::npos);
 }
 
-TEST_F(BpProtOrchTest, ComponentVerbosityControlsConfigAndStateEvents)
+TEST_F(BpProtOrchTest, ProtectionEventsUseOrchagentLogger)
 {
-    BpProtLog::setOutput("bpProtOrch", "STDOUT");
+    const auto priority = Logger::getMinPrio();
+    Logger::setMinPrio(Logger::SWSS_NOTICE);
+    Logger::swssOutputNotify("orchagent", "STDOUT");
+    testing::internal::CaptureStdout();
+    apply("PortChannel0", SET_COMMAND);
+    const auto output = testing::internal::GetCapturedStdout();
+    Logger::swssOutputNotify("orchagent", "SYSLOG");
+    Logger::setMinPrio(priority);
+    EXPECT_NE(output.find("event=config_set ifname=PortChannel0"), std::string::npos);
+}
+
+TEST_F(BpProtOrchTest, OrchagentVerbosityControlsConfigAndStateEvents)
+{
+    const auto before = Logger::getMinPrio();
+    Logger::setMinPrio(Logger::SWSS_NOTICE);
+    Logger::swssOutputNotify("orchagent", "STDOUT");
     testing::internal::CaptureStdout();
     apply("PortChannel0", SET_COMMAND);
     apply("PortChannel0", DEL_COMMAND);
@@ -434,14 +444,14 @@ TEST_F(BpProtOrchTest, ComponentVerbosityControlsConfigAndStateEvents)
     EXPECT_EQ(output.find("event=state_publish"), std::string::npos);
     EXPECT_EQ(output.find("enter"), std::string::npos);
 
-    BpProtLog::setPriority("bpProtOrch", "INFO");
+    Logger::setMinPrio(Logger::SWSS_INFO);
     testing::internal::CaptureStdout();
     apply("PortChannel0", SET_COMMAND);
     output = testing::internal::GetCapturedStdout();
     EXPECT_NE(output.find("event=state_publish"), std::string::npos);
     EXPECT_EQ(output.find("enter"), std::string::npos);
 
-    BpProtLog::setPriority("bpProtOrch", "ERROR");
+    Logger::setMinPrio(Logger::SWSS_ERROR);
     testing::internal::CaptureStdout();
     apply("PortChannel0", SET_COMMAND);
     apply("PortChannel1", SET_COMMAND, {{"admin_mode", "bad"}});
@@ -450,27 +460,21 @@ TEST_F(BpProtOrchTest, ComponentVerbosityControlsConfigAndStateEvents)
     EXPECT_EQ(output.find("event=config_set"), std::string::npos);
     EXPECT_NE(output.find("event=config_reject ifname=PortChannel1 reason=invalid_policy_or_interface"), std::string::npos);
     EXPECT_NE(output.find("reason=unsupported_operation op=BAD_OP"), std::string::npos);
+    Logger::swssOutputNotify("orchagent", "SYSLOG");
+    Logger::setMinPrio(before);
 }
 
-TEST_F(BpProtOrchTest, LoggerDefaultsInvalidSettingsAndStaleSetEvent)
+TEST_F(BpProtOrchTest, StaleSetEventUsesOrchagentLogger)
 {
-    BpProtLog::initialize();
-    Table table(configDb.get(), "LOGGER");
-    std::string value;
-    ASSERT_TRUE(table.hget("bpProtOrch", "LOGLEVEL", value));
-    EXPECT_EQ(value, "NOTICE");
-    ASSERT_TRUE(table.hget("bpProtOrch", "LOGOUTPUT", value));
-    EXPECT_EQ(value, "SYSLOG");
-    BpProtLog::setPriority("bpProtOrch", "invalid");
-    BpProtLog::setOutput("bpProtOrch", "invalid");
-    apply("PortChannel0", SET_COMMAND); // Exercises default SYSLOG output.
-    BpProtLog::setOutput("bpProtOrch", "STDERR");
+    apply("PortChannel0", SET_COMMAND);
+    Logger::swssOutputNotify("orchagent", "STDERR");
     testing::internal::CaptureStderr();
     Table policyTable(configDb.get(), CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME);
     policyTable.del("PortChannel0");
     consumer->addToSync(KeyOpFieldsValuesTuple("PortChannel0", SET_COMMAND, {}));
     static_cast<Orch &>(*orch).doTask();
     const auto output = testing::internal::GetCapturedStderr();
+    Logger::swssOutputNotify("orchagent", "SYSLOG");
     EXPECT_NE(output.find("event=stale_set ifname=PortChannel0 state_deleted=true"), std::string::npos);
     EXPECT_TRUE(state("PortChannel0").empty());
 }

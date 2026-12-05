@@ -5451,12 +5451,12 @@ static FdbEntry kernelSyncEntry(const VxlanFdbOrchTest &f)
 }
 static void kernelSyncApp(const std::string &op,const std::string &type,
                           const std::string &owner="",bool provenance=true,
-                          const std::string &port=kernelSyncPort)
+                          const std::string &port=kernelSyncPort,bool includeStage=true)
 {
     std::vector<FieldValueTuple> fields;
     if(op=="SET") {
         fields={{"ifname",port},{"vni","0"},{"type",type}};
-        if(!owner.empty()) { fields.emplace_back("l3vni_neigh_sync",owner);
+        if(!owner.empty()) { if(includeStage)fields.emplace_back("l3vni_neigh_sync",owner);
             if(provenance)fields.emplace_back("kernel_l3vni_sync","true"); }
     }
     DBConnector app("APPL_DB",0); Table table(&app,APP_VXLAN_FDB_TABLE_NAME);
@@ -5473,7 +5473,7 @@ TEST_F(VxlanFdbOrchTest, L3PeerPinExplicitLocalHandoffSurvivesLateRemoteDelete)
       .WillOnce(::testing::DoAll(SaveArg<1>(&count),SaveSAIAttrs(attrs),
                                 ::testing::Return(SAI_STATUS_SUCCESS)));
     EXPECT_CALL(*mock_sai_fdb_api,remove_fdb_entry(_)).Times(0);
-    kernelSyncApp("SET","static","peer");
+    kernelSyncApp("SET","static","peer",true,kernelSyncPort,false);
     auto i=gFdbOrch->m_entries.find(entry);ASSERT_NE(i,gFdbOrch->m_entries.end());
     EXPECT_EQ(i->second.origin,FDB_ORIGIN_VXLAN_ADVERTIZED);
     EXPECT_EQ(i->second.type,"static");
@@ -5487,7 +5487,7 @@ TEST_F(VxlanFdbOrchTest, L3PeerPinExplicitLocalHandoffSurvivesLateRemoteDelete)
     std::string value;
     EXPECT_FALSE(gFdbOrch->m_fdbStateTable.hget(kernelSyncKey,"port",value));
     // Receiver emits this only for that verified peer pin's plain-local ADD.
-    kernelSyncApp("SET","dynamic","local");
+    kernelSyncApp("SET","dynamic","local",true,kernelSyncPort,false);
     i=gFdbOrch->m_entries.find(entry);ASSERT_NE(i,gFdbOrch->m_entries.end());
     EXPECT_EQ(i->second.origin,FDB_ORIGIN_LEARN);
     EXPECT_EQ(i->second.type,"dynamic");
@@ -5500,6 +5500,17 @@ TEST_F(VxlanFdbOrchTest, L3PeerPinExplicitLocalHandoffSurvivesLateRemoteDelete)
     i=gFdbOrch->m_entries.find(entry);EXPECT_NE(i,gFdbOrch->m_entries.end());
     EXPECT_TRUE(gFdbOrch->m_fdbStateTable.hget(kernelSyncKey,"type",value));
     EXPECT_EQ(value,"dynamic");
+}
+TEST_F(VxlanFdbOrchTest, L3PeerPinDerivesStageFromTypeWithoutRedundantField)
+{
+    prepareKernelSyncFixture(*this);
+    const auto entry = kernelSyncEntry(*this);
+    ScopedKernelSyncSetCapture captureSet;
+    EXPECT_CALL(*mock_sai_fdb_api, create_fdb_entry(_, _, _)).Times(1)
+        .WillOnce(::testing::Return(SAI_STATUS_SUCCESS));
+    kernelSyncApp("SET", "static", "peer", true, kernelSyncPort, false);
+    ASSERT_EQ(gFdbOrch->m_entries.count(entry), 1u);
+    EXPECT_EQ(gFdbOrch->m_entries.at(entry).type, "static");
 }
 TEST_F(VxlanFdbOrchTest, L3PeerPinFullWithdrawRemovesOnlyControlOwnedEntry)
 {
@@ -5674,14 +5685,13 @@ TEST_F(VxlanFdbOrchTest, L3PeerPinRejectsInvalidOwnershipAndDestinationClaims)
     const auto entry = kernelSyncEntry(*this);
     EXPECT_CALL(*mock_sai_fdb_api, create_fdb_entry(_, _, _)).Times(0);
     auto *consumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor(APP_VXLAN_FDB_TABLE_NAME));
-    for (const std::string scenario : {"foreign_provenance", "unknown_stage", "peer_dynamic", "local_static", "nonzero_vni", "physical_port"})
+    for (const std::string scenario : {"foreign_provenance", "unknown_type", "nonzero_vni", "physical_port"})
     {
         SCOPED_TRACE(scenario);
         std::vector<FieldValueTuple> fields{{"ifname", scenario == "physical_port" ? "Ethernet0" : kernelSyncPort},
             {"vni", scenario == "nonzero_vni" ? "1" : "0"},
-            {"type", scenario == "peer_dynamic" ? "dynamic" : "static"},
-            {"kernel_l3vni_sync", scenario == "foreign_provenance" ? "false" : "true"},
-            {"l3vni_neigh_sync", scenario == "unknown_stage" ? "invalid" : scenario == "local_static" ? "local" : "peer"}};
+            {"type", scenario == "unknown_type" ? "invalid" : "static"},
+            {"kernel_l3vni_sync", scenario == "foreign_provenance" ? "false" : "true"}};
         std::deque<KeyOpFieldsValuesTuple> rows{{kernelSyncKey, SET_COMMAND, fields}};
         consumer->addToSync(rows);
         static_cast<Orch *>(gFdbOrch)->doTask();

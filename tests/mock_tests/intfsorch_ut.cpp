@@ -1044,7 +1044,7 @@ namespace intfsorch_test
             return active->savedLag->create_lag_member(oid, switchId, count, attrs);
         }
 
-        void watchBridge(sai_status_t status = SAI_STATUS_OBJECT_IN_USE)
+        void watchBridge(sai_status_t status = SAI_STATUS_OBJECT_IN_USE, bool staged = true)
         {
             Port port;
             ASSERT_TRUE(gPortsOrch->getPort(m_port, port));
@@ -1053,6 +1053,12 @@ namespace intfsorch_test
             physicalPort = port.m_port_id;
             ASSERT_NE(bridge, SAI_NULL_OBJECT_ID);
             removalStatus = status;
+            // Exercise a retirement already started under protection policy,
+            // even if that policy has since been withdrawn.
+            if (staged)
+            {
+                gPortsOrch->m_bridgePortRemovalPending[m_port] = nullptr;
+            }
         }
 
         void beginRetirement(sai_status_t status = SAI_STATUS_OBJECT_IN_USE)
@@ -1236,8 +1242,6 @@ namespace intfsorch_test
                 gPortsOrch->m_portList.erase(m_port);
             else if (GetParam() == "oid")
                 ++gPortsOrch->m_portList.at(m_port).m_bridge_port_id;
-            else
-                ++gPortsOrch->m_portList.at(m_port).m_bridge_port_generation;
         };
         gPortsOrch->attach(&listener);
         Port retiring = original;
@@ -1252,17 +1256,16 @@ namespace intfsorch_test
     }
 
     INSTANTIATE_TEST_SUITE_P(ChangedBridgeCache, IntfsOrchIsolationStaleRetirementTest,
-        ::testing::Values("missing", "oid", "generation"));
+        ::testing::Values("missing", "oid"));
 
     TEST_F(IntfsOrchBridgeRetirementTest, UncachedLegacyBridgeRestorationUsesTheOriginalIdentity)
     {
         ASSERT_NO_FATAL_FAILURE(addUntaggedMember());
-        ASSERT_NO_FATAL_FAILURE(watchBridge());
+        ASSERT_NO_FATAL_FAILURE(watchBridge(SAI_STATUS_OBJECT_IN_USE, false));
         Port original;
         ASSERT_TRUE(gPortsOrch->getPort(m_port, original));
         Port retiring = original;
-        // Legacy callers can supply an unregistered, generation-zero port.
-        retiring.m_bridge_port_generation = 0;
+        // Legacy callers can supply an unregistered port.
         gPortsOrch->m_portList.erase(m_port);
         unsigned restorations = 0;
         struct Listener : Observer
@@ -1276,7 +1279,6 @@ namespace intfsorch_test
             const auto &event = *static_cast<PortUpdate *>(context);
             EXPECT_TRUE(event.add);
             EXPECT_EQ(event.port.m_bridge_port_id, bridge);
-            EXPECT_EQ(event.port.m_bridge_port_generation, 0u);
             EXPECT_EQ(event.port.m_alias, m_port);
         };
         gPortsOrch->attach(&listener);
@@ -1590,23 +1592,6 @@ namespace intfsorch_test
         EXPECT_FALSE(gPortsOrch->setHostIntfsStripTag(unsupported, SAI_HOSTIF_VLAN_TAG_STRIP, &status));
         EXPECT_EQ(status, SAI_STATUS_NOT_SUPPORTED);
         EXPECT_FALSE(gPortsOrch->setHostIntfsStripTag(unsupported, SAI_HOSTIF_VLAN_TAG_STRIP));
-    }
-
-    TEST_F(IntfsOrchBridgeRetirementTest, RetryDeadlineAndAttemptCountCannotWrap)
-    {
-        ASSERT_NO_FATAL_FAILURE(addUntaggedMember());
-        ASSERT_NO_FATAL_FAILURE(beginRetirement());
-        auto retirement = gPortsOrch->m_bridgePortRemovalPending.at(m_port);
-        retirement->attempts = std::numeric_limits<unsigned>::max();
-        now = std::numeric_limits<uint64_t>::max() - 50;
-        retirement->retryAt = now;
-        static_cast<Orch *>(gPortsOrch)->doTask();
-        EXPECT_EQ(retirement->attempts, std::numeric_limits<unsigned>::max());
-        EXPECT_EQ(retirement->retryAt, std::numeric_limits<uint64_t>::max());
-        const auto calls = removals;
-        now = std::numeric_limits<uint64_t>::max() - 1;
-        static_cast<Orch *>(gPortsOrch)->doTask();
-        EXPECT_EQ(removals, calls);
     }
 
     TEST_F(IntfsOrchBridgeRetirementTest, NewAddAfterAdminDownCancelsRemainingTeardown)

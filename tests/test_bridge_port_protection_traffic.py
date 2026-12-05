@@ -276,8 +276,10 @@ def test_real_link_down_retains_learned_entries_and_recovery(traffic,admin,rever
 
 @pytest.mark.parametrize('admin,revertive', [('PRIMARY', False), ('AUTO', False), ('AUTO', True)])
 def test_last_member_withdrawal_keeps_carrier_up_and_protects_learned_entries(traffic, admin, revertive):
-    # Exercise the real team/teamsyncd aggregate-DOWN path independently of
-    # physical carrier. This uses membership withdrawal, not an LACP peer.
+    """Exercise membership/teamsyncd aggregate-down with carrier still up.
+
+This is the local-link failure case, not remote EVPN peer loss (HLD 14.2.5).
+"""
     entry = traffic.learn()
     traffic.start(admin, revertive, wtr=3000)
     carrier = ['cat', '/sys/class/net/Ethernet0/carrier']

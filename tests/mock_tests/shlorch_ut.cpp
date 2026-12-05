@@ -1420,7 +1420,6 @@ namespace shlorch_test
         static_cast<Orch *>(gShlOrch)->doTask();
         EXPECT_TRUE(restoredBridgeObjects.empty());
         live.m_bridge_port_id = original.m_bridge_port_id + 1;
-        live.m_bridge_port_generation = original.m_bridge_port_generation + 1;
         gPortsOrch->setPort(live.m_alias, live);
         static_cast<Orch *>(gShlOrch)->doTask();
         EXPECT_EQ(restoredBridgeObjects, (vector<sai_object_id_t>{live.m_bridge_port_id}));

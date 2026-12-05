@@ -336,14 +336,14 @@ class ProtectionDVS:
         output = run(self.dvs,['cat','/var/log/syslog'])
         rows=[]
         for line in output.splitlines():
-            if 'bpProtOrch' in line and 'ifname='+self.po in line and 'reconciliation_state=' in line and 'wtr_state=' in line:
+            if '#orchagent:' in line and 'ifname='+self.po in line and 'reconciliation_state=' in line and 'wtr_state=' in line:
                 rows.append(dict(re.findall(r'(\w+)=([^\s]*)',line)))
         return rows
 
     def terminal_errors(self):
         output = run(self.dvs,['cat','/var/log/syslog'])
         return [dict(re.findall(r'(\w+)=([^\s]*)',line)) for line in output.splitlines()
-                if 'bpProtOrch' in line and 'ifname='+self.po in line and 'event=sai_terminal_failure' in line]
+                if '#orchagent:' in line and 'ifname='+self.po in line and 'event=sai_terminal_failure' in line]
 
     def mark_logs(self):
         self.log_after=len(self.events())

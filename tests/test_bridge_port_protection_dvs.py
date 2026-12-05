@@ -244,18 +244,12 @@ def assert_no_admin_writes(bpp,since):
     assert not bpp.admin_writes(since)
 
 
-def test_bridge_pre_remove_failure_defers_effects_then_removes_and_recreates(bpp):
+def test_failed_best_effort_clear_does_not_veto_bridge_removal(bpp):
     bpp.start(); old=bpp.bridge_oid(); since=len(bpp.trace())
-    bpp.fault(fail='clear'); bpp.bridge(False); bpp.wait_runtime(last_event='sai_retry')
-    def held():
-        assert old in bpp.asic.get_keys(BP)
-        entries=bpp.trace()[since:]
-        assert not any(e['operation']=='bridge_remove' for e in entries)
-        assert not any(e['operation']=='set' and e['attr']==bpp.instrumented.constants['attr_bp_admin_state']
-                       and e['value']==0 for e in entries)
-    stable(held,duration=2)
-    bpp.fault(); bpp.asic.wait_for_deleted_entry(BP,old)
-    not_applicable_before_remove(bpp,'bridge_remove',since)
+    bpp.fault(fail='clear'); bpp.bridge(False)
+    bpp.asic.wait_for_deleted_entry(BP,old)
+    assert any(e['operation']=='bridge_remove' for e in bpp.trace()[since:])
+    bpp.fault()
     bpp.bridge(True); bpp.link(True); bpp.path('PRIMARY')
     assert bpp.bridge_oid()!=old
 
@@ -589,7 +583,8 @@ def test_second_port_pins_group_until_both_attachments_clear(bpp):
 
 def test_new_vlan_demand_cancels_deferred_bridge_removal(bpp):
     bpp.start(); old=bpp.bridge_oid()
-    bpp.fault(fail='clear'); bpp.bridge(False); bpp.wait_runtime(last_event='sai_retry')
+    bpp.fault(fail='bridge_remove'); bpp.bridge(False)
+    poll(lambda: True if any(e['operation']=='bridge_remove' and e['status']!=0 for e in bpp.trace()) else None)
     bpp.bridge(True); bpp.fault(); bpp.path('PRIMARY')
     assert bpp.bridge_oid()==old
 
@@ -739,13 +734,15 @@ def test_terminal_initial_error_drains_once_and_needs_explicit_reapply(bpp,statu
 
 @pytest.mark.parametrize('status',['unsupported','unimplemented'])
 @pytest.mark.parametrize('stage',['clear','clear_get'])
-def test_terminal_cleanup_keeps_group_and_veto_until_explicit_reapply(bpp,status,stage):
+def test_terminal_cleanup_allows_physical_removal_and_explicit_reapply(bpp,status,stage):
     bpp.start(revertive=False); oid=group_oid(bpp); bpp.fault(fail=stage,status=status)
     bpp.delete_app(BINDING,bpp.po); bpp.wait_runtime(reconciliation_state='INCONSISTENT',last_event='sai_unsupported')
     assert oid in bpp.asic.get_keys(NHG)
-    bpp.fault(); since=len(bpp.trace()); bpp.bind(); bpp.bridge(False)
-    stable(lambda: assert_no_protection_calls(bpp,since),duration=6)
-    assert bpp.bridge_oid() and oid in bpp.asic.get_keys(NHG)
+    bpp.fault(); since=len(bpp.trace()); bpp.bind()
+    stable(lambda: assert_no_protection_calls(bpp,since),duration=2)
+    old=bpp.bridge_oid(); bpp.bridge(False)
+    bpp.asic.wait_for_deleted_entry(BP,old)
+    assert oid in bpp.asic.get_keys(NHG)
     bpp.bridge(True); bpp.link(True); bpp.policy('AUTO',False); bpp.path('PRIMARY')
 
 

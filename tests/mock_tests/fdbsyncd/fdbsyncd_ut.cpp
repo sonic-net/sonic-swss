@@ -3475,7 +3475,7 @@ TEST_F(FdbSyncdEvpnMhTest,L3KernelOwnerPinEmitsExplicitPeerMarker)
     EXPECT_EQ(fvsGetValue(fields,"ifname",true).get(),"PortChannel31");
     EXPECT_EQ(fvsGetValue(fields,"vni",true).get(),"0");
     EXPECT_EQ(fvsGetValue(fields,"type",true).get(),"static");
-    EXPECT_EQ(fvsGetValue(fields,"l3vni_neigh_sync",true).get(),"peer");
+    EXPECT_FALSE(fvsGetValue(fields,"l3vni_neigh_sync",true));
     EXPECT_EQ(fvsGetValue(fields,"kernel_l3vni_sync",true).get(),"true");
 }
 TEST_F(FdbSyncdEvpnMhTest,L3KernelOwnerPlainLocalHandoffThenStateAckAndLateDelete)
@@ -3486,7 +3486,7 @@ TEST_F(FdbSyncdEvpnMhTest,L3KernelOwnerPlainLocalHandoffThenStateAckAndLateDelet
     p=capturedKernelPin(true,11,NUD_REACHABLE);m_mockFdbSync.onMsgRaw(p);free(p);
     ASSERT_TRUE(getFdbTable().get(key,fields));
     EXPECT_EQ(fvsGetValue(fields,"type",true).get(),"dynamic");
-    EXPECT_EQ(fvsGetValue(fields,"l3vni_neigh_sync",true).get(),"local");
+    EXPECT_FALSE(fvsGetValue(fields,"l3vni_neigh_sync",true));
     EXPECT_EQ(fvsGetValue(fields,"kernel_l3vni_sync",true).get(),"true");
     // Real receiver STATE input acknowledges FdbOrch's programmed local state.
     Table state(m_stateDb.get(),STATE_FDB_TABLE_NAME);
@@ -3521,7 +3521,7 @@ TEST_F(FdbSyncdEvpnMhTest,L3KernelOwnerDurableLocalReplayRequiresExactProvenance
 {
     configureKernelOwnerFixture(*this);const std::string key="Vlan3101:02:31:00:00:00:01";
     auto fields=std::vector<FieldValueTuple>{{"ifname","PortChannel31"},{"vni","0"},
-      {"type","dynamic"},{"kernel_l3vni_sync","true"},{"l3vni_neigh_sync","local"}};
+      {"type","dynamic"},{"kernel_l3vni_sync","true"}};
     getFdbTable().set(key,fields);
     Table state(m_stateDb.get(),STATE_FDB_TABLE_NAME);
     state.set(key,{{"port","PortChannel32"},{"type","dynamic"}});
@@ -3782,18 +3782,15 @@ TEST_P(KernelPinLeaseTest, InvalidDurableLeaseCannotAuthorizeLocalReplay)
     SCOPED_TRACE(scenario);
     auto &app = getFdbTable();
     app.set(key, {{"ifname", "PortChannel31"}, {"vni", "0"}, {"type", "static"},
-                  {"kernel_l3vni_sync", "true"}, {"l3vni_neigh_sync", "peer"}});
+                  {"kernel_l3vni_sync", "true"}});
     if (scenario == "missing_owner") app.hdel(key, "kernel_l3vni_sync");
     else if (scenario == "foreign_owner") app.hset(key, "kernel_l3vni_sync", "false");
-    else if (scenario == "missing_stage") app.hdel(key, "l3vni_neigh_sync");
-    else if (scenario == "foreign_stage") app.hset(key, "l3vni_neigh_sync", "other");
     else if (scenario == "missing_port") app.hdel(key, "ifname");
     else if (scenario == "different_port") app.hset(key, "ifname", "PortChannel32");
     else if (scenario == "missing_vni") app.hdel(key, "vni");
     else if (scenario == "different_vni") app.hset(key, "vni", "1");
     else if (scenario == "missing_type") app.hdel(key, "type");
-    else if (scenario == "peer_dynamic") app.hset(key, "type", "dynamic");
-    else if (scenario == "local_static") app.hset(key, "l3vni_neigh_sync", "local");
+    else if (scenario == "invalid_type") app.hset(key, "type", "other");
     else if (scenario == "remote_vtep") app.hset(key, "remote_vtep", "192.0.2.1");
     else if (scenario == "nexthop_group") app.hset(key, "nexthop_group", "536870913");
     else if (scenario == "state_other_port") Table(m_stateDb.get(), STATE_FDB_TABLE_NAME).set(key, {{"port", "PortChannel32"}, {"type", "dynamic"}});
@@ -3811,8 +3808,8 @@ TEST_P(KernelPinLeaseTest, InvalidDurableLeaseCannotAuthorizeLocalReplay)
 }
 
 INSTANTIATE_TEST_SUITE_P(RecoveryGuards, KernelPinLeaseTest, ::testing::Values(
-    "missing_owner", "foreign_owner", "missing_stage", "foreign_stage", "missing_port", "different_port",
-    "missing_vni", "different_vni", "missing_type", "peer_dynamic", "local_static", "remote_vtep",
+    "missing_owner", "foreign_owner", "missing_port", "different_port",
+    "missing_vni", "different_vni", "missing_type", "invalid_type", "remote_vtep",
     "nexthop_group", "state_other_port", "state_no_type", "state_static"));
 
 class KernelPinReleaseTest : public FdbSyncdEvpnMhTest,
@@ -3842,7 +3839,7 @@ TEST_P(KernelPinReleaseTest, WithdrawalCannotRemoveAReplacedLease)
 }
 
 INSTANTIATE_TEST_SUITE_P(DeleteGuards, KernelPinReleaseTest, ::testing::Values(
-    "kernel_l3vni_sync", "l3vni_neigh_sync", "ifname", "vni", "type", "remote_vtep", "nexthop_group"));
+    "kernel_l3vni_sync", "ifname", "vni", "type", "remote_vtep", "nexthop_group"));
 
 TEST_F(FdbSyncdEvpnMhTest, L3KernelPinAcceptsBondAndIgnoresUnrelatedVniMaps)
 {
