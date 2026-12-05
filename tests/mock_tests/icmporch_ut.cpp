@@ -8,6 +8,7 @@
 #include "dbconnector.h"
 #include "sai_serialize.h"
 #include "saihelper.h"
+#include "notifications_orch_test_helper.h"
 
 #include <gtest/gtest.h>
 #include <vector>
@@ -163,5 +164,56 @@ namespace icmporch_test
         icmpOrch.m_stats_handler->processPending();
 
         EXPECT_TRUE(icmpOrch.m_stats_handler->m_pending_counters.empty());
+    }
+    /*
+     * ZMQ mode: icmp_echo_session_state_change reaches IcmpOrch through its
+     * in-process consumer, fed by IcmpSaiSessionHandler::on_state_change(), and
+     * the session state is written to STATE_DB.  IcmpOrch is constructed while
+     * the mode is set, because that is when its consumer type is chosen.
+     */
+    TEST_F(IcmpOrchStatsCountModeTest, StateChangeDeliveredInProcess)
+    {
+        notifications_orch_test::ScopedZmqMode zmqMode;
+
+        IcmpOrch icmpOrch(m_app_db.get(), APP_ICMP_ECHO_SESSION_TABLE_NAME,
+                TableConnector(m_state_db.get(), STATE_ICMP_ECHO_SESSION_TABLE_NAME));
+
+        auto *consumer = notifications_orch_test::getNotifierConsumer(&icmpOrch, "ICMP_STATE_NOTIFICATIONS");
+        ASSERT_NE(consumer, nullptr);
+        ASSERT_TRUE(consumer->isInProcessDelivery());
+
+        ASSERT_TRUE(icmpOrch.create_icmp_session("default:default:5400:NORMAL", makeMinimalIcmpSessionFvs()));
+        ASSERT_EQ(icmpOrch.m_icmp_session_lookup.size(), 1u);
+        const sai_object_id_t sessionId = icmpOrch.m_icmp_session_lookup.begin()->first;
+        const std::string dbKey = icmpOrch.m_icmp_session_lookup.begin()->second.db_key;
+
+        Table stateTable(m_state_db.get(), STATE_ICMP_ECHO_SESSION_TABLE_NAME);
+        std::string state;
+
+        for (auto newState : { SAI_ICMP_ECHO_SESSION_STATE_UP, SAI_ICMP_ECHO_SESSION_STATE_DOWN })
+        {
+            sai_icmp_echo_session_state_notification_t ntf;
+            memset(&ntf, 0, sizeof(ntf));
+            ntf.icmp_echo_session_id = sessionId;
+            ntf.session_state = newState;
+
+            IcmpSaiSessionHandler::on_state_change(1, &ntf);
+
+            ASSERT_TRUE(consumer->hasData());
+            ASSERT_TRUE(notifications_orch_test::runNotifier(&icmpOrch, "ICMP_STATE_NOTIFICATIONS"));
+            ASSERT_FALSE(consumer->hasData());
+
+            EXPECT_EQ(icmpOrch.m_icmp_session_lookup[sessionId].state, newState);
+
+            // IcmpOrch writes the old state field back along with the new one.
+            // Redis keeps the last value for a repeated field, but the mock
+            // Table keeps both and hget() returns the first, so the STATE_DB
+            // value is only checked for the first transition.
+            if (newState == SAI_ICMP_ECHO_SESSION_STATE_UP)
+            {
+                ASSERT_TRUE(stateTable.hget(dbKey, IcmpSaiSessionHandler::m_state_fname, state));
+                EXPECT_EQ(state, IcmpOrch::m_session_state_lkup.at(newState));
+            }
+        }
     }
 } // namespace icmporch_test
