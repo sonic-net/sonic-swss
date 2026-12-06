@@ -6,7 +6,7 @@ import os
 from pathlib import Path
 import sys
 import time
-from urllib.request import Request, urlopen
+from urllib.parse import urlsplit
 
 
 CONTEXT = "Merge readiness"
@@ -99,13 +99,29 @@ class GitHub:
         self.token = os.environ["GITHUB_TOKEN"]
 
     def request(self, url, data=None):
-        request = Request(url, data=None if data is None else json.dumps(data).encode(),
-                          headers={"Authorization": f"Bearer {self.token}",
-                                   "Accept": "application/vnd.github+json",
-                                   "Content-Type": "application/json",
-                                   "X-GitHub-Api-Version": "2022-11-28"})
-        with urlopen(request, timeout=60) as response:
-            return json.load(response)
+        parsed = urlsplit(url)
+        if (parsed.scheme != "https" or not parsed.hostname or
+                parsed.username is not None or parsed.password is not None or
+                parsed.fragment):
+            raise ValueError("Expected an HTTPS GitHub API URL")
+        # Policy-only unit tests do not need the HTTP dependency.
+        import requests
+
+        with requests.request(
+                "GET" if data is None else "POST", url,
+                data=None if data is None else json.dumps(data).encode(),
+                headers={
+                    "Authorization": f"Bearer {self.token}",
+                    "Accept": "application/vnd.github+json",
+                    "Content-Type": "application/json",
+                    "User-Agent": "SONiC-merge-readiness",
+                    "X-GitHub-Api-Version": "2022-11-28",
+                }, timeout=60, allow_redirects=False, verify=True) as response:
+            if not 200 <= response.status_code < 300:
+                raise RuntimeError(
+                    f"GitHub API HTTP {response.status_code}: "
+                    f"{response.reason}")
+            return response.json()
 
     def graphql(self, query, **variables):
         result = self.request(self.graphql_url, {

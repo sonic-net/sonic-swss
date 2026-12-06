@@ -43,7 +43,15 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           persist-credentials: false
 
+      - name: Install pinned reporter HTTP dependencies
+        run: >-
+          python3 -m pip install --require-hashes
+          --only-binary=:all: --platform any
+          --target "$RUNNER_TEMP/merge-readiness-python"
+          --requirement .github/scripts/requirements-merge-readiness.txt
+
       - name: Reconcile PR and merge-queue requirements
         env:
           GITHUB_TOKEN: ${{ github.token }}
+          PYTHONPATH: ${{ runner.temp }}/merge-readiness-python
         run: python3 .github/scripts/merge_readiness.py
