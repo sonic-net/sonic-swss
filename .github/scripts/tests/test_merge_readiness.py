@@ -45,6 +45,16 @@ def commit(sha, contexts):
     }}}
 
 
+def client():
+    github = Mock()
+    github.event_head_shas.return_value = []
+    github.target_shas.return_value = []
+    github.status_contexts.return_value = passing_queue()
+    github.queue_result.side_effect = (
+        lambda sha, contexts, event: gate.evaluate(contexts, queue=True))
+    return github
+
+
 class PolicyTest(unittest.TestCase):
     def test_pr_does_not_require_or_wait_for_bazel(self):
         contexts = passing_pr() + [check(name, "FAILURE")
@@ -137,10 +147,21 @@ class PolicyTest(unittest.TestCase):
             contexts + [unrelated], queue=True)[0], "failure")
         self.assertEqual(gate.evaluate([unrelated], queue=True)[0], "pending")
 
+    def test_latest_unproven_status_cannot_supply_the_gate(self):
+        name = next(iter(gate.QUEUE_CHECKS))
+        old = status(name, "FAILURE", creator="github-actions")
+        new = status(name, "SUCCESS", creator="github-actions")
+        new["createdAt"] = "2026-12-02T00:00:00Z"
+        self.assertEqual(
+            gate.evaluate(passing_queue() + [old, new], queue=True)[0],
+            "success")
+        self.assertEqual(
+            gate.evaluate([old, new], queue=True)[0], "pending")
+
 
 class ReconciliationTest(unittest.TestCase):
     def test_pr_and_queue_statuses_are_published_on_their_own_shas(self):
-        github = Mock()
+        github = client()
         github.target_shas.return_value = []
         github.pulls.return_value = [{
             "number": 123, "headRefOid": "pr-head",
@@ -160,7 +181,7 @@ class ReconciliationTest(unittest.TestCase):
                         for call in github.publish.call_args_list))
 
     def test_workflow_event_is_handled_before_queue_ref_is_visible(self):
-        github = Mock()
+        github = client()
         github.target_shas.return_value = []
         github.pulls.return_value = []
         github.queue_shas.return_value = set()
@@ -182,7 +203,7 @@ class ReconciliationTest(unittest.TestCase):
         self.assertIsNone(gate.event_queue_sha("workflow_run", event))
 
     def test_inconsistent_pr_snapshot_cannot_publish_success(self):
-        github = Mock()
+        github = client()
         github.target_shas.return_value = []
         github.pulls.return_value = [{
             "number": 123, "headRefOid": "new-head",
@@ -196,7 +217,7 @@ class ReconciliationTest(unittest.TestCase):
 
     def test_shared_head_uses_worst_result_from_each_test_merge(self):
         for other_state in ("FAILURE", "IN_PROGRESS"):
-            github = Mock()
+            github = client()
             github.target_shas.return_value = ["head"]
             github.queue_shas.return_value = set()
             failed = passing_pr()
@@ -220,16 +241,57 @@ class ReconciliationTest(unittest.TestCase):
             self.assertEqual(published, [("head", expected)])
 
     def test_ci_read_error_revokes_all_discovered_shas(self):
-        github = Mock()
+        github = client()
         github.target_shas.return_value = ["head"]
         github.queue_shas.return_value = {"queue"}
-        github.graphql.side_effect = RuntimeError("CI query unavailable")
+        github.status_contexts.side_effect = RuntimeError(
+            "CI query unavailable")
+        github.pulls.side_effect = RuntimeError("CI query unavailable")
         with self.assertRaisesRegex(RuntimeError, "CI query unavailable"):
             gate.reconcile(github, "schedule", {})
         self.assertEqual(
-                         {call.args[:2]
-                          for call in github.publish.call_args_list},
-                         {("head", "failure"), ("queue", "failure")})
+            {call.args[:2]
+             for call in github.publish.call_args_list},
+            {("head", "failure"), ("queue", "failure")})
+
+    def test_unrelated_pr_error_does_not_revoke_passing_queue(self):
+        github = client()
+        github.target_shas.return_value = ["head"]
+        github.queue_shas.return_value = {"queue"}
+        github.pulls.side_effect = RuntimeError("PR read failed")
+        with self.assertRaisesRegex(RuntimeError, "PR read failed"):
+            gate.reconcile(github, "schedule", {})
+        self.assertEqual(
+            [call.args[:2] for call in github.publish.call_args_list],
+            [("queue", "success"), ("head", "failure")])
+
+    def test_queue_errors_are_isolated_per_commit(self):
+        github = client()
+        github.queue_shas.return_value = {"queue-a", "queue-b"}
+        github.pulls.return_value = []
+
+        def read(sha):
+            if sha == "queue-a":
+                raise RuntimeError("Queue read failed")
+            return passing_queue()
+
+        github.status_contexts.side_effect = read
+        with self.assertRaisesRegex(RuntimeError, "Queue read failed"):
+            gate.reconcile(github, "schedule", {})
+        self.assertEqual(
+            [call.args[:2] for call in github.publish.call_args_list],
+            [("queue-a", "failure"), ("queue-b", "success")])
+
+    def test_overlapping_pr_and_queue_policies_cannot_publish_success(self):
+        github = client()
+        github.target_shas.return_value = ["queue"]
+        github.queue_shas.return_value = {"queue"}
+        github.pulls.return_value = []
+        with self.assertRaisesRegex(RuntimeError, "also a merge-queue"):
+            gate.reconcile(github, "schedule", {})
+        self.assertEqual(
+            [call.args[:2] for call in github.publish.call_args_list],
+            [("queue", "failure")])
 
 
 class GitHubTest(unittest.TestCase):
@@ -240,6 +302,74 @@ class GitHubTest(unittest.TestCase):
         with patch.dict("os.environ", {"GITHUB_REPOSITORY": "sonic-net/sonic-swss",
                                        "GITHUB_TOKEN": "test-token"}):
             self.github = gate.GitHub()
+
+    def test_test_merge_event_maps_to_head_before_pr_list_error(self):
+        self.github.request = Mock(return_value=[{
+            "state": "open", "base": {"ref": "master"},
+            "head": {"sha": "head"}, "merge_commit_sha": "merge",
+        }])
+        self.github.queue_shas = Mock(return_value=set())
+        self.github.target_shas = Mock(
+            side_effect=RuntimeError("PR discovery failed"))
+        self.github.publish = Mock()
+        with self.assertRaisesRegex(RuntimeError, "PR discovery failed"):
+            gate.reconcile(self.github, "status", {"sha": "merge"})
+        self.assertEqual(
+            [call.args[:2] for call in self.github.publish.call_args_list],
+            [("head", "pending"), ("head", "failure")])
+
+    def test_check_event_head_survives_discovery_outage(self):
+        self.github.request = Mock(
+            side_effect=RuntimeError("Metadata unavailable"))
+        self.github.queue_shas = Mock(return_value=set())
+        self.github.target_shas = Mock(
+            side_effect=RuntimeError("PR discovery failed"))
+        self.github.publish = Mock()
+        event = {"check_run": {"head_sha": "merge", "pull_requests": [{
+            "head": {"sha": "head"}, "base": {"ref": "master"},
+        }]}}
+        with self.assertRaisesRegex(RuntimeError, "PR discovery failed"):
+            gate.reconcile(self.github, "check_run", event)
+        self.assertEqual(
+            [call.args[:2] for call in self.github.publish.call_args_list],
+            [("head", "pending"), ("head", "failure")])
+
+    def test_unfinished_queue_attempt_cannot_reuse_old_success(self):
+        run = {
+            "id": 2, "run_attempt": 2, "status": "in_progress",
+            "created_at": "2026-12-01T00:00:00Z",
+            "run_started_at": "2026-12-02T00:00:00Z",
+            "conclusion": None, "head_sha": "queue", "event": "merge_group",
+            "path": ".github/workflows/bazel.yml",
+            "head_repository": {"full_name": self.github.repository},
+        }
+        self.github.request = Mock(return_value={"workflow_runs": [run]})
+        self.assertEqual(
+            self.github.queue_result("queue", passing_queue(), {})[0],
+            "pending")
+
+    def test_queue_attempt_change_while_reading_jobs_is_pending(self):
+        run = {
+            "id": 2, "workflow_id": 1, "run_attempt": 1,
+            "created_at": "2026-12-01T00:00:00Z",
+            "run_started_at": "2026-12-01T00:00:00Z",
+            "status": "completed", "conclusion": "success",
+            "head_sha": "queue", "event": "merge_group",
+            "path": ".github/workflows/bazel.yml",
+            "head_repository": {"full_name": self.github.repository},
+        }
+        jobs = [{
+            "id": number, "run_id": 2, "head_sha": "queue", "name": name,
+            "status": "completed", "conclusion": "success",
+        } for number, name in enumerate(gate.QUEUE_CHECKS)]
+        self.github.request = Mock(side_effect=[
+            {"workflow_runs": [run]}, {"jobs": jobs},
+            {"workflow_runs": [{**run, "run_attempt": 2,
+                                "status": "in_progress", "conclusion": None}]},
+        ])
+        self.assertEqual(
+            self.github.queue_result("queue", passing_queue(), {})[0],
+            "pending")
 
     def test_paginated_prs_and_contexts_are_not_dropped(self):
         self.github.graphql = Mock(side_effect=[
@@ -288,9 +418,9 @@ class GitHubTest(unittest.TestCase):
                 [status(gate.CONTEXT, creator="github-actions")],
                 dry_run=False)
         self.assertEqual(
-                         [call.args[1]["state"]
-                          for call in self.github.request.call_args_list],
-                         ["pending", "success"])
+            [call.args[1]["state"]
+             for call in self.github.request.call_args_list],
+            ["pending", "success"])
 
     def test_failed_or_pending_rerun_revokes_a_passing_gate(self):
         self.github.request = Mock()

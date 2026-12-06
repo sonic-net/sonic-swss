@@ -88,9 +88,16 @@ results never pass the gate. Unchanged gate states are not reposted; a missing
 pending status is published explicitly. Evaluations sharing a head SHA are
 combined conservatively, retaining test-merge precedence as input. Actions checks
 must come from the intended workflow; independent producers cannot mask failures.
-CI read errors revoke readiness on known SHAs, and event targets are marked
-pending before evaluation. Revocation cannot be guaranteed if GitHub also
-rejects status writes.
+PR reconciliation failures revoke known PR-head statuses without invalidating
+independently evaluated queue commits; queue errors are isolated per SHA.
+Event PR metadata and an independent associated-PR lookup identify affected
+heads before repository-wide discovery, including test-merge-to-head mapping.
+Queue readiness requires the latest Bazel merge-group run/attempt to complete
+successfully and all configured gates to pass; unfinished or missing gates
+cannot reuse an earlier run's success. Run metadata is rechecked after reading
+the latest jobs. A SHA that is simultaneously a PR head and queue commit is
+blocked because one status cannot represent both policies independently.
+Revocation remains best effort if all target discovery or status writes fail.
 
 **Activation blocked:** GitHub Actions is a shared app, not a unique identity
 for this reporter. Another workflow can emit a check named `Merge readiness`.

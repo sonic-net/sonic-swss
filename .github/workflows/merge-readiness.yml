@@ -33,6 +33,7 @@ jobs:
     permissions:
       contents: read
       checks: read
+      actions: read
       pull-requests: read
       statuses: write
     steps:
