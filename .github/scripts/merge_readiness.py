@@ -75,6 +75,15 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }
 """ + COMMIT_FRAGMENT
+HEAD_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      number state baseRefName headRefOid
+    }
+  }
+}
+"""
 COMMIT_QUERY = """
 query($owner: String!, $name: String!, $sha: GitObjectID!) {
   repository(owner: $owner, name: $name) {
@@ -158,9 +167,9 @@ class GitHub:
                 if item["__typename"] == "CheckRun"] + self.status_contexts(
                     commit["oid"])
 
-    def pulls(self, numbers):
+    def pulls(self, numbers, query=PULL_QUERY):
         for number in sorted(set(numbers)):
-            pull = self.graphql(PULL_QUERY, number=number)["pullRequest"]
+            pull = self.graphql(query, number=number)["pullRequest"]
             if (pull and pull["state"] == "OPEN" and
                     pull["baseRefName"] == BASE_BRANCH):
                 yield pull
@@ -447,7 +456,8 @@ def resolve_targets(github, event_name, event):
         for pull in github.event_pulls(event_name, event):
             known_heads.add(pull["head"]["sha"])
             numbers.add(pull["number"])
-        return sorted({pull["headRefOid"] for pull in github.pulls(numbers)}
+        return sorted({pull["headRefOid"] for pull in
+                       github.pulls(numbers, query=HEAD_QUERY)}
                       if numbers else set())
     except Exception as error:
         if not known_heads:

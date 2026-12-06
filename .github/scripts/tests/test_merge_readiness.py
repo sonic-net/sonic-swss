@@ -316,6 +316,21 @@ class GitHubTest(unittest.TestCase):
                                        "GITHUB_TOKEN": "test-token"}):
             self.github = gate.GitHub()
 
+    def test_resolution_only_reads_metadata_with_limited_permissions(self):
+        self.github.event_pulls = Mock(return_value=[
+            {"number": 1, "head": {"sha": "old-head"}}])
+
+        def graphql(query, **variables):
+            if "statusCheckRollup" in query:
+                raise RuntimeError("Resource not accessible by integration")
+            return {"pullRequest": {
+                "number": 1, "state": "OPEN", "baseRefName": "master",
+                "headRefOid": "current-head"}}
+        self.github.graphql = Mock(side_effect=graphql)
+        self.assertEqual(gate.resolve_targets(
+            self.github, "status", {"sha": "merge"}), ["current-head"])
+        self.github.graphql.assert_called_once_with(gate.HEAD_QUERY, number=1)
+
     def test_test_merge_event_maps_to_head_before_pr_list_error(self):
         self.github.request = Mock(return_value=[{
             "number": 1, "state": "open", "base": {"ref": "master"},
