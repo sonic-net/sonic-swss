@@ -323,11 +323,18 @@ class GitHub:
             queue=True)
 
     def publish(self, sha, state, description, existing, dry_run):
-        current = matching(existing, CONTEXT, 15368)
         if self.published.get(sha) == state:
             return
+        if not existing and sha not in self.published:
+            try:
+                existing = self.status_contexts(sha)
+            except Exception as error:
+                print(f"Cannot read current readiness on {sha}: {error}",
+                      file=sys.stderr)
+        current = matching(existing, CONTEXT, 15368)
         if sha not in self.published and any(
                 item.get("state", "").lower() == state for item in current):
+            self.published[sha] = state
             return
         print(f"{sha}: {state}: {description}", flush=True)
         if not dry_run:
@@ -423,10 +430,10 @@ def changed_sha(event):
 
 
 def queue_run_key(run):
-    timestamp = (run.get("updated_at") if run["status"] in
-                 ("queued", "waiting", "pending", "requested") else
-                 run.get("run_started_at"))
-    return timestamp or run["created_at"], run["id"], run["run_attempt"]
+    timestamp = run.get("run_started_at") or run["created_at"]
+    # No completed success may hide an outstanding execution of this SHA.
+    return (run["status"] != "completed", timestamp,
+            run["id"], run["run_attempt"])
 
 
 def reconcile(github, event_name, event, dry_run=False):
@@ -464,8 +471,8 @@ def reconcile(github, event_name, event, dry_run=False):
         # This independent lookup can identify the event head even when the
         # repository-wide PR-list endpoint is unavailable.
         for sha in github.event_head_shas(event_name, event):
+            targets.add(sha)
             if sha not in queue_targets:
-                targets.add(sha)
                 github.publish(
                     sha, "pending", "Rechecking required CI", [], dry_run)
         for sha in github.target_shas():

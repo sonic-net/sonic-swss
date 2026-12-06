@@ -400,6 +400,7 @@ class GitHubTest(unittest.TestCase):
 
     def test_dry_run_and_unchanged_status_do_not_write(self):
         self.github.request = Mock()
+        self.github.status_contexts = Mock(return_value=[])
         self.github.publish("head", "success", "passed", [], dry_run=True)
         existing = [status(gate.CONTEXT, creator="github-actions")]
         self.github.publish("head", "success", "passed",
@@ -409,6 +410,7 @@ class GitHubTest(unittest.TestCase):
     def test_pending_is_published_and_stale_observation_cannot_hide_completion(
             self):
         self.github.request = Mock()
+        self.github.status_contexts = Mock(return_value=[])
         with patch.dict("os.environ", {"GITHUB_SERVER_URL": "https://github.com",
                                        "GITHUB_RUN_ID": "123"}):
             self.github.publish("head", "pending",
@@ -421,6 +423,22 @@ class GitHubTest(unittest.TestCase):
             [call.args[1]["state"]
              for call in self.github.request.call_args_list],
             ["pending", "success"])
+
+    def test_existing_pending_preserves_completion(self):
+        self.github.request = Mock()
+        pending = status(gate.CONTEXT, "PENDING", creator="github-actions")
+        self.github.status_contexts = Mock(return_value=[pending])
+        with patch.dict("os.environ", {
+                "GITHUB_SERVER_URL": "https://github.com",
+                "GITHUB_RUN_ID": "123"}):
+            for _ in range(2):
+                self.github.publish("head", "pending", "waiting", [], False)
+            self.github.request.assert_not_called()
+            self.github.publish(
+                "head", "success", "passed",
+                [status(gate.CONTEXT, creator="github-actions")], False)
+        self.assertEqual(
+            self.github.request.call_args.args[1]["state"], "success")
 
     def test_failed_or_pending_rerun_revokes_a_passing_gate(self):
         self.github.request = Mock()
