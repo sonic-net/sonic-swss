@@ -84,8 +84,19 @@ on CI events, including Bazel workflow completion. It does not subscribe to
 A 15-minute scheduled reconciliation catches missed events and
 coalesced workflow runs. This avoids holding a hosted runner while waiting for
 Azure pipelines that can exceed GitHub's six-hour job limit. Missing or pending
-results never pass the gate. Unchanged gate states are not reposted, and an
-absent pending status is left absent, which also blocks merging.
+results never pass the gate. Unchanged gate states are not reposted; a missing
+pending status is published explicitly. Evaluations sharing a head SHA are
+combined conservatively, retaining test-merge precedence as input. Actions checks
+must come from the intended workflow; independent producers cannot mask failures.
+CI read errors revoke readiness on known SHAs, and event targets are marked
+pending before evaluation. Revocation cannot be guaranteed if GitHub also
+rejects status writes.
+
+**Activation blocked:** GitHub Actions is a shared app, not a unique identity
+for this reporter. Another workflow can emit a check named `Merge readiness`.
+Do not replace existing required checks or activate aggregate enforcement until
+a separately trusted reporter identity is configured. This decision is deferred;
+the steps below describe the intended rollout, not permission to activate it now.
 
 After this change is merged, a repository administrator must:
 
