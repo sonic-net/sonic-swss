@@ -69,7 +69,8 @@ On PR heads, the status preserves the existing mandatory checks: the Azure
 pipeline and its AMD64, ARM64, ARMHF, Docker and VS-test checks, EasyCLA,
 Semgrep, and VS coverage. Bazel is **not mandatory on PRs**. If a required
 check has reported against the test-merge commit, that result takes precedence
-over its PR-head result. Expected GitHub App identities are preserved for
+only over the same producer's PR-head result. Other producers' head results
+remain required. Expected GitHub App identities are preserved for
 EasyCLA, Semgrep and coverage.
 
 On queue commits, the status requires successful `Bazel production (AMD64)`
@@ -83,8 +84,9 @@ commit-associated PR lookup. Bazel merge-group workflow events reconcile
 only their queue SHA, without enumerating PRs or queue refs. There are no
 scheduled or full-repository scans. Manual runs require a `pull_request`
 number; rerun the relevant CI workflow to retry queue reconciliation.
-Concurrency is scoped to the event SHA or manual PR so unrelated events
-cannot replace one another's pending runs.
+A read-only job resolves the publication SHAs first. Report jobs serialize
+fresh evaluation and publication by destination SHA across PR-head,
+test-merge, and manual events, with independent jobs for unrelated SHAs.
 This avoids holding a hosted runner while waiting for
 Azure pipelines that can exceed GitHub's six-hour job limit. Missing or pending
 results never pass the gate. Unchanged gate states are not reposted; a missing
@@ -98,7 +100,8 @@ heads without repository-wide discovery, including test-merge-to-head mapping.
 Queue readiness requires the latest Bazel merge-group run/attempt to complete
 successfully and all configured gates to pass; unfinished or missing gates
 cannot reuse an earlier run's success. Run metadata is rechecked after reading
-the latest jobs. A queue SHA also identified as a PR head in the event payload is blocked
+the latest jobs. Delayed events from older executions cannot override
+verified completion of the current run. A queue SHA also identified as a PR head in the event payload is blocked
 because one status cannot represent both policies independently.
 Revocation remains best effort if all target discovery or status writes fail.
 

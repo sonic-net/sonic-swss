@@ -122,6 +122,16 @@ class PolicyTest(unittest.TestCase):
         head.append(check("Semgrep", "FAILURE", identifier=2))
         self.assertEqual(gate.evaluate(head, [check("Semgrep")])[0], "success")
 
+    def test_test_merge_success_preserves_other_head_producer_failures(self):
+        head = passing_pr()
+        head[0]["conclusion"] = "FAILURE"
+        merge = [check("Azure.sonic-swss", app_id=101482)]
+        self.assertEqual(gate.evaluate(head, merge)[0], "failure")
+        merge.append(check("Azure.sonic-swss", app_id=9426))
+        self.assertEqual(gate.evaluate(head, merge)[0], "success")
+        head.append(status("Azure.sonic-swss", "FAILURE", creator="azure"))
+        self.assertEqual(gate.evaluate(head, merge)[0], "failure")
+
     def test_pr_accepts_native_skipped_and_neutral_conclusions(self):
         for conclusion in ("SKIPPED", "NEUTRAL"):
             contexts = passing_pr()
@@ -197,6 +207,46 @@ class ReconciliationTest(unittest.TestCase):
         self.github.event_pulls.return_value = []
         gate.reconcile(self.github, "status", {})
         self.github.pulls.assert_not_called()
+        self.github.publish.assert_not_called()
+
+    def test_resolution_only_returns_current_publication_heads(self):
+        self.github.pulls.return_value[0]["headRefOid"] = "new-head"
+        self.assertEqual(gate.resolve_targets(
+            self.github, "status", {"sha": "merge"}), ["new-head"])
+        self.github.contexts.assert_not_called()
+        self.github.publish.assert_not_called()
+
+    def test_resolution_error_retries_known_heads_without_publishing(self):
+        self.github.pulls.side_effect = RuntimeError("Unavailable")
+        self.assertEqual(gate.resolve_targets(
+            self.github, "status", {"sha": "merge"}), ["head"])
+        self.github.publish.assert_not_called()
+
+    def test_locked_run_skips_heads_that_changed_after_resolution(self):
+        self.github.pulls.return_value = [
+            {"number": 1, "headRefOid": "new-head"}]
+        gate.reconcile(self.github, "status", {"sha": "merge"},
+                       target_sha="head")
+        self.github.contexts.assert_not_called()
+        self.github.publish.assert_not_called()
+
+    def test_locked_discovery_failure_revokes_only_its_target(self):
+        self.github.event_pulls.side_effect = RuntimeError("Unavailable")
+        with self.assertRaisesRegex(RuntimeError, "Unavailable"):
+            gate.reconcile(self.github, "status", {"sha": "merge"},
+                           target_sha="head")
+        self.assertEqual(
+            [call.args[:2] for call in self.github.publish.call_args_list],
+            [("head", "failure")])
+
+    def test_queue_resolution_rejects_a_different_locked_target(self):
+        event = self.queue_event("queue")
+        self.assertEqual(gate.resolve_targets(
+            self.github, "workflow_run", event), ["queue"])
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            gate.reconcile(self.github, "workflow_run", event,
+                           target_sha="other-queue")
+        self.github.event_pulls.assert_not_called()
         self.github.publish.assert_not_called()
 
     def test_inconsistent_pr_snapshot_cannot_publish_success(self):
@@ -331,6 +381,29 @@ class GitHubTest(unittest.TestCase):
         self.assertEqual(
             self.github.queue_result("queue", passing_queue(), {})[0],
             "pending")
+
+    def test_older_run_in_progress_event_cannot_replace_latest_success(self):
+        run = {
+            "id": 2, "workflow_id": 1, "run_attempt": 1,
+            "created_at": "2026-12-02T00:00:00Z",
+            "run_started_at": "2026-12-02T00:00:00Z",
+            "status": "completed", "conclusion": "success",
+            "head_sha": "queue", "event": "merge_group",
+            "path": ".github/workflows/bazel.yml",
+        }
+        older = {
+            **run, "id": 1, "status": "in_progress", "conclusion": None,
+            "created_at": "2026-12-01T00:00:00Z",
+            "run_started_at": "2026-12-01T00:00:00Z",
+        }
+        jobs = [{
+            "id": number, "run_id": 2, "head_sha": "queue", "name": name,
+            "status": "completed", "conclusion": "success",
+        } for number, name in enumerate(gate.QUEUE_CHECKS)]
+        self.github.latest_queue_run = Mock(return_value=run)
+        self.github.request = Mock(return_value={"jobs": jobs})
+        self.assertEqual(self.github.queue_result(
+            "queue", [], {"workflow_run": older})[0], "success")
 
     def test_targeted_pr_queries_and_context_pagination(self):
         self.github.graphql = Mock(side_effect=[

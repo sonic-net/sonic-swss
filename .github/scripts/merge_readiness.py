@@ -268,7 +268,8 @@ class GitHub:
                 not run or (
                     (run["id"] != event_run["id"] or
                      run["run_attempt"] < event_run["run_attempt"]) and
-                    queue_run_key(run) < queue_run_key(event_run))):
+                    queue_execution_key(run) <
+                    queue_execution_key(event_run))):
             return "pending", "Waiting for the latest Bazel run metadata"
         if not run or run["status"] != "completed":
             return "pending", "Waiting for the latest Bazel queue run"
@@ -337,6 +338,16 @@ class GitHub:
             time.sleep(1)
 
 
+def producer(item):
+    if item["__typename"] == "CheckRun":
+        suite = item["checkSuite"]
+        workflow = ((suite.get("workflowRun") or {}).get("workflow") or {})
+        return ("CheckRun", (suite.get("app") or {}).get("databaseId"),
+                workflow.get("resourcePath"))
+    creator = item.get("creator") or {}
+    return ("StatusContext", creator.get("__typename"), creator.get("login"))
+
+
 def matching(contexts, name, app_id):
     checks = {}
     statuses = {}
@@ -349,18 +360,18 @@ def matching(contexts, name, app_id):
             if name in WORKFLOW_PATHS and path != WORKFLOW_PATHS[name]:
                 continue
             if app_id is None or app.get("databaseId") == app_id:
-                producer = (app.get("databaseId"), path)
-                if (producer not in checks or
-                        item["databaseId"] > checks[producer]["databaseId"]):
-                    checks[producer] = item
+                source = producer(item)
+                if (source not in checks or
+                        item["databaseId"] > checks[source]["databaseId"]):
+                    checks[source] = item
         elif item["__typename"] == "StatusContext" and item["context"] == name:
             creator = item.get("creator") or {}
             if app_id is None or (creator.get("__typename") == "Bot" and
                                   creator.get("login") == APP_LOGINS[app_id]):
-                producer = (creator.get("__typename"), creator.get("login"))
-                if (producer not in statuses or
-                        item["createdAt"] > statuses[producer]["createdAt"]):
-                    statuses[producer] = item
+                source = producer(item)
+                if (source not in statuses or
+                        item["createdAt"] > statuses[source]["createdAt"]):
+                    statuses[source] = item
     return list(checks.values()) + [
         item for item in statuses.values()
         if name not in WORKFLOW_PATHS or item["state"].upper() != "SUCCESS"]
@@ -381,8 +392,11 @@ def evaluate(head_contexts, merge_contexts=None, queue=False):
     requirements = QUEUE_CHECKS if queue else PR_CHECKS
     states = {}
     for name, app_id in requirements.items():
-        selected = (matching(merge_contexts or [], name, app_id) or
-                    matching(head_contexts, name, app_id))
+        selected = matching(merge_contexts or [], name, app_id)
+        merge_producers = {producer(item) for item in selected}
+        selected += [
+            item for item in matching(head_contexts, name, app_id)
+            if producer(item) not in merge_producers]
         observed = [result(item, queue) for item in selected]
         states[name] = ("failure" if "failure" in observed else
                         "pending" if not observed or "pending" in observed
@@ -413,18 +427,43 @@ def changed_sha(event):
             (event.get("workflow_run") or {}).get("head_sha"))
 
 
-def queue_run_key(run):
+def queue_execution_key(run):
     timestamp = run.get("run_started_at") or run["created_at"]
+    return (timestamp, run["id"], run["run_attempt"])
+
+
+def queue_run_key(run):
     # No completed success may hide an outstanding execution of this SHA.
-    return (run["status"] != "completed", timestamp,
-            run["id"], run["run_attempt"])
+    return (run["status"] != "completed", *queue_execution_key(run))
 
 
-def reconcile(github, event_name, event, dry_run=False):
+def resolve_targets(github, event_name, event):
+    queue_sha = event_queue_sha(event_name, event)
+    if queue_sha:
+        return [queue_sha]
+    known_heads = set()
+    numbers = set()
+    try:
+        for pull in github.event_pulls(event_name, event):
+            known_heads.add(pull["head"]["sha"])
+            numbers.add(pull["number"])
+        return sorted({pull["headRefOid"] for pull in github.pulls(numbers)}
+                      if numbers else set())
+    except Exception as error:
+        if not known_heads:
+            raise
+        # Retry under each known head's writer lock, never publish here.
+        print(f"Cannot resolve current PR heads: {error}", file=sys.stderr)
+        return sorted(known_heads)
+
+
+def reconcile(github, event_name, event, dry_run=False, target_sha=None):
     errors = []
     queue_targets = set()
     event_sha = event_queue_sha(event_name, event)
     if event_sha:
+        if target_sha is not None and event_sha != target_sha:
+            raise ValueError("Queue target does not match the event SHA")
         queue_targets.add(event_sha)
 
     def revoke(targets, error):
@@ -437,7 +476,7 @@ def reconcile(github, event_name, event, dry_run=False):
                 print(f"Cannot revoke readiness on {sha}: {write_error}",
                       file=sys.stderr)
 
-    targets = set()
+    targets = {target_sha} if target_sha is not None else set()
     for sha in sorted(queue_targets):
         try:
             references = event["workflow_run"].get("pull_requests") or []
@@ -458,11 +497,14 @@ def reconcile(github, event_name, event, dry_run=False):
     try:
         numbers = set()
         for pull in github.event_pulls(event_name, event):
-            targets.add(pull["head"]["sha"])
+            if target_sha is None or pull["head"]["sha"] == target_sha:
+                targets.add(pull["head"]["sha"])
             numbers.add(pull["number"])
         reports = {}
         pulls = list(github.pulls(numbers)) if numbers else []
         for pull in pulls:
+            if target_sha is not None and pull["headRefOid"] != target_sha:
+                continue
             targets.add(pull["headRefOid"])
             if pull["headRefOid"] in queue_targets:
                 error = RuntimeError("A PR head is also a merge-queue commit")
@@ -499,9 +541,24 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--dry-run", action="store_true",
                         help="Read checks without publishing statuses")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--resolve-targets", action="store_true",
+                      help="Write affected SHAs to the Actions job output")
+    mode.add_argument("--target-sha",
+                      help="Publish only to the SHA locked by the report job")
     args = parser.parse_args()
+    if not args.resolve_targets and not args.target_sha and not args.dry_run:
+        parser.error("--target-sha is required when publishing statuses")
     event = json.loads(Path(os.environ["GITHUB_EVENT_PATH"]).read_text())
-    reconcile(GitHub(), os.environ["GITHUB_EVENT_NAME"], event, args.dry_run)
+    github = GitHub()
+    event_name = os.environ["GITHUB_EVENT_NAME"]
+    if args.resolve_targets:
+        targets = [{"sha": sha} for sha in
+                   resolve_targets(github, event_name, event)]
+        with Path(os.environ["GITHUB_OUTPUT"]).open("a") as output:
+            output.write(f"targets={json.dumps(targets)}\n")
+    else:
+        reconcile(github, event_name, event, args.dry_run, args.target_sha)
 
 
 if __name__ == "__main__":
