@@ -64,16 +64,13 @@ fragment Checks on Commit {
   }
 }
 """
-PULLS_QUERY = """
-query($owner: String!, $name: String!, $cursor: String, $base: String!) {
+PULL_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
-    pullRequests(first: 50, after: $cursor, states: OPEN, baseRefName: $base) {
-      nodes {
-        number headRefOid
-        commits(last: 1) { nodes { commit { ...Checks } } }
-        potentialMergeCommit { ...Checks }
-      }
-      pageInfo { hasNextPage endCursor }
+    pullRequest(number: $number) {
+      number state baseRefName headRefOid
+      commits(last: 1) { nodes { commit { ...Checks } } }
+      potentialMergeCommit { ...Checks }
     }
   }
 }
@@ -161,40 +158,23 @@ class GitHub:
                 if item["__typename"] == "CheckRun"] + self.status_contexts(
                     commit["oid"])
 
-    def pulls(self):
-        cursor = None
-        while True:
-            connection = self.graphql(PULLS_QUERY, cursor=cursor,
-                                      base=BASE_BRANCH)["pullRequests"]
-            yield from connection["nodes"]
-            if not connection["pageInfo"]["hasNextPage"]:
-                return
-            cursor = connection["pageInfo"]["endCursor"]
+    def pulls(self, numbers):
+        for number in sorted(set(numbers)):
+            pull = self.graphql(PULL_QUERY, number=number)["pullRequest"]
+            if (pull and pull["state"] == "OPEN" and
+                    pull["baseRefName"] == BASE_BRANCH):
+                yield pull
 
-    def queue_shas(self):
-        refs = self.request(
-            f"{self.api}/repos/{self.repository}/git/matching-refs/"
-            f"heads/gh-readonly-queue/{BASE_BRANCH}/")
-        return {ref["object"]["sha"] for ref in refs
-                if ref["ref"].startswith(QUEUE_PREFIX)}
-
-    def target_shas(self):
-        page = 1
-        while True:
-            pulls = self.request(
-                f"{self.api}/repos/{self.repository}/pulls"
-                f"?state=open&base={BASE_BRANCH}&per_page=100&page={page}")
-            for pull in pulls:
-                yield pull["head"]["sha"]
-            if len(pulls) < 100:
-                return
-            page += 1
-
-    def event_head_shas(self, event_name, event):
+    def event_pulls(self, event_name, event):
         repo_url = f"{self.api}/repos/{self.repository}"
         references = []
         if event_name == "pull_request_target":
             references = [event.get("pull_request") or {}]
+        elif event_name == "workflow_dispatch":
+            number = int((event.get("inputs") or {}).get("pull_request") or 0)
+            if number <= 0:
+                raise ValueError("A positive pull_request number is required")
+            references = [self.request(f"{repo_url}/pulls/{number}")]
         elif event_name in ("check_run", "workflow_run"):
             references = (event.get(event_name) or {}
                           ).get("pull_requests") or []
@@ -202,32 +182,28 @@ class GitHub:
         for pull in references:
             base = pull.get("base") or {}
             repository = base.get("repo") or {}
-            if (base.get("ref") == BASE_BRANCH and
+            if (pull.get("number") and pull.get("state", "open") == "open" and
+                    base.get("ref") == BASE_BRANCH and
                     repository.get("full_name", self.repository) ==
                     self.repository and
                     repository.get("url", repo_url) == repo_url and
                     (pull.get("head") or {}).get("sha")):
                 found = True
-                yield pull["head"]["sha"]
+                yield pull
         sha = changed_sha(event)
         if found or not sha or event_queue_sha(event_name, event):
             return
         page = 1
         while True:
-            try:
-                pulls = self.request(
-                    f"{self.api}/repos/{self.repository}/commits/{sha}/pulls"
-                    f"?per_page=100&page={page}")
-            except Exception as error:
-                print(f"Cannot discover event PR heads: {error}",
-                      file=sys.stderr)
-                return
+            pulls = self.request(
+                f"{repo_url}/commits/{sha}/pulls"
+                f"?per_page=100&page={page}")
             for pull in pulls:
                 if (pull["state"] == "open" and
                         pull["base"]["ref"] == BASE_BRANCH and
                         sha in (pull["head"]["sha"],
                                 pull.get("merge_commit_sha"))):
-                    yield pull["head"]["sha"]
+                    yield pull
             if len(pulls) < 100:
                 return
             page += 1
@@ -461,24 +437,12 @@ def reconcile(github, event_name, event, dry_run=False):
                 print(f"Cannot revoke readiness on {sha}: {write_error}",
                       file=sys.stderr)
 
-    metadata_error = None
-    try:
-        queue_targets.update(github.queue_shas())
-    except Exception as error:
-        metadata_error = error
     targets = set()
-    try:
-        # This independent lookup can identify the event head even when the
-        # repository-wide PR-list endpoint is unavailable.
-        for sha in github.event_head_shas(event_name, event):
-            targets.add(sha)
-        for sha in github.target_shas():
-            targets.add(sha)
-    except Exception as error:
-        metadata_error = error
     for sha in sorted(queue_targets):
         try:
-            if sha in targets:
+            references = event["workflow_run"].get("pull_requests") or []
+            if any((pull.get("head") or {}).get("sha") == sha
+                   for pull in references):
                 raise RuntimeError("A PR head is also a merge-queue commit")
             contexts = github.status_contexts(sha)
             state, description = github.queue_result(sha, contexts, event)
@@ -486,12 +450,18 @@ def reconcile(github, event_name, event, dry_run=False):
         except Exception as error:
             revoke({sha}, error)
 
-    if metadata_error is not None:
-        revoke(targets - queue_targets, metadata_error)
-        raise metadata_error
+    if queue_targets:
+        if errors:
+            raise errors[0]
+        print("Reconciled 0 PRs and 1 merge-queue commit.", flush=True)
+        return
     try:
+        numbers = set()
+        for pull in github.event_pulls(event_name, event):
+            targets.add(pull["head"]["sha"])
+            numbers.add(pull["number"])
         reports = {}
-        pulls = list(github.pulls())
+        pulls = list(github.pulls(numbers)) if numbers else []
         for pull in pulls:
             targets.add(pull["headRefOid"])
             if pull["headRefOid"] in queue_targets:

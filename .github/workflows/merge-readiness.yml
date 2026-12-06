@@ -10,12 +10,18 @@ on:
   workflow_run:
     workflows: [Bazel, Semgrep]
     types: [requested, in_progress, completed]
-  schedule:
-    - cron: '*/15 * * * *'
   workflow_dispatch:
+    inputs:
+      pull_request:
+        description: 'Open PR number targeting master'
+        required: true
+        type: string
 
 concurrency:
-  group: merge-readiness
+  group: >-
+    merge-readiness-${{ github.event.pull_request.head.sha ||
+    github.event.check_run.head_sha || github.event.workflow_run.head_sha ||
+    github.event.sha || github.event.inputs.pull_request || github.run_id }}
   cancel-in-progress: false
 
 permissions:

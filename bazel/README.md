@@ -78,11 +78,14 @@ cancelled or neutral Bazel jobs do not satisfy the queue policy. Other workflows
 do not subscribe to `merge_group`; the Azure push trigger already includes
 only `master` and release branches, not `gh-readonly-queue/*`.
 
-The reporter reconciles all open PRs targeting `master` and current queue refs
-on CI events, including Bazel workflow completion. It does not subscribe to
-`merge_group` itself, keeping its write-enabled workflow off queue refs.
-A 15-minute scheduled reconciliation catches missed events and
-coalesced workflow runs. This avoids holding a hosted runner while waiting for
+The reporter reconciles only the PRs identified by a CI event or its
+commit-associated PR lookup. Bazel merge-group workflow events reconcile
+only their queue SHA, without enumerating PRs or queue refs. There are no
+scheduled or full-repository scans. Manual runs require a `pull_request`
+number; rerun the relevant CI workflow to retry queue reconciliation.
+Concurrency is scoped to the event SHA or manual PR so unrelated events
+cannot replace one another's pending runs.
+This avoids holding a hosted runner while waiting for
 Azure pipelines that can exceed GitHub's six-hour job limit. Missing or pending
 results never pass the gate. Unchanged gate states are not reposted; a missing
 pending status is published explicitly. Evaluations sharing a head SHA are
@@ -91,12 +94,12 @@ must come from the intended workflow; independent producers cannot mask failures
 PR reconciliation failures revoke known PR-head statuses without invalidating
 independently evaluated queue commits; queue errors are isolated per SHA.
 Event PR metadata and an independent associated-PR lookup identify affected
-heads before repository-wide discovery, including test-merge-to-head mapping.
+heads without repository-wide discovery, including test-merge-to-head mapping.
 Queue readiness requires the latest Bazel merge-group run/attempt to complete
 successfully and all configured gates to pass; unfinished or missing gates
 cannot reuse an earlier run's success. Run metadata is rechecked after reading
-the latest jobs. A SHA that is simultaneously a PR head and queue commit is
-blocked because one status cannot represent both policies independently.
+the latest jobs. A queue SHA also identified as a PR head in the event payload is blocked
+because one status cannot represent both policies independently.
 Revocation remains best effort if all target discovery or status writes fail.
 
 **Activation blocked:** GitHub Actions is a shared app, not a unique identity
@@ -107,7 +110,7 @@ the steps below describe the intended rollout, not permission to activate it now
 
 After this change is merged, a repository administrator must:
 
-1. Run `Merge readiness` manually once and verify its reports on existing PRs.
+1. Run `Merge readiness` manually with a `pull_request` number and verify its status.
 2. Replace the individual required status checks in the `master` protection
    rule with **only** `Merge readiness`, selecting GitHub Actions as its source.
    Do not additionally require the individual Bazel checks: that would also
