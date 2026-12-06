@@ -42,5 +42,6 @@ swss_cc_binary(
         "//lib:production_headers",
         "//warmrestart:production_headers",
         "@swss_debian//libjemalloc-dev:libjemalloc",
+        "@swss_debian//libyaml-cpp-dev:libyaml-cpp",
     ],
 )
