@@ -145,16 +145,21 @@ class GitHub:
         return result["data"]["repository"]
 
     def contexts(self, commit):
-        if not commit or not commit.get("statusCheckRollup"):
+        if not commit:
             return []
-        connection = commit["statusCheckRollup"]["contexts"]
-        contexts = list(connection["nodes"])
-        while connection["pageInfo"]["hasNextPage"]:
-            result = self.graphql(MORE_CONTEXTS_QUERY, sha=commit["oid"],
-                                  cursor=connection["pageInfo"]["endCursor"])
-            connection = result["object"]["statusCheckRollup"]["contexts"]
+        contexts = []
+        if commit.get("statusCheckRollup"):
+            connection = commit["statusCheckRollup"]["contexts"]
             contexts.extend(connection["nodes"])
-        return contexts
+            while connection["pageInfo"]["hasNextPage"]:
+                result = self.graphql(
+                    MORE_CONTEXTS_QUERY, sha=commit["oid"],
+                    cursor=connection["pageInfo"]["endCursor"])
+                connection = result["object"]["statusCheckRollup"]["contexts"]
+                contexts.extend(connection["nodes"])
+        return [item for item in contexts
+                if item["__typename"] == "CheckRun"] + self.status_contexts(
+                    commit["oid"])
 
     def pulls(self):
         cursor = None
@@ -456,43 +461,25 @@ def reconcile(github, event_name, event, dry_run=False):
                 print(f"Cannot revoke readiness on {sha}: {write_error}",
                       file=sys.stderr)
 
-    failed_queues = set()
-    for sha in sorted(queue_targets):
-        try:
-            github.publish(
-                sha, "pending", "Rechecking required CI", [], dry_run)
-        except Exception as error:
-            failed_queues.add(sha)
-            revoke({sha}, error)
+    metadata_error = None
     try:
         queue_targets.update(github.queue_shas())
     except Exception as error:
-        errors.append(error)
+        metadata_error = error
     targets = set()
-    metadata_error = None
     try:
         # This independent lookup can identify the event head even when the
         # repository-wide PR-list endpoint is unavailable.
         for sha in github.event_head_shas(event_name, event):
             targets.add(sha)
-            if sha not in queue_targets:
-                github.publish(
-                    sha, "pending", "Rechecking required CI", [], dry_run)
         for sha in github.target_shas():
             targets.add(sha)
-        if changed_sha(event) in targets:
-            github.publish(changed_sha(event), "pending",
-                           "Rechecking required CI", [], dry_run)
     except Exception as error:
         metadata_error = error
-        revoke(targets - queue_targets, error)
-    for sha in sorted(queue_targets - failed_queues):
+    for sha in sorted(queue_targets):
         try:
             if sha in targets:
                 raise RuntimeError("A PR head is also a merge-queue commit")
-            if changed_sha(event) == sha and sha != event_sha:
-                github.publish(sha, "pending",
-                               "Rechecking required CI", [], dry_run)
             contexts = github.status_contexts(sha)
             state, description = github.queue_result(sha, contexts, event)
             github.publish(sha, state, description, contexts, dry_run)
@@ -500,7 +487,8 @@ def reconcile(github, event_name, event, dry_run=False):
             revoke({sha}, error)
 
     if metadata_error is not None:
-        raise errors[0]
+        revoke(targets - queue_targets, metadata_error)
+        raise metadata_error
     try:
         reports = {}
         pulls = list(github.pulls())

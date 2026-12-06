@@ -316,7 +316,7 @@ class GitHubTest(unittest.TestCase):
             gate.reconcile(self.github, "status", {"sha": "merge"})
         self.assertEqual(
             [call.args[:2] for call in self.github.publish.call_args_list],
-            [("head", "pending"), ("head", "failure")])
+            [("head", "failure")])
 
     def test_check_event_head_survives_discovery_outage(self):
         self.github.request = Mock(
@@ -332,7 +332,7 @@ class GitHubTest(unittest.TestCase):
             gate.reconcile(self.github, "check_run", event)
         self.assertEqual(
             [call.args[:2] for call in self.github.publish.call_args_list],
-            [("head", "pending"), ("head", "failure")])
+            [("head", "failure")])
 
     def test_unfinished_queue_attempt_cannot_reuse_old_success(self):
         run = {
@@ -387,10 +387,51 @@ class GitHubTest(unittest.TestCase):
             "hasNextPage": True, "endCursor": "next-check"}
         extra = commit("head", [check("Semgrep")])
         self.github.graphql = Mock(return_value={"object": extra})
+        self.github.status_contexts = Mock(return_value=[])
         self.assertEqual([item["name"] for item in self.github.contexts(value)],
                          ["unrelated", "Semgrep"])
         self.assertEqual(
             self.github.graphql.call_args.kwargs["cursor"], "next-check")
+
+    def test_status_history_retains_independent_producer_failure(self):
+        latest = status("Azure.sonic-swss", creator="producer-a")
+        failed = status("Azure.sonic-swss", "FAILURE", creator="producer-b")
+        self.github.status_contexts = Mock(return_value=[latest, failed])
+        contexts = self.github.contexts(
+            commit("head", passing_pr() + [latest]))
+        self.assertEqual(gate.evaluate(contexts)[0], "failure")
+
+    def test_queue_discovery_failure_does_not_publish_pr_success(self):
+        github = client()
+        github.target_shas.return_value = ["head"]
+        github.queue_shas.side_effect = RuntimeError("Queue discovery failed")
+        github.pulls.return_value = [{
+            "number": 1, "headRefOid": "head",
+            "commits": {"nodes": [{"commit": commit("head", passing_pr())}]},
+            "potentialMergeCommit": None,
+        }]
+        with self.assertRaisesRegex(RuntimeError, "Queue discovery failed"):
+            gate.reconcile(github, "schedule", {})
+        self.assertEqual(
+            [call.args[:2] for call in github.publish.call_args_list],
+            [("head", "failure")])
+
+    def test_successful_targeted_event_does_not_write_transient_pending(self):
+        github = client()
+        github.target_shas.return_value = ["head"]
+        github.event_head_shas.return_value = ["head"]
+        github.queue_shas.return_value = set()
+        github.pulls.return_value = [{
+            "number": 1, "headRefOid": "head",
+            "commits": {"nodes": [{"commit": commit("head", passing_pr())}]},
+            "potentialMergeCommit": None,
+        }]
+        github.contexts.side_effect = lambda value: (
+            value["statusCheckRollup"]["contexts"]["nodes"] if value else [])
+        gate.reconcile(github, "status", {"sha": "head"})
+        self.assertEqual(
+            [call.args[:2] for call in github.publish.call_args_list],
+            [("head", "success")])
 
     def test_partial_graphql_errors_cannot_be_treated_as_success(self):
         self.github.request = Mock(return_value={"data": {"repository": {}},
