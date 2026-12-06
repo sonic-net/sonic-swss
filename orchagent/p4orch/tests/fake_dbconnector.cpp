@@ -47,6 +47,12 @@ DBConnector::DBConnector(const std::string &dbName, unsigned int timeout, bool i
     }
 }
 
+DBConnector::DBConnector(const std::string &dbName, unsigned int timeout, bool isTcpConn,
+                         const std::string &netns, bool authenticate)
+    : DBConnector(dbName, timeout, isTcpConn)
+{
+}
+
 DBConnector::DBConnector(int dbId, const std::string &unixPath, unsigned int timeout) : m_dbId(dbId)
 {
 }
