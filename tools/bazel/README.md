@@ -151,7 +151,7 @@ callers must apply the same [Rust toolchain settings](../../bazel/external-modul
 ## Runtime and debug packages
 
 `//dist:swss_pkg` contains 29 C++ programs, `countersyncd`, two Python helpers,
-32 Lua files and `netbouncer.json`, at the paths from Automake and
+28 Lua files and `netbouncer.json`, at the paths from Automake and
 `debian/swss.install`. [dist/BUILD.bazel](../../dist/BUILD.bazel) declares the
 program and data lists, including the three VS Lua names that install Mellanox
 implementations. Keep these lists in sync when adding installed files.

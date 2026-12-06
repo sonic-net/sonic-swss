@@ -147,7 +147,7 @@ interface; they do not start the daemon or validate a container image.
 ## Runtime and debug package validation
 
 Each native AMD64/ARM64 production job builds the runtime and detached-symbol
-targets and checks all 65 installed files and 30 ELF/debug pairs, including C++
+targets and checks all 61 installed files and 30 ELF/debug pairs, including C++
 and Rust source lookup with GDB. Package validation is part of the production
 check, after the independent C++ and Rust artifacts have been uploaded.
 

@@ -1,5 +1,6 @@
 """Keep runtime expectations independent of the handwritten package rules."""
 
+import ast
 import copy
 import hashlib
 import importlib.util
@@ -15,6 +16,22 @@ SPEC = importlib.util.spec_from_file_location("verify_runtime_package", BAZEL_DI
 PACKAGE = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(PACKAGE)
 REVISION = "a" * 40
+
+
+class RuntimeSourceTest(unittest.TestCase):
+    def test_declared_runtime_lua_sources_exist(self):
+        root = BAZEL_DIRECTORY.parent
+        declarations = {}
+        for node in ast.parse((root / "dist/BUILD.bazel").read_text()).body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target = node.targets[0]
+                if isinstance(target, ast.Name) and target.id in ("LUA_FILES", "LUA_INSTALL_ALIASES"):
+                    declarations[target.id] = ast.literal_eval(node.value)
+        for label in declarations["LUA_FILES"]:
+            source = declarations["LUA_INSTALL_ALIASES"].get(label, label)
+            package, name = source.removeprefix("//").split(":")
+            with self.subTest(label=label):
+                self.assertTrue((root / package / name).is_file(), "missing runtime source: " + source)
 
 
 class RuntimeInventoryTest(unittest.TestCase):
