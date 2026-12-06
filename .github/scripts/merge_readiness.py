@@ -284,7 +284,10 @@ class GitHub:
             ((event_run.get("path") or "").split("@", 1)[0] ==
              ".github/workflows/bazel.yml" or same_workflow))
         if bazel_event and (
-                not run or queue_run_key(run) < queue_run_key(event_run)):
+                not run or (
+                    (run["id"], run["run_attempt"]) !=
+                    (event_run["id"], event_run["run_attempt"]) and
+                    queue_run_key(run) < queue_run_key(event_run))):
             return "pending", "Waiting for the latest Bazel run metadata"
         if not run or run["status"] != "completed":
             return "pending", "Waiting for the latest Bazel queue run"
