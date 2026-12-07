@@ -595,12 +595,17 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
             if (!entry.policer.empty()) m_policerOrch->decreaseRefCount(entry.policer);
             return task_process_status::task_invalid_entry;
         }
-        if (!m_switchOrch->isMirrorSessionSampleRateSupported() || !m_switchOrch->isMirrorSessionTruncationSupported())
+        if (!m_switchOrch->isMirrorSessionSampleRateSupported() ||
+            (entry.truncateSize && !m_switchOrch->isMirrorSessionTruncationSupported()))
         {
             SWSS_LOG_ERROR("Mirror session sample rate or truncation not reported by SAI, rejecting session %s", key.c_str());
             return task_process_status::task_invalid_entry;
         }
-        if (!entry.truncateSize) entry.truncateSize = MIRROR_SESSION_DEFAULT_TRUNCATE_SIZE;
+        // Without SAI truncation support, an unset truncate_size leaves TRUNCATE_SIZE off the session.
+        if (!entry.truncateSize && m_switchOrch->isMirrorSessionTruncationSupported())
+        {
+            entry.truncateSize = MIRROR_SESSION_DEFAULT_TRUNCATE_SIZE;
+        }
     }
     else if (hwsflow_field_initialized)
     {
@@ -1220,9 +1225,12 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
             attr.value.u32 = session.sampleRate;
             attrs.push_back(attr);
 
-            attr.id = SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE;
-            attr.value.u16 = (uint16_t)session.truncateSize;
-            attrs.push_back(attr);
+            if (session.truncateSize)
+            {
+                attr.id = SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE;
+                attr.value.u16 = (uint16_t)session.truncateSize;
+                attrs.push_back(attr);
+            }
         }
         else
         {

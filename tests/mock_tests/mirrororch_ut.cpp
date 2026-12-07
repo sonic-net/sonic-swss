@@ -924,6 +924,16 @@ TEST_F(HwsflowSessionTest, SessionSamplesAndTruncatesAndSamplePacketsCarryOnlyTh
     }
 }
 
+TEST_F(HwsflowSessionTest, SessionWithoutTruncateSizeSendsNoTruncateSize)
+{
+    auto& session = addSession();
+    session.truncateSize = 0;
+    ASSERT_TRUE(gMirrorOrch->activateSession("hws1", session));
+    ASSERT_EQ(g_mirror_creates.size(), 1u);
+    EXPECT_EQ(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE), nullptr);
+    EXPECT_NE(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_SAMPLE_RATE), nullptr);
+}
+
 // activateSession returns false to ask for a retry and true when a retry will not help.
 TEST_F(HwsflowSessionTest, SessionCreateRetriesOnlyWhenTheSaiIsOutOfResources)
 {
@@ -1126,6 +1136,13 @@ TEST_F(HwsflowSessionTest, SessionRejectedWithoutSaiCapabilityOrWithErspanFields
     ASSERT_EQ(gMirrorOrch->createEntry("hws2", withoutTruncate), task_success);
     EXPECT_EQ(gMirrorOrch->m_syncdMirrors.at("hws2").truncateSize, 128u);
     EXPECT_EQ(gMirrorOrch->deleteEntry("hws2"), task_success);
+
+    // Without SAI truncation support, only an explicit truncate_size is rejected.
+    gSwitchOrch->m_mirrorSessionTruncationSupported = false;
+    ASSERT_EQ(gMirrorOrch->createEntry("hws2", withoutTruncate), task_success);
+    EXPECT_EQ(gMirrorOrch->m_syncdMirrors.at("hws2").truncateSize, 0u);
+    EXPECT_EQ(gMirrorOrch->deleteEntry("hws2"), task_success);
+    gSwitchOrch->m_mirrorSessionTruncationSupported = true;
 
     // YANG defaults direction to BOTH. An HWSFLOW session accepts it and ignores it.
     auto withBoth = valid;
