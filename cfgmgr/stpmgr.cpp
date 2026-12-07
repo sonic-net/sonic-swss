@@ -1909,7 +1909,9 @@ void StpMgr::doStpMstInstPortTask(Consumer &consumer)
         }
         else
         {
-            if (l2ProtoEnabled == L2_NONE || !(isInstanceMapped(mst_id)))
+            // The same gate as the SET: stpd has the port row for as long
+            // as it has the instance, whichever VLANs the instance holds now.
+            if (l2ProtoEnabled == L2_NONE || (mst_id != 0 && !m_mstInstances.count(mst_id)))
             {
                 it = consumer.m_toSync.erase(it);
                 continue;
@@ -2283,13 +2285,4 @@ void StpMgr::updateVlanInstanceMap(int instance, const std::vector<uint16_t>& ne
             }
         }
     }
-}
-
-bool StpMgr::isInstanceMapped(uint16_t instance) { 
-    for (int i = 0; i < MAX_VLANS; ++i) {
-        if (m_vlanInstMap[i] == static_cast<int>(instance)) {
-            return true; // Instance found
-        }
-    }
-    return false; // Instance not, found
 }

@@ -886,6 +886,38 @@ namespace stpmgr_ut
         EXPECT_FALSE(stateMstInst.get("1", held));
     }
 
+    // Two instances list VLAN 100 and the second one is deleted. stpd still
+    // has the first instance and its port row, so the row's delete must
+    // reach it.
+    TEST_F(StpMgrTest, DoStpMstInstPortTask_DeleteReachesStpdAfterAnOverlappingInstanceGoes)
+    {
+        enableMst();
+        applyAndRun(CFG_STP_PORT_TABLE_NAME, "Ethernet0",
+                    {{"enabled", "true"}, {"link_type", "auto"}}, m_config_db);
+        setOneAndRun("STP_MST_INST", "1", {{"bridge_priority", "8192"}, {"vlan", "100"}}, m_config_db);
+        setOneAndRun("STP_MST_INST", "3", {{"bridge_priority", "8192"}, {"vlan", "90-110"}}, m_config_db);
+        setOneAndRun("STP_MST_PORT", "1|Ethernet0", {{"path_cost", "200"}, {"priority", "112"}}, m_config_db);
+        m_stpMgr->deliverDel("STP_MST_INST", "3");
+        m_stpMgr->doTask();
+
+        alignas(8) uint8_t buf[1024];
+        while (recv(m_fakeStpdFd, buf, sizeof(buf), MSG_DONTWAIT) > 0)
+        {
+        }
+
+        m_stpMgr->deliverDel("STP_MST_PORT", "1|Ethernet0");
+        m_stpMgr->doTask();
+
+        auto *ipc = recvMsg(buf, sizeof(buf));
+        ASSERT_NE(ipc, nullptr) << "the port row's delete never reached stpd";
+        EXPECT_EQ(ipc->msg_type, STP_MST_INST_PORT_CONFIG);
+        auto *msg = ipcAs<STP_MST_INST_PORT_CONFIG_MSG>(ipc->data);
+        EXPECT_EQ(msg->opcode, STP_DEL_COMMAND);
+        EXPECT_EQ(msg->mst_id, 1);
+        EXPECT_STREQ(msg->intf_name, "Ethernet0");
+        assertNoMoreIpc();
+    }
+
     // After a mode change the MST rows and the mode row land in CONFIG_DB
     // together, and the consumers run in no fixed order. The mode message
     // re-initialises the bridge in stpd, so region config that went out
