@@ -24,7 +24,16 @@ enum SubjectType
     SUBJECT_TYPE_MLAG_INTF_CHANGE,
     SUBJECT_TYPE_MLAG_ISL_CHANGE,
     SUBJECT_TYPE_FDB_FLUSH_CHANGE,
-    SUBJECT_TYPE_BFD_SESSION_STATE_CHANGE
+    SUBJECT_TYPE_BFD_SESSION_STATE_CHANGE,
+    // Synchronous veto before any destructive bridge-port step. Observers may
+    // set BridgePortRemovalUpdate::ready=false; no observer may reset a veto.
+    // PortsOrch retains the OID and retries with bounded backoff. Observers
+    // that release references must tolerate another PRE_REMOVE on retry.
+    SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE,
+    // A staged removal failed after observers released their own references.
+    // PortUpdate.add=true carries the original live port. Observers may restore
+    // only resources owned by this incarnation; a later retry will ask again.
+    SUBJECT_TYPE_BRIDGE_PORT_REMOVE_FAILED
 };
 
 class Observer
