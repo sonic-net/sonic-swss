@@ -441,6 +441,186 @@ namespace stporch_test
         _unhook_sai_fdb_api();
     }
 
+    // Two VLANs share one instance, as in MST. Taking one VLAN out leaves the
+    // instance and its STP ports in place for the other; the last VLAN out
+    // removes them.
+    TEST_F(StpOrchTest, SharedInstanceKeepsItsPortsUntilTheLastVlanLeaves) {
+        _hook_sai_stp_api();
+        _hook_sai_vlan_api();
+        _hook_sai_fdb_api();
+
+        StrictMock<MockSaiStp> mock_sai_stp_;
+        mock_sai_stp = &mock_sai_stp_;
+        sai_stp_api->create_stp = mock_create_stp;
+        sai_stp_api->remove_stp = mock_remove_stp;
+        sai_stp_api->create_stp_port = mock_create_stp_port;
+        sai_stp_api->remove_stp_port = mock_remove_stp_port;
+        sai_stp_api->set_stp_port_attribute = mock_set_stp_port_attribute;
+
+        Table vlan_table = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+        vlan_table.set(VLAN_2000, { { "admin_status", "up" }, { "mtu", "9100" },
+                                    { "mac", "00:aa:bb:cc:dd:ef" } });
+        gPortsOrch->addExistingData(&vlan_table);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort(ETHERNET0, port));
+        port.m_bridge_port_id = 1234;
+        gPortsOrch->setPort(ETHERNET0, port);
+
+        sai_object_id_t stp_oid = 98765;
+        auto vlanConsumer = dynamic_cast<Consumer *>(gStpOrch->getExecutor("STP_VLAN_INSTANCE_TABLE"));
+        auto portConsumer = dynamic_cast<Consumer *>(gStpOrch->getExecutor("STP_PORT_STATE_TABLE"));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+
+        ::testing::InSequence seq;
+
+        // One instance for both VLANs, and one STP port in it.
+        EXPECT_CALL(mock_sai_stp_, create_stp(_, _, _, _))
+            .WillOnce(::testing::DoAll(::testing::SetArgPointee<0>(stp_oid), Return(SAI_STATUS_SUCCESS)));
+        entries.push_back({VLAN_1000, "SET", {{"stp_instance", "1"}}});
+        entries.push_back({VLAN_2000, "SET", {{"stp_instance", "1"}}});
+        vlanConsumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+
+        EXPECT_CALL(mock_sai_stp_, create_stp_port(_, _, 3, _))
+            .WillOnce(::testing::DoAll(::testing::SetArgPointee<0>(67890), Return(SAI_STATUS_SUCCESS)));
+        EXPECT_CALL(mock_sai_stp_, set_stp_port_attribute(_, _)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        entries.clear();
+        entries.push_back({"Ethernet0:1", "SET", {{"state", "4"}}});
+        portConsumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+
+        // The first VLAN leaves: nothing is removed. The strict mock fails
+        // the test on any remove_stp_port or remove_stp here.
+        entries.clear();
+        entries.push_back({VLAN_2000, "DEL", {{}}});
+        vlanConsumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+
+        ASSERT_TRUE(gPortsOrch->getPort(ETHERNET0, port));
+        EXPECT_EQ(port.m_stp_port_ids.count(1), 1u);
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getPort(VLAN_2000, vlan));
+        EXPECT_EQ(vlan.m_stp_id, -1);
+        ASSERT_TRUE(gPortsOrch->getPort(VLAN_1000, vlan));
+        EXPECT_EQ(vlan.m_stp_id, 1);
+
+        // The last VLAN leaves: the port and then the instance go.
+        EXPECT_CALL(mock_sai_stp_, remove_stp_port(_)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(mock_sai_stp_, remove_stp(stp_oid)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        entries.clear();
+        entries.push_back({VLAN_1000, "DEL", {{}}});
+        vlanConsumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+
+        ASSERT_TRUE(gPortsOrch->getPort(ETHERNET0, port));
+        EXPECT_EQ(port.m_stp_port_ids.count(1), 0u);
+
+        _unhook_sai_stp_api();
+        _unhook_sai_vlan_api();
+        _unhook_sai_fdb_api();
+    }
+
+    // A VLAN re-mapped from one instance to another without a delete in
+    // between leaves the first instance, which goes when it was the last.
+    TEST_F(StpOrchTest, VlanMovedToAnotherInstanceLeavesTheFirst) {
+        _hook_sai_stp_api();
+        _hook_sai_vlan_api();
+        _hook_sai_fdb_api();
+
+        StrictMock<MockSaiStp> mock_sai_stp_;
+        mock_sai_stp = &mock_sai_stp_;
+        sai_stp_api->create_stp = mock_create_stp;
+        sai_stp_api->remove_stp = mock_remove_stp;
+        sai_stp_api->create_stp_port = mock_create_stp_port;
+        sai_stp_api->remove_stp_port = mock_remove_stp_port;
+        sai_stp_api->set_stp_port_attribute = mock_set_stp_port_attribute;
+
+        sai_object_id_t stp_oid_1 = 98765;
+        sai_object_id_t stp_oid_2 = 98766;
+        auto vlanConsumer = dynamic_cast<Consumer *>(gStpOrch->getExecutor("STP_VLAN_INSTANCE_TABLE"));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+
+        ::testing::InSequence seq;
+
+        EXPECT_CALL(mock_sai_stp_, create_stp(_, _, _, _))
+            .WillOnce(::testing::DoAll(::testing::SetArgPointee<0>(stp_oid_1), Return(SAI_STATUS_SUCCESS)));
+        entries.push_back({VLAN_1000, "SET", {{"stp_instance", "1"}}});
+        vlanConsumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+
+        EXPECT_CALL(mock_sai_stp_, create_stp(_, _, _, _))
+            .WillOnce(::testing::DoAll(::testing::SetArgPointee<0>(stp_oid_2), Return(SAI_STATUS_SUCCESS)));
+        EXPECT_CALL(mock_sai_stp_, remove_stp(stp_oid_1)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        entries.clear();
+        entries.push_back({VLAN_1000, "SET", {{"stp_instance", "2"}}});
+        vlanConsumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+
+        EXPECT_CALL(mock_sai_stp_, remove_stp(stp_oid_2)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        entries.clear();
+        entries.push_back({VLAN_1000, "DEL", {{}}});
+        vlanConsumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+
+        _unhook_sai_stp_api();
+        _unhook_sai_vlan_api();
+        _unhook_sai_fdb_api();
+    }
+
+    // A VLAN that is in no instance has nothing to leave: its DEL removes
+    // neither instance 0 nor the STP ports already in it.
+    TEST_F(StpOrchTest, UnmappedVlanDelLeavesInstanceZero) {
+        _hook_sai_stp_api();
+        _hook_sai_vlan_api();
+        _hook_sai_fdb_api();
+
+        StrictMock<MockSaiStp> mock_sai_stp_;
+        mock_sai_stp = &mock_sai_stp_;
+        sai_stp_api->create_stp = mock_create_stp;
+        sai_stp_api->remove_stp = mock_remove_stp;
+        sai_stp_api->create_stp_port = mock_create_stp_port;
+        sai_stp_api->remove_stp_port = mock_remove_stp_port;
+        sai_stp_api->set_stp_port_attribute = mock_set_stp_port_attribute;
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort(ETHERNET0, port));
+        port.m_bridge_port_id = 1234;
+        gPortsOrch->setPort(ETHERNET0, port);
+
+        auto vlanConsumer = dynamic_cast<Consumer *>(gStpOrch->getExecutor("STP_VLAN_INSTANCE_TABLE"));
+        auto portConsumer = dynamic_cast<Consumer *>(gStpOrch->getExecutor("STP_PORT_STATE_TABLE"));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+
+        ::testing::InSequence seq;
+
+        // A port state for instance 0 arrives before any VLAN is mapped to it.
+        EXPECT_CALL(mock_sai_stp_, create_stp(_, _, _, _))
+            .WillOnce(::testing::DoAll(::testing::SetArgPointee<0>(98765), Return(SAI_STATUS_SUCCESS)));
+        EXPECT_CALL(mock_sai_stp_, create_stp_port(_, _, 3, _))
+            .WillOnce(::testing::DoAll(::testing::SetArgPointee<0>(67890), Return(SAI_STATUS_SUCCESS)));
+        EXPECT_CALL(mock_sai_stp_, set_stp_port_attribute(_, _)).WillOnce(Return(SAI_STATUS_SUCCESS));
+        entries.push_back({"Ethernet0:0", "SET", {{"state", "4"}}});
+        portConsumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+
+        // The strict mock fails the test on any remove_stp_port or remove_stp.
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getPort(VLAN_1000, vlan));
+        ASSERT_EQ(vlan.m_stp_id, -1);
+        entries.clear();
+        entries.push_back({VLAN_1000, "DEL", {{}}});
+        vlanConsumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+
+        ASSERT_TRUE(gPortsOrch->getPort(ETHERNET0, port));
+        EXPECT_EQ(port.m_stp_port_ids.count(0), 1u);
+
+        _unhook_sai_stp_api();
+        _unhook_sai_vlan_api();
+        _unhook_sai_fdb_api();
+    }
+
     // Any other create failure is retried on the next pass, as before.
     TEST_F(StpOrchTest, TestFailedCreateIsRetried) {
         _hook_sai_stp_api();

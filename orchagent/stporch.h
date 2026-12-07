@@ -35,6 +35,7 @@ public:
     bool updateMaxStpInstance(uint32_t max_stp_instance);
     bool removeStpPorts(Port &port);
     bool removeVlanFromStpInstance(string vlan, sai_uint16_t stp_instance);
+    bool dropVlanFromStpInstanceMap(const string &vlan_alias, sai_uint16_t stp_instance);
     /* PortsOrch applied an admin-up from APP_DB over the guard's hold. */
     void releaseBpduGuardErrDisableRecord(const std::string &port_alias, const std::string &why);
 
