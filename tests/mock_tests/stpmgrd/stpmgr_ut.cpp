@@ -513,14 +513,14 @@ namespace stpmgr_ut
 
         applyAndRun("STP_MST", "GLOBAL", {{"name", name}, {"revision", "5"}}, m_config_db);
 
-        uint8_t buf[512];
+        alignas(8) uint8_t buf[512];
         ssize_t n = recvIpc(buf, sizeof(buf));
         ASSERT_GT(n, (ssize_t)offsetof(STP_IPC_MSG, data)) << "no IPC message received from stpmgrd";
 
-        auto *ipc = reinterpret_cast<STP_IPC_MSG *>(buf);
+        auto *ipc = ipcAs<STP_IPC_MSG>(buf);
         ASSERT_EQ(ipc->msg_type, STP_MST_GLOBAL_CONFIG);
 
-        auto *msg = reinterpret_cast<STP_MST_GLOBAL_CONFIG_MSG *>(ipc->data);
+        auto *msg = ipcAs<STP_MST_GLOBAL_CONFIG_MSG>(ipc->data);
         EXPECT_EQ(std::string(msg->name, sizeof(msg->name)), name);
         EXPECT_EQ(msg->revision_number, 5u);
 
