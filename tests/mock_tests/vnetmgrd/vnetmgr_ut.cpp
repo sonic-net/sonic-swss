@@ -26,6 +26,7 @@ static std::map<std::string, int> g_links;
 static std::string g_txDetails;
 static int g_nextIfindex = 100;
 static bool g_fail_route_add = false;
+static bool g_fail_route_del = false;
 static bool g_fail_neigh_add = false;
 static bool g_fail_nft = false;
 static std::string g_routeShowV4;
@@ -79,6 +80,7 @@ static int vnet_cb(const std::string &rawCmd, std::string &stdout)
         return 1;
     }
     if (g_fail_route_add && cmd.find(" route replace ") != std::string::npos) return 1;
+    if (g_fail_route_del && cmd.find(" route del ") != std::string::npos) return 1;
     if (g_fail_neigh_add && cmd.find(" neigh replace ") != std::string::npos) return 1;
     if (cmd.find("-o route show vrf") != std::string::npos)
     {
@@ -155,6 +157,7 @@ struct VNetMgrTest : public ::testing::Test
         g_txDetails.clear();
         g_nextIfindex = 100;
         g_fail_route_add = false;
+        g_fail_route_del = false;
         g_fail_neigh_add = false;
         g_fail_nft = false;
         g_routeShowV4.clear();
@@ -762,6 +765,38 @@ static KeyOpFieldsValuesTuple smacRule(const std::string &key, const std::string
 
 static const char *SMAC_V4 = "tc filter add dev VxlanOutbSvd egress pref 63534 protocol ip handle 1 flower "
                              "enc_key_id 1000 src_ip 10.6.0.4/32 action pedit ex munge eth src set 00:22:48:03:45:8b";
+
+TEST_F(VNetMgrTest, RouteDeleteFailurePreservesStateUntilRetry)
+{
+    VNetMgr mgr(m_cfg_db.get(), m_app_db.get(), m_tables);
+    createVnet(mgr, "Vnet1", "1000");
+    ASSERT_TRUE(mgr.doVnetRouteTunnelCreateTask(route("Vnet1|192.168.1.1/32", "10.0.0.2", "02:00:00:00:00:01")));
+    ASSERT_TRUE(mgr.doAclRuleTask(smacRule("T|r1", "10.6.0.4/32", "00:22:48:03:45:8b", "1000")));
+    ASSERT_TRUE(mgr.m_smacRewriteRules.at("1000").at("T|r1").m_installed);
+    const auto task = makeTuple("Vnet1|192.168.1.1/32", DEL_COMMAND, {});
+
+    mockCallArgs.clear();
+    g_fail_route_del = true;
+    ASSERT_FALSE(mgr.doVnetRouteTunnelDeleteTask(task));
+    ASSERT_TRUE(issued("route del 192.168.1.1/32 dev VxlanOutbSvd vrf Vnet1"));
+    ASSERT_EQ(mgr.m_kernelRouteTunnelCache.at("Vnet1").count("192.168.1.1/32"), 1u);
+    ASSERT_EQ(mgr.m_neighRefs.at("02:00:00:00:00:01"), 1);
+    ASSERT_TRUE(mgr.m_smacRewriteRules.at("1000").at("T|r1").m_installed);
+    ASSERT_EQ(mgr.m_appVnetRouteTunnelPublished.count("Vnet1:192.168.1.1/32"), 1u);
+    ASSERT_FALSE(issued(" neigh del "));
+    ASSERT_FALSE(issued("tc filter del dev VxlanOutbSvd"));
+
+    mockCallArgs.clear();
+    g_fail_route_del = false;
+    ASSERT_TRUE(mgr.doVnetRouteTunnelDeleteTask(task));
+    ASSERT_TRUE(issued("route del 192.168.1.1/32 dev VxlanOutbSvd vrf Vnet1"));
+    ASSERT_TRUE(mgr.m_kernelRouteTunnelCache.empty());
+    ASSERT_TRUE(mgr.m_neighRefs.empty());
+    ASSERT_FALSE(mgr.m_smacRewriteRules.at("1000").at("T|r1").m_installed);
+    ASSERT_TRUE(mgr.m_appVnetRouteTunnelPublished.empty());
+    ASSERT_TRUE(issued("-6 neigh del fe80::200:0:1 dev VxlanOutbSvd"));
+    ASSERT_TRUE(issued("tc filter del dev VxlanOutbSvd"));
+}
 
 TEST_F(VNetMgrTest, SmacRewriteWaitsForKernelRouteInVnet)
 {

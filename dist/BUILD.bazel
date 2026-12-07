@@ -13,6 +13,7 @@ CPP_BINARIES = [
     "//cfgmgr:vrfmgrd",
     "//cfgmgr:nbrmgrd",
     "//cfgmgr:vxlanmgrd",
+    "//cfgmgr:vnetmgrd",
     "//cfgmgr:sflowmgrd",
     "//cfgmgr:natmgrd",
     "//cfgmgr:coppmgrd",

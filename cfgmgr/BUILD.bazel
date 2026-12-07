@@ -148,6 +148,17 @@ swss_cc_binary(
 )
 
 swss_cc_binary(
+    name = "vnetmgrd",
+    srcs = [
+        # do not sort
+        "vnetmgrd.cpp",
+        "vnetmgr.cpp",
+    ] + CFGMGR_COMMON_SRCS,
+    local_include_directories = CFGMGR_INCLUDE_DIRECTORIES,
+    deps = CFGMGR_DAEMON_DEPS,
+)
+
+swss_cc_binary(
     name = "sflowmgrd",
     srcs = [
         # do not sort

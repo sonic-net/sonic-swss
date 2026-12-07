@@ -469,6 +469,7 @@ bool VNetMgr::doVnetRouteTunnelCreateTask(const KeyOpFieldsValuesTuple & t)
     {
         SWSS_LOG_ERROR("Kernel install/uninstall for vnet route %s failed: %s",
                        vnet_route_name.c_str(), e.what());
+        return false;
     }
 
     return true;
@@ -489,13 +490,17 @@ bool VNetMgr::doVnetRouteTunnelDeleteTask(const KeyOpFieldsValuesTuple & t)
     size_t delimiter_pos = vnet_route_name.find_first_of(config_db_key_delimiter);
     try
     {
-        deleteKernelRoute(vnet_route_name.substr(0, delimiter_pos),
-                          vnet_route_name.substr(delimiter_pos + 1));
+        if (!deleteKernelRoute(vnet_route_name.substr(0, delimiter_pos),
+                               vnet_route_name.substr(delimiter_pos + 1)))
+        {
+            return false;
+        }
     }
     catch (const std::exception & e)
     {
         SWSS_LOG_ERROR("Kernel uninstall for vnet route %s failed: %s",
                        vnet_route_name.c_str(), e.what());
+        return false;
     }
     m_appVnetRouteTunnelTable.del(appKey);
     m_appVnetRouteTunnelPublished.erase(published);
@@ -624,6 +629,13 @@ bool VNetMgr::ensureTxDevice(const std::string & vtep)
 {
     if (m_txReady)
     {
+        if (IpAddress(m_txVtep) != IpAddress(vtep))
+        {
+            SWSS_LOG_ERROR("Kernel VNET routes require a single source VTEP: active %s, requested %s. "
+                           "Remove existing kernel routes and VNETs before changing the source VTEP",
+                           m_txVtep.c_str(), vtep.c_str());
+            return false;
+        }
         return true;
     }
 
@@ -723,7 +735,11 @@ void VNetMgr::neighUnref(const std::string & mac)
     if (--(it->second) <= 0)
     {
         std::string res;
-        cmdDeleteNeighIp(macToNexthop(mac), res);
+        if (cmdDeleteNeighIp(macToNexthop(mac), res) != RET_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Neighbor delete for %s failed: %s", mac.c_str(), res.c_str());
+            return;
+        }
         m_neighRefs.erase(it);
     }
 }
@@ -922,7 +938,12 @@ bool VNetMgr::deleteKernelRoute(const std::string & vnet, const std::string & pr
 
     const VxlanKernelRouteInfo info = it->second;
     std::string res;
-    cmdDeleteKernelRoute(info.m_prefix, info.m_vnet, res);
+    if (cmdDeleteKernelRoute(info.m_prefix, info.m_vnet, res) != RET_SUCCESS)
+    {
+        SWSS_LOG_ERROR("Kernel route %s delete failed, will retry: %s",
+                       info.m_routeName.c_str(), res.c_str());
+        return false;
+    }
     vnetIt->second.erase(it);
     if (vnetIt->second.empty())
     {
