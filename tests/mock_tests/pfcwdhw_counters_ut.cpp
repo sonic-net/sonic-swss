@@ -1371,7 +1371,21 @@ namespace pfcwdhworch_test
             { PFC_WD_DETECTION_TIME, "1600" },
             { PFC_WD_RESTORATION_TIME, "1600" },
         } } });
+
+        swss::Logger::swssOutputNotify("orchagent", "STDERR");
+        testing::internal::CaptureStderr();
         static_cast<PfcWdBaseOrch *>(m_pfcwd_hw_orch)->doTask(*consumer);
+        string out = testing::internal::GetCapturedStderr();
+        const char *syslogStdout = std::getenv("SWSS_SYSLOG_STDOUT");
+        swss::Logger::swssOutputNotify("orchagent",
+            (syslogStdout != nullptr && string(syslogStdout) == "1") ? "STDOUT" : "SYSLOG");
+
+        // The drop is logged once as a notice, and the loop adds no error of its own:
+        // any other way of erasing the entry reports it as invalid.
+        EXPECT_NE(out.find("not applied: outside the hardware range"), string::npos) << out;
+        EXPECT_EQ(out.find("ERR"), string::npos) << out;
+        EXPECT_EQ(out.find("Invalid task status"), string::npos) << out;
+        EXPECT_EQ(out.find("invalid entry"), string::npos) << out;
 
         EXPECT_TRUE(consumer->m_toSync.empty());
         string value;
