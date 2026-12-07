@@ -503,6 +503,30 @@ namespace stpmgr_ut
         assertNoMoreIpc();
     }
 
+    // A region name may fill the 32-octet field. All 32 characters reach stpd.
+    TEST_F(StpMgrTest, DoStpMstGlobalTask_RegionNameOf32CharactersIsSentWhole)
+    {
+        const std::string name = "abcdefghijklmnopqrstuvwxyz012345";
+        ASSERT_EQ(name.size(), sizeof(((STP_MST_GLOBAL_CONFIG_MSG *)0)->name));
+
+        enableMst();
+
+        applyAndRun("STP_MST", "GLOBAL", {{"name", name}, {"revision", "5"}}, m_config_db);
+
+        uint8_t buf[512];
+        ssize_t n = recvIpc(buf, sizeof(buf));
+        ASSERT_GT(n, (ssize_t)offsetof(STP_IPC_MSG, data)) << "no IPC message received from stpmgrd";
+
+        auto *ipc = reinterpret_cast<STP_IPC_MSG *>(buf);
+        ASSERT_EQ(ipc->msg_type, STP_MST_GLOBAL_CONFIG);
+
+        auto *msg = reinterpret_cast<STP_MST_GLOBAL_CONFIG_MSG *>(ipc->data);
+        EXPECT_EQ(std::string(msg->name, sizeof(msg->name)), name);
+        EXPECT_EQ(msg->revision_number, 5u);
+
+        assertNoMoreIpc();
+    }
+
     // CONFIG_DB `STP_MST_INST|<id>` -> STP_MST_INST_CONFIG_MSG.
     // Covers doStpMstInstTask (bridge_priority + parsed vlan). CONFIG_DB holds
     // the leaf-list as "vlan@", and the Table strips the "@" on read, so the

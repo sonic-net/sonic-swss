@@ -637,7 +637,10 @@ void StpMgr::doStpMstGlobalTask(Consumer &consumer)
 
                 if (fvField(i) == "name")
                 {
-                    strncpy(msg.name, fvValue(i).c_str(), sizeof(msg.name) - 1);
+                    // The region name is a 32-octet field, not a string: a
+                    // name as long as the field goes without a terminator.
+                    const string &name = fvValue(i);
+                    memcpy(msg.name, name.data(), min(name.size(), sizeof(msg.name)));
                 }
                 else if (fvField(i) == "revision")
                 {
