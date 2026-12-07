@@ -7742,29 +7742,9 @@ bool PortsOrch::setVlanFloodControl(Port &vlan, const string &uuc_flood,
 {
     SWSS_LOG_ENTER();
 
-    /*
-     * Config-driven per-VLAN BUM flood control applies only to a pure-L2 VLAN.
-     * If a VXLAN/EVPN flood group (COMBINED) already owns the flood type, leave
-     * it untouched so that feature keeps working.
-     */
-    if (vlan.m_vlan_info.uuc_flood_type == SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED ||
-        vlan.m_vlan_info.umc_flood_type == SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED ||
-        vlan.m_vlan_info.bc_flood_type == SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED)
-    {
-        SWSS_LOG_WARN("VLAN %s uses a VXLAN/EVPN flood group; skipping per-VLAN BUM flood config",
-                      vlan.m_alias.c_str());
-        return true;
-    }
-
     auto applyFlood = [&](const string &value, sai_vlan_attr_t attr_id,
                           sai_vlan_flood_control_type_t &field) -> bool
     {
-        // Empty value = field absent from CONFIG_DB: leave flood type unchanged (no reset to default).
-        if (value.empty())
-        {
-            return true;
-        }
-
         sai_vlan_flood_control_type_t flood_type =
             (value == "disabled") ? SAI_VLAN_FLOOD_CONTROL_TYPE_NONE
                                   : SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;
@@ -7783,7 +7763,7 @@ bool PortsOrch::setVlanFloodControl(Port &vlan, const string &uuc_flood,
             {
                 return parseHandleSaiStatusFailure(handle_status);
             }
-            // Failure handled as retryable; do not cache a value the ASIC may not have.
+            // Status ignored by handleSaiSetStatus; do not cache a value the ASIC may not have.
             return true;
         }
 
@@ -7791,7 +7771,7 @@ bool PortsOrch::setVlanFloodControl(Port &vlan, const string &uuc_flood,
         return true;
     };
 
-    // Cache configured BC/UMC so they survive proxy-ARP suppression and are restored on disable.
+    // Record the configured values first so they apply once proxy ARP or a VXLAN/EVPN group releases the attribute.
     auto desiredFloodType = [](const string &value, sai_vlan_flood_control_type_t current) -> sai_vlan_flood_control_type_t
     {
         if (value.empty())
@@ -7801,30 +7781,55 @@ bool PortsOrch::setVlanFloodControl(Port &vlan, const string &uuc_flood,
         return (value == "disabled") ? SAI_VLAN_FLOOD_CONTROL_TYPE_NONE
                                      : SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;
     };
+    vlan.m_vlan_info.cfg_uuc_flood_type = desiredFloodType(uuc_flood, vlan.m_vlan_info.cfg_uuc_flood_type);
     vlan.m_vlan_info.cfg_umc_flood_type = desiredFloodType(umc_flood, vlan.m_vlan_info.cfg_umc_flood_type);
     vlan.m_vlan_info.cfg_bc_flood_type = desiredFloodType(bc_flood, vlan.m_vlan_info.cfg_bc_flood_type);
 
     /*
-     * Unknown-unicast is never owned by proxy ARP, so always apply it. Proxy ARP
-     * owns BC/UMC, so defer those (kept in cfg_*) while it is on. applyFlood()
-     * caches each field only on a successful program; persist the (possibly
-     * partial) result to m_portList so the cache tracks the ASIC.
+     * Per attribute: a VXLAN/EVPN flood group (COMBINED, UUC/BC) wins over proxy ARP
+     * (NONE, BC/UMC), which wins over this config. applyFlood() caches each field only
+     * on a successful program; persist the (possibly partial) result to m_portList.
      */
-    bool applied = applyFlood(uuc_flood, SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_CONTROL_TYPE,
-                              vlan.m_vlan_info.uuc_flood_type);
+    struct FloodCfg
+    {
+        const string &value;
+        sai_vlan_attr_t attr_id;
+        sai_vlan_flood_control_type_t &live;
+        bool proxy_arp_owned;
+    };
+    FloodCfg items[] = {
+        { uuc_flood, SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_CONTROL_TYPE, vlan.m_vlan_info.uuc_flood_type, false },
+        { umc_flood, SAI_VLAN_ATTR_UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE, vlan.m_vlan_info.umc_flood_type, true },
+        { bc_flood, SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE, vlan.m_vlan_info.bc_flood_type, true },
+    };
 
-    if (vlan.m_vlan_info.proxy_arp_flood)
+    bool applied = true;
+    for (auto &item : items)
     {
-        SWSS_LOG_INFO("VLAN %s has proxy ARP flood suppression; deferring BC/UMC flood config",
-                      vlan.m_alias.c_str());
-    }
-    else
-    {
-        applied = applied &&
-                  applyFlood(umc_flood, SAI_VLAN_ATTR_UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE,
-                             vlan.m_vlan_info.umc_flood_type) &&
-                  applyFlood(bc_flood, SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE,
-                             vlan.m_vlan_info.bc_flood_type);
+        // Field absent from CONFIG_DB: leave the flood type unchanged (no reset to default).
+        if (item.value.empty())
+        {
+            continue;
+        }
+        if (item.live == SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED)
+        {
+            SWSS_LOG_NOTICE("VLAN %s flood attr %d is owned by a VXLAN/EVPN flood group; "
+                            "deferring the configured value until the group is removed",
+                            vlan.m_alias.c_str(), item.attr_id);
+            continue;
+        }
+        if (item.proxy_arp_owned && vlan.m_vlan_info.proxy_arp_flood)
+        {
+            SWSS_LOG_INFO("VLAN %s flood attr %d is suppressed by proxy ARP; "
+                          "deferring the configured value until proxy ARP is disabled",
+                          vlan.m_alias.c_str(), item.attr_id);
+            continue;
+        }
+        if (!applyFlood(item.value, item.attr_id, item.live))
+        {
+            applied = false;
+            break;
+        }
     }
 
     m_portList[vlan.m_alias] = vlan;
@@ -8294,14 +8299,16 @@ bool PortsOrch::removeVlanEndPointIp(Port &vlan, Port &port, string end_point_ip
                     return parseHandleSaiStatusFailure(handle_status);
                 }
             }
+            // Hand the attribute back to the per-VLAN config (default ALL).
+            sai_vlan_flood_control_type_t uuc_restore = vlan.m_vlan_info.cfg_uuc_flood_type;
             attr.id = SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_CONTROL_TYPE;
-            attr.value.s32 = SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;
+            attr.value.s32 = uuc_restore;
             status = sai_vlan_api->set_vlan_attribute(vlan.m_vlan_info.vlan_oid, &attr);
             if (status != SAI_STATUS_SUCCESS)
             {
-                SWSS_LOG_ERROR("Failed to set flood control type all"
+                SWSS_LOG_ERROR("Failed to restore flood control type %d"
                                " to vlan %hu for unknown unicast flooding",
-                               vlan.m_vlan_info.vlan_id);
+                               uuc_restore, vlan.m_vlan_info.vlan_id);
                 task_process_status handle_status = handleSaiSetStatus(SAI_API_VLAN, status);
                 if (handle_status != task_success)
                 {
@@ -8309,7 +8316,7 @@ bool PortsOrch::removeVlanEndPointIp(Port &vlan, Port &port, string end_point_ip
                     return parseHandleSaiStatusFailure(handle_status);
                 }
             }
-            vlan.m_vlan_info.uuc_flood_type = SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;
+            vlan.m_vlan_info.uuc_flood_type = uuc_restore;
         }
         if (vlan.m_vlan_info.bc_flood_type == SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED)
         {
@@ -8329,14 +8336,18 @@ bool PortsOrch::removeVlanEndPointIp(Port &vlan, Port &port, string end_point_ip
                     return parseHandleSaiStatusFailure(handle_status);
                 }
             }
+            // Hand BC back to proxy ARP if it is on, else to the per-VLAN config (default ALL).
+            sai_vlan_flood_control_type_t bc_restore = vlan.m_vlan_info.proxy_arp_flood
+                                                           ? SAI_VLAN_FLOOD_CONTROL_TYPE_NONE
+                                                           : vlan.m_vlan_info.cfg_bc_flood_type;
             attr.id = SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE;
-            attr.value.s32 = SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;
+            attr.value.s32 = bc_restore;
             status = sai_vlan_api->set_vlan_attribute(vlan.m_vlan_info.vlan_oid, &attr);
             if (status != SAI_STATUS_SUCCESS)
             {
-                SWSS_LOG_ERROR("Failed to set flood control type all"
+                SWSS_LOG_ERROR("Failed to restore flood control type %d"
                                " to vlan %hu for broadcast flooding",
-                               vlan.m_vlan_info.vlan_id);
+                               bc_restore, vlan.m_vlan_info.vlan_id);
                 task_process_status handle_status = handleSaiSetStatus(SAI_API_VLAN, status);
                 if (handle_status != task_success)
                 {
@@ -8344,7 +8355,7 @@ bool PortsOrch::removeVlanEndPointIp(Port &vlan, Port &port, string end_point_ip
                     return parseHandleSaiStatusFailure(handle_status);
                 }
             }
-            vlan.m_vlan_info.bc_flood_type = SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;
+            vlan.m_vlan_info.bc_flood_type = bc_restore;
         }
         status = sai_l2mc_group_api->remove_l2mc_group(vlan.m_vlan_info.l2mc_group_id);
         if (status != SAI_STATUS_SUCCESS)
