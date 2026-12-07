@@ -22,7 +22,6 @@ dist_swss_DATA = \
 		 pfc_detect_mellanox.lua  \
 		 pfc_detect_broadcom.lua \
 		 pfc_detect_marvell-prestera.lua \
-		 pfc_detect_barefoot.lua \
 		 pfc_detect_nephos.lua \
 		 pfc_detect_cisco-8000.lua \
 		 pfc_detect_vs.lua \
@@ -58,6 +57,7 @@ orchagent_SOURCES = \
             notifications.cpp \
             nhgorch.cpp \
             nhgbase.cpp \
+            protnhg.cpp \
             cbf/cbfnhgorch.cpp  \
             cbf/nhgmaporch.cpp \
             routeorch.cpp \
@@ -94,6 +94,7 @@ orchagent_SOURCES = \
             switchorch.cpp \
             pfcwdorch.cpp \
             pfcwdsworch.cpp \
+            pfcwdhworch.cpp \
             pfcactionhandler.cpp \
             crmorch.cpp \
             request_parser.cpp \
