@@ -204,17 +204,21 @@ class TestGearbox(object):
         # phy_access_lib_name is optional; gearsyncd must publish it to APPL_DB when present.
         phy_id = next(iter(gearbox.phys))
         assert "phy_access_lib_name" not in gearbox.phys[phy_id]["attrs"]
+        assert "mdio_cl22_only" not in gearbox.phys[phy_id]["attrs"]
 
         lib_name = "libsai_phy_access_vs.so"
         try:
             TestGearboxHelper.configure_gearbox_phy_field(dvs, phy_id, "phy_access_lib_name", lib_name)
+            TestGearboxHelper.configure_gearbox_phy_field(dvs, phy_id, "mdio_cl22_only", True)
             dvs.restart()
 
             app_db = DVSDatabase(swsscommon.APPL_DB, dvs.redis_sock)
             app_db.wait_for_field_match("_GEARBOX_TABLE", f"phy:{phy_id}",
-                                        {"phy_access_lib_name": lib_name})
+                                        {"phy_access_lib_name": lib_name,
+                                         "mdio_cl22_only": "true"})
         finally:
             TestGearboxHelper.configure_gearbox_phy_field(dvs, phy_id, "phy_access_lib_name", None)
+            TestGearboxHelper.configure_gearbox_phy_field(dvs, phy_id, "mdio_cl22_only", None)
             dvs.restart()
 
 

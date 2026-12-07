@@ -164,6 +164,10 @@ std::map<int, gearbox_phy_t> GearboxUtils::loadPhyMap(Table *gearboxTable)
                 {
                     phy.phy_access_lib_name = val.second;
                 }
+                else if (val.first == "mdio_cl22_only")
+                {
+                    phy.mdio_cl22_only = (val.second == "true");
+                }
                 else if (val.first == "firmware_path")
                 {
                     phy.firmware = val.second;
