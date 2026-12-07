@@ -5,7 +5,7 @@
 #include <linux/rtnetlink.h>
 #include <cstdlib>
 #include <cstring>
-#include <mutex>
+#include <stdexcept>
 
 #define IPV6_MAX_BYTE      16
 #define IPV6_MAX_BITLEN    128
@@ -40,6 +40,22 @@ char *__wrap_rtnl_link_i2name(struct nl_cache *cache, int ifindex, char *dst, si
 
 namespace ut_fpmsyncd
 {
+    void parseIPv4OrThrow(const char *text, struct in_addr &out)
+    {
+        if (inet_pton(AF_INET, text, &out) != 1)
+        {
+            throw std::invalid_argument(std::string("invalid IPv4 address: ") + text);
+        }
+    }
+
+    void parseIPv6OrThrow(const char *text, struct in6_addr &out)
+    {
+        if (inet_pton(AF_INET6, text, &out) != 1)
+        {
+            throw std::invalid_argument(std::string("invalid IPv6 address: ") + text);
+        }
+    }
+
     /* Add a unspecific attribute to netlink message */
     bool nl_attr_put(struct nlmsghdr *n, unsigned int maxlen, int type,
                      const void *data, unsigned int alen)
@@ -552,29 +568,21 @@ namespace ut_fpmsyncd
         return nl_obj;
     }
 
-    std::once_flag srand_flag;
-
-    void srand_init()
-    {
-        srand((unsigned)time(NULL));
-    }
-
     NextHopGroupFull createSingleIPv4NextHopNHGFull(const char *gateway, const char *src_addr, std::uint32_t id)
     {
-        std::call_once(srand_flag, srand_init);
         std::uint32_t id_in = id;
-        std::uint32_t key_in = rand() % 10000 + 1;
+        std::uint32_t key_in = id_in;
         fib::nexthop_types_t type_in = fib::NEXTHOP_TYPE_IPV4_IFINDEX;
-        fib::vrf_id_t vrf_id_in = rand() % 10000 + 1;
-        fib::ifindex_t ifindex_t_in = rand() % 10000 + 1;
+        fib::vrf_id_t vrf_id_in = 1;
+        fib::ifindex_t ifindex_t_in = 1;
         std::string ifname_in = "Ethernet" + to_string(ifindex_t_in);
         fib::lsp_types_t label_type_in = fib::ZEBRA_LSP_NONE;
         fib::blackhole_type bh_type_in = fib::BLACKHOLE_UNSPEC;
-        fib::g_addr gateway_in;
-        inet_pton(AF_INET, gateway, &gateway_in.ipv4);
-        fib::g_addr src_in;
-        inet_pton(AF_INET, src_addr, &src_in.ipv4);
-        fib::g_addr rmap_src_in;
+        fib::g_addr gateway_in{};
+        parseIPv4OrThrow(gateway, gateway_in.ipv4);
+        fib::g_addr src_in{};
+        parseIPv4OrThrow(src_addr, src_in.ipv4);
+        fib::g_addr rmap_src_in{};
         std::uint16_t weight_in = 1;
         std::uint8_t flags_in = 0;
         std::uint32_t nhg_flags_in = 0;
@@ -593,20 +601,19 @@ namespace ut_fpmsyncd
 
     NextHopGroupFull createSingleIPv6NextHopNHGFull(const char *gateway, const char *src_addr, std::uint32_t id)
     {
-        std::call_once(srand_flag, srand_init);
-        std::uint32_t id_in = (id == 0) ? (rand() % 10000 + 1) : id;
-        std::uint32_t key_in = rand() % 10000 + 1;
+        std::uint32_t id_in = (id == 0) ? 1 : id;
+        std::uint32_t key_in = id_in;
         fib::nexthop_types_t type_in = fib::NEXTHOP_TYPE_IPV6_IFINDEX;
-        fib::vrf_id_t vrf_id_in = rand() % 10000 + 1;
-        fib::ifindex_t ifindex_t_in = rand() % 10000 + 1;
+        fib::vrf_id_t vrf_id_in = 1;
+        fib::ifindex_t ifindex_t_in = 1;
         std::string ifname_in = "Ethernet" + to_string(ifindex_t_in);
         fib::lsp_types_t label_type_in = fib::ZEBRA_LSP_NONE;
         fib::blackhole_type bh_type_in = fib::BLACKHOLE_UNSPEC;
-        fib::g_addr gateway_in;
-        inet_pton(AF_INET6, gateway, &gateway_in.ipv6);
-        fib::g_addr src_in;
-        inet_pton(AF_INET6, src_addr, &src_in.ipv6);
-        fib::g_addr rmap_src_in;
+        fib::g_addr gateway_in{};
+        parseIPv6OrThrow(gateway, gateway_in.ipv6);
+        fib::g_addr src_in{};
+        parseIPv6OrThrow(src_addr, src_in.ipv6);
+        fib::g_addr rmap_src_in{};
         std::uint16_t weight_in = 1;
         std::uint8_t flags_in = 0;
         std::uint32_t nhg_flags_in = 0;
@@ -625,9 +632,8 @@ namespace ut_fpmsyncd
 
     NextHopGroupFull createMultiNextHopNHGFull(const std::map<uint32_t, NextHopGroupFull> nhGrpFullListIn, const std::map<uint32_t, uint32_t> weights, const std::map<uint32_t, uint32_t> numDirects, const vector<uint32_t> depends, const vector<uint32_t> dependents, std::uint32_t id)
     {
-        std::call_once(srand_flag, srand_init);
         std::uint32_t id_in = id;
-        std::uint32_t key_in = rand() % 10000 + 1;
+        std::uint32_t key_in = id_in;
         std::uint32_t nhg_flags_in = 0;
         std::vector<nh_grp_full> nh_grp_full_list_in;
         std::vector<uint32_t> depends_in;
@@ -647,29 +653,28 @@ namespace ut_fpmsyncd
 
     NextHopGroupFull createSingleSRv6VPNNextHopNHGFull(const char *vpnSid, const char *src_addr, const char *gateway, std::uint32_t id)
     {
-        std::call_once(srand_flag, srand_init);
         std::uint32_t id_in = id;
-        std::uint32_t key_in = rand() % 10000 + 1;
+        std::uint32_t key_in = id_in;
         fib::nexthop_types_t type_in = fib::NEXTHOP_TYPE_IPV6;
-        fib::vrf_id_t vrf_id_in = rand() % 10000 + 1;
+        fib::vrf_id_t vrf_id_in = 1;
         fib::ifindex_t ifindex_t_in = 1;
         std::string ifname_in = "Ethernet1";
         fib::lsp_types_t label_type_in = fib::ZEBRA_LSP_NONE;
         fib::blackhole_type bh_type_in = fib::BLACKHOLE_UNSPEC;
-        fib::g_addr gateway_in;
-        inet_pton(AF_INET6, gateway, &gateway_in.ipv6);
-        fib::g_addr src_in;
-        inet_pton(AF_INET6, src_addr, &src_in.ipv6);
-        fib::g_addr rmap_src_in;
+        fib::g_addr gateway_in{};
+        parseIPv6OrThrow(gateway, gateway_in.ipv6);
+        fib::g_addr src_in{};
+        parseIPv6OrThrow(src_addr, src_in.ipv6);
+        fib::g_addr rmap_src_in{};
         std::uint16_t weight_in = 1;
         std::uint8_t flags_in = 0;
         std::uint32_t nhg_flags_in = NEXTHOP_GROUP_RECEIVED_FROM_EXTERNAL;
         bool has_srv6 = true;
         bool has_seg6_segs = true;
-        fib::nexthop_srv6 *nh_srv6_in = new fib::nexthop_srv6();
         struct in6_addr sid;
-        inet_pton(AF_INET6, vpnSid, &sid);
-        inet_pton(AF_INET6, src_addr, &nh_srv6_in->seg6_src);
+        parseIPv6OrThrow(vpnSid, sid);
+        fib::nexthop_srv6 *nh_srv6_in = new fib::nexthop_srv6();
+        nh_srv6_in->seg6_src = src_in.ipv6;
         size_t seg_stack_size = sizeof(fib::seg6_seg_stack) + 1 * sizeof(struct in6_addr);
         fib::seg6_seg_stack *nh_seg6_segs_in = static_cast<fib::seg6_seg_stack*>(malloc(seg_stack_size));
         memset(nh_seg6_segs_in, 0, seg_stack_size);

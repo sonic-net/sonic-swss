@@ -6,11 +6,14 @@
 #include <linux/netlink.h>
 #include <linux/rtnetlink.h>
 #include "ipaddress.h"
+#include "tokenize.h"
 #include "fpmsyncd/nhgmgr.h"
 #include <iostream>
 #include <cstring>
 #include <cstdlib>
 #include <new>
+#include <stdexcept>
+#include <initializer_list>
 
 #define private public // Need to modify internal cache
 #include "fpmlink.h"
@@ -76,6 +79,11 @@ namespace ut_fpmsyncd
             return m_nhgmgr->m_sonic_id_manager;
         }
 
+        void setAllocatorNextID(swss::SonicIDAllocator &allocator, uint32_t id)
+        {
+            allocator.g_id = id;
+        }
+
         std::map<swss::SonicNHGObjectKey, swss::SonicNHGObjectInfo>& getCreatedSharedNhgMap()
         {
             return m_nhgmgr->m_rib_nhg_table->m_created_shared_nhg_map;
@@ -100,6 +108,80 @@ namespace ut_fpmsyncd
 
 namespace ut_fpmsyncd
 {
+TEST_F(FpmSyncdNhgMgr, NHGHelpersUseFixedMetadata)
+{
+const auto ipv4 = createSingleIPv4NextHopNHGFull("192.0.2.1", "192.0.2.100", 501);
+const auto ipv6 = createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100", 502);
+const auto srv6 = createSingleSRv6VPNNextHopNHGFull("fc00::200", "fc00::100", "fc00::2", 503);
+EXPECT_EQ(ipv4.id, 501u);
+EXPECT_EQ(ipv6.id, 502u);
+EXPECT_EQ(srv6.id, 503u);
+
+const fib::g_addr zeroAddress = {};
+for (const auto &nhg : { ipv4, ipv6, srv6 })
+{
+EXPECT_EQ(nhg.key, nhg.id);
+EXPECT_EQ(nhg.vrf_id, 1u);
+EXPECT_EQ(nhg.ifindex, 1);
+EXPECT_EQ(nhg.ifname, "Ethernet1");
+EXPECT_EQ(std::memcmp(&nhg.rmap_src, &zeroAddress, sizeof(zeroAddress)), 0);
+}
+
+const auto group = createMultiNextHopNHGFull(
+    { { ipv4.id, ipv4 }, { ipv6.id, ipv6 } },
+    { { ipv4.id, 10 }, { ipv6.id, 20 } },
+    { { ipv4.id, 0 }, { ipv6.id, 0 } },
+    { ipv4.id, ipv6.id }, {}, 504);
+EXPECT_EQ(group.id, 504u);
+EXPECT_EQ(group.key, 504u);
+
+const auto defaultIPv6 = createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100");
+const auto zeroIDIPv6 = createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100", 0);
+EXPECT_EQ(defaultIPv6.id, 1u);
+EXPECT_EQ(defaultIPv6.key, 1u);
+EXPECT_EQ(nlohmann::ordered_json(defaultIPv6), nlohmann::ordered_json(zeroIDIPv6));
+}
+
+TEST_F(FpmSyncdNhgMgr, NHGHelpersAreIndependentOfCallOrder)
+{
+const auto ipv4 = createSingleIPv4NextHopNHGFull("192.0.2.1", "192.0.2.100", 501);
+const auto ipv6 = createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100", 502);
+const auto srv6 = createSingleSRv6VPNNextHopNHGFull("fc00::200", "fc00::100", "fc00::2", 503);
+const auto group = createMultiNextHopNHGFull(
+    { { ipv4.id, ipv4 }, { ipv6.id, ipv6 } },
+    { { ipv4.id, 10 }, { ipv6.id, 20 } },
+    { { ipv4.id, 0 }, { ipv6.id, 0 } },
+    { ipv4.id, ipv6.id }, {}, 504);
+
+for (int iteration = 0; iteration < 3; ++iteration)
+{
+SCOPED_TRACE(iteration);
+const auto repeatedGroup = createMultiNextHopNHGFull(
+    { { ipv4.id, ipv4 }, { ipv6.id, ipv6 } },
+    { { ipv4.id, 10 }, { ipv6.id, 20 } },
+    { { ipv4.id, 0 }, { ipv6.id, 0 } },
+    { ipv4.id, ipv6.id }, {}, 504);
+const auto repeatedSrv6 = createSingleSRv6VPNNextHopNHGFull("fc00::200", "fc00::100", "fc00::2", 503);
+const auto repeatedIPv6 = createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100", 502);
+const auto repeatedIPv4 = createSingleIPv4NextHopNHGFull("192.0.2.1", "192.0.2.100", 501);
+EXPECT_EQ(nlohmann::ordered_json(repeatedIPv4), nlohmann::ordered_json(ipv4));
+EXPECT_EQ(nlohmann::ordered_json(repeatedIPv6), nlohmann::ordered_json(ipv6));
+EXPECT_EQ(nlohmann::ordered_json(repeatedSrv6), nlohmann::ordered_json(srv6));
+EXPECT_EQ(nlohmann::ordered_json(repeatedGroup), nlohmann::ordered_json(group));
+}
+}
+
+TEST_F(FpmSyncdNhgMgr, NHGHelpersRejectInvalidAddresses)
+{
+    EXPECT_THROW(createSingleIPv4NextHopNHGFull("not-an-ipv4", "192.0.2.100", 505), std::invalid_argument);
+    EXPECT_THROW(createSingleIPv4NextHopNHGFull("192.0.2.1", "fc00::1", 505), std::invalid_argument);
+    EXPECT_THROW(createSingleIPv6NextHopNHGFull("192.0.2.1", "fc00::100", 506), std::invalid_argument);
+    EXPECT_THROW(createSingleIPv6NextHopNHGFull("fc00::1", "not-an-ipv6", 506), std::invalid_argument);
+    EXPECT_THROW(createSingleSRv6VPNNextHopNHGFull("not-a-sid", "fc00::100", "fc00::200", 507), std::invalid_argument);
+    EXPECT_THROW(createSingleSRv6VPNNextHopNHGFull("fc00::1", "not-an-ipv6", "fc00::200", 507), std::invalid_argument);
+    EXPECT_THROW(createSingleSRv6VPNNextHopNHGFull("fc00::1", "fc00::100", "not-an-ipv6", 507), std::invalid_argument);
+}
+
     /* Test add and remove a single ipv4 nexthop */
     TEST_F(FpmSyncdNhgMgr, ReceivingSingleNexthop)
 {
@@ -240,11 +322,13 @@ ASSERT_NE(expectedNexthopofA.find(nexthopResults[i]), expectedNexthopofA.end());
 ASSERT_EQ(weightResults[i], expectedNexthopofA.find(nexthopResults[i])->second);
 }
 
+testing_db::resetOperationCounters();
 ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDA), 0);
 std::vector<FieldValueTuple> fvs;
 ASSERT_EQ(m_nextHopTable->get(to_string(sonicObjIDA), fvs), false);
 ASSERT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribIDA), nullptr);
 ASSERT_EQ(m_nhgmgr->isSonicNHGIDInUsed(sonicObjIDA), false);
+EXPECT_EQ(testing_db::getProducerDelCount(APP_NEXTHOP_GROUP_TABLE_NAME), 1u);
 }
 
 /* Test add and remove a multi ipv6 nexthop */
@@ -346,11 +430,13 @@ ASSERT_NE(expectedNexthopofA.find(nexthopResults[i]), expectedNexthopofA.end());
 ASSERT_EQ(weightResults[i], expectedNexthopofA.find(nexthopResults[i])->second);
 }
 
+testing_db::resetOperationCounters();
 ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDA), 0);
 std::vector<FieldValueTuple> fvs;
 ASSERT_EQ(m_nextHopTable->get(to_string(sonicObjIDA), fvs), false);
 ASSERT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribIDA), nullptr);
 ASSERT_EQ(m_nhgmgr->isSonicNHGIDInUsed(sonicObjIDA), false);
+EXPECT_EQ(testing_db::getProducerDelCount(APP_NEXTHOP_GROUP_TABLE_NAME), 1u);
 }
 
 /* Test duplicate add of a single ipv4 nexthop is ignored */
@@ -922,6 +1008,87 @@ ASSERT_EQ(m_nhgmgr->isSonicPICIDInUsed(swss::SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PI
 }
 
 /*
+ * Test: a nested SRv6 PIC group (A -> B -> {C, D}) must skip the
+ * intermediate group B (num_direct != 0) and only collect the resolved
+ * leaves C and D into A's PIC object.
+ */
+TEST_F(FpmSyncdNhgMgr, SkipNestedSRv6PICGroupMember)
+{
+uint32_t ribIDLeafC = 401;
+uint32_t ribIDLeafD = 402;
+uint32_t ribIDGroupB = 403;
+uint32_t ribIDParentA = 404;
+
+/* Leaves C and D carry the SRv6 VPN info */
+NextHopGroupFull nhgObjC = createSingleSRv6VPNNextHopNHGFull("3::3", "c::c", "fc00:c::1", ribIDLeafC);
+NextHopGroupFull nhgObjD = createSingleSRv6VPNNextHopNHGFull("4::4", "d::d", "fc00:d::1", ribIDLeafD);
+nhgObjC.depends.resize(0);
+nhgObjC.nh_grp_full_list.resize(0);
+nhgObjD.depends.resize(0);
+nhgObjD.nh_grp_full_list.resize(0);
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObjC, AF_INET6), 0);
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObjD, AF_INET6), 0);
+SonicPICContentEntry *picC = m_nhgmgr->getSonicPICByRIBID(ribIDLeafC);
+SonicPICContentEntry *picD = m_nhgmgr->getSonicPICByRIBID(ribIDLeafD);
+ASSERT_NE(picC, nullptr);
+ASSERT_NE(picD, nullptr);
+
+/* B is a group over the leaves, so B itself gets a PIC object */
+map<uint32_t, NextHopGroupFull> nhgFullB = {
+        { ribIDLeafC, nhgObjC },
+        { ribIDLeafD, nhgObjD }
+};
+NextHopGroupFull nhgObjB = createMultiNextHopNHGFull(nhgFullB,
+                                                     { { ribIDLeafC, 10 }, { ribIDLeafD, 20 } },
+                                                     { { ribIDLeafC, 0 }, { ribIDLeafD, 0 } },
+                                                     { ribIDLeafC, ribIDLeafD }, { ribIDParentA }, ribIDGroupB);
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObjB, AF_INET6), 0);
+SonicPICContentEntry *picB = m_nhgmgr->getSonicPICByRIBID(ribIDGroupB);
+ASSERT_NE(picB, nullptr);
+
+/* A references B as a group member (num_direct != 0) and C/D as leaves */
+map<uint32_t, NextHopGroupFull> nhgFullA = {
+        { ribIDGroupB, nhgObjB },
+        { ribIDLeafC, nhgObjC },
+        { ribIDLeafD, nhgObjD }
+};
+NextHopGroupFull nhgObjA = createMultiNextHopNHGFull(nhgFullA,
+                                                     { { ribIDGroupB, 11 }, { ribIDLeafC, 11 }, { ribIDLeafD, 11 } },
+                                                     { { ribIDGroupB, 2 }, { ribIDLeafC, 0 }, { ribIDLeafD, 0 } },
+                                                     { ribIDGroupB, ribIDLeafC, ribIDLeafD }, {}, ribIDParentA);
+nhgObjA.type = fib::NEXTHOP_TYPE_INVALID;
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObjA, AF_UNSPEC), 0);
+
+RIBNHGEntry *entryA = m_nhgmgr->getRIBNHGEntryByRIBID(ribIDParentA);
+ASSERT_NE(entryA, nullptr);
+ASSERT_EQ(entryA->hasSonicPICObj(), true);
+
+/* A's PIC object must contain only the leaf members, never the group B */
+SonicPICContentEntry *picA = m_nhgmgr->getSonicPICByRIBID(ribIDParentA);
+ASSERT_NE(picA, nullptr);
+SonicPICContentObject objA = picA->getObj();
+ASSERT_EQ(objA.groupMember.size(), 2u);
+ASSERT_NE(objA.groupMember.find(idWeightPair(sonicObjectID(picC->getSonicPicContentObjIdNum()), nhgWeight(11))),
+          objA.groupMember.end());
+ASSERT_NE(objA.groupMember.find(idWeightPair(sonicObjectID(picD->getSonicPicContentObjIdNum()), nhgWeight(11))),
+          objA.groupMember.end());
+ASSERT_EQ(objA.groupMember.find(idWeightPair(sonicObjectID(picB->getSonicPicContentObjIdNum()), nhgWeight(11))),
+          objA.groupMember.end());
+
+std::string nexthops, vpnsids;
+ASSERT_EQ(m_picContextTable->hget(to_string(picA->getSonicPicContentObjIdNum()), "nexthop", nexthops), true);
+ASSERT_EQ(m_picContextTable->hget(to_string(picA->getSonicPicContentObjIdNum()), "vpn_sid", vpnsids), true);
+ASSERT_EQ(nexthops, "fc00:c::1,fc00:d::1");
+ASSERT_EQ(vpnsids, "3::3,4::4");
+
+/* Cleanup */
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDParentA), 0);
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDGroupB), 0);
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDLeafC), 0);
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDLeafD), 0);
+}
+
+/*
  * Test: single SRv6 VPN NHG without NEXTHOP_GROUP_RECEIVED_FROM_EXTERNAL.
  * Expect: entry is created in RIB table and marked as SRv6,
  *         but NO PIC object and NO sonic NHG object are created.
@@ -1022,10 +1189,11 @@ ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDC), 0);
 
 /*
  * Test: mixed scenario where one SRv6 member has the received flag
- * and another does not. The parent multi NHG should still create
- * PIC/NHG objects because at least one member has a PIC object.
+ * and another does not. Only the received member carries a PIC object,
+ * so programming the group would silently drop the other member; the
+ * add must be rejected instead.
  */
-TEST_F(FpmSyncdNhgMgr, MultiNHGWithMixedSRv6ReceivedFlag)
+TEST_F(FpmSyncdNhgMgr, MultiNHGWithMixedSRv6ReceivedFlagRejected)
 {
 uint32_t ribIDA = 30;
 uint32_t ribIDB = 28;
@@ -1061,22 +1229,68 @@ NextHopGroupFull nhgObjA = createMultiNextHopNHGFull(
         { { ribIDB, 0 }, { ribIDC, 0 } },
         dependsA, {}, ribIDA);
 
-ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObjA, AF_INET6), 0);
+/* The group cannot be represented; it must fail instead of dropping C. */
+ASSERT_NE(m_nhgmgr->addNHGFull(nhgObjA, AF_INET6), 0);
 
-RIBNHGEntry *entryA = m_nhgmgr->getRIBNHGEntryByRIBID(ribIDA);
-ASSERT_NE(entryA, nullptr);
-ASSERT_EQ(entryA->isSRv6Nhg(), true);
-ASSERT_EQ(entryA->hasSonicPICObj(), true);
-
-SonicPICContentEntry *sonicPICEntry = m_nhgmgr->getSonicPICByRIBID(ribIDA);
-ASSERT_NE(sonicPICEntry, nullptr);
-ASSERT_EQ(sonicPICEntry->getType(), swss::SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT);
-
-ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDA), 0);
 ASSERT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribIDA), nullptr);
 ASSERT_EQ(m_nhgmgr->getSonicPICByRIBID(ribIDA), nullptr);
+
+/* Members are untouched by the rejected parent. */
+ASSERT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribIDB), entryB);
+ASSERT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribIDC), entryC);
+
 ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDB), 0);
 ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDC), 0);
+}
+
+/*
+ * Test: SRv6 VPN member mixed with a plain IP member. Only the SRv6
+ * member has a PIC object, so a PIC group would silently lose the plain
+ * member; the add must be rejected.
+ */
+TEST_F(FpmSyncdNhgMgr, SRv6GroupWithPlainIPMemberRejected)
+{
+uint32_t ribIDA = 33;
+uint32_t ribIDSrv6 = 31;
+uint32_t ribIDPlain = 32;
+
+NextHopGroupFull nhgObjSrv6 = createSingleSRv6VPNNextHopNHGFull("3::3", "a::a", "fc00:a::1", ribIDSrv6);
+nhgObjSrv6.depends.resize(0);
+nhgObjSrv6.nh_grp_full_list.resize(0);
+
+NextHopGroupFull nhgObjPlain = createSingleIPv6NextHopNHGFull("fc00:9::1", "fc00:99::1", ribIDPlain);
+nhgObjPlain.depends.resize(0);
+nhgObjPlain.nh_grp_full_list.resize(0);
+
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObjSrv6, AF_INET6), 0);
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObjPlain, AF_INET6), 0);
+
+ASSERT_NE(m_nhgmgr->getSonicPICByRIBID(ribIDSrv6), nullptr);
+ASSERT_EQ(m_nhgmgr->getSonicPICByRIBID(ribIDPlain), nullptr);
+
+map<uint32_t, NextHopGroupFull> nhgFullA = {
+        { ribIDSrv6, nhgObjSrv6 },
+        { ribIDPlain, nhgObjPlain }
+};
+vector<uint32_t> dependsA = { ribIDSrv6, ribIDPlain };
+NextHopGroupFull nhgObjA = createMultiNextHopNHGFull(
+        nhgFullA,
+        { { ribIDSrv6, 10 }, { ribIDPlain, 20 } },
+        { { ribIDSrv6, 0 }, { ribIDPlain, 0 } },
+        dependsA, {}, ribIDA);
+nhgObjA.type = fib::NEXTHOP_TYPE_INVALID;
+
+ASSERT_NE(m_nhgmgr->addNHGFull(nhgObjA, AF_UNSPEC), 0);
+
+ASSERT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribIDA), nullptr);
+ASSERT_EQ(m_nhgmgr->getSonicPICByRIBID(ribIDA), nullptr);
+
+/* Members are untouched by the rejected parent. */
+ASSERT_NE(m_nhgmgr->getRIBNHGEntryByRIBID(ribIDSrv6), nullptr);
+ASSERT_NE(m_nhgmgr->getRIBNHGEntryByRIBID(ribIDPlain), nullptr);
+
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDSrv6), 0);
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDPlain), 0);
 }
 
 /*
@@ -1553,11 +1767,15 @@ NextHopGroupFull nhgObjParent = createMultiNextHopNHGFull(
         { { ribIDMember1, 10 }, { ribIDMember2, 20 } },
         { { ribIDMember1, 0 }, { ribIDMember2, 1 } }, // member2 num_direct=1 -> not resolved
         dependsParent, {}, ribIDParent);
+nhgObjParent.type = fib::NEXTHOP_TYPE_INVALID;
 
-ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObjParent, AF_INET), 0);
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObjParent, AF_UNSPEC), 0);
 
 RIBNHGEntry *entryParent = m_nhgmgr->getRIBNHGEntryByRIBID(ribIDParent);
 ASSERT_NE(entryParent, nullptr);
+EXPECT_THAT(getRibEntryFvVector(entryParent), UnorderedElementsAre(
+    FieldValueTuple("nexthop", "10.1.0.1"), FieldValueTuple("ifname", nhgObjMember1.ifname),
+    FieldValueTuple("weight", "10")));
 // m_is_single should be true since only one member resolved
 ASSERT_EQ(entryParent->needCreateSonicObject(), false);
 // No sonic NHG ID allocated
@@ -1626,10 +1844,6 @@ ASSERT_EQ(getRibNhgTable()->addEntry(nhgObj, AF_INET), -1);
 ASSERT_EQ(m_nhgmgr->delNHGFull(100), 0);
 }
 
-/*
- * Test: delEntry for an entry that has no sonic NHG ID (sonicNHGID == 0).
- * Covers the early-return branch in RIBNHGTable::delEntry.
- */
 TEST_F(FpmSyncdNhgMgr, DeleteEntryWithNoSonicNHGID)
 {
 uint32_t ribID = 60;
@@ -1642,9 +1856,12 @@ ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObj, AF_INET6), 0);
 RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
 ASSERT_NE(entry, nullptr);
 ASSERT_EQ(entry->getSonicObjID().id, 0u);
+ASSERT_FALSE(entry->isSharedSonicNHG());
 
+testing_db::resetOperationCounters();
 ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
 ASSERT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribID), nullptr);
+EXPECT_EQ(testing_db::getProducerDelCount(APP_NEXTHOP_GROUP_TABLE_NAME), 0u);
 }
 
 /*
@@ -1663,7 +1880,7 @@ TEST_F(FpmSyncdNhgMgr, SonicPICContentTableDuplicateAdd)
 // First, add a valid SRv6 VPN NHG to create a PIC content entry
 uint32_t ribID = 70;
 NextHopGroupFull nhgObj = createSingleSRv6VPNNextHopNHGFull(
-        "fc00::1", "fc00::100", "10.0.0.1", ribID);
+        "fc00::1", "fc00::100", "fc00::200", ribID);
 ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObj, AF_INET), 0);
 
 RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
@@ -1672,6 +1889,13 @@ ASSERT_TRUE(entry->hasSonicPICObj());
 
 uint32_t picID = entry->getSonicPICObjID().id;
 ASSERT_NE(picID, 0u);
+SonicPICContentEntry *picEntry = getSonicPICTable()->getEntry(
+        SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT, picID);
+ASSERT_NE(picEntry, nullptr);
+const auto originalFields = picEntry->getFvVector();
+std::vector<FieldValueTuple> fvs;
+ASSERT_TRUE(m_picContextTable->get(to_string(picID), fvs));
+EXPECT_THAT(fvs, UnorderedElementsAreArray(originalFields));
 
 // Try to add a duplicate SonicPICContentObject with the same type and id
 SonicPICContentObject dupObj;
@@ -1681,6 +1905,13 @@ dupObj.nexthop = "10.0.0.2";
 dupObj.vpnSid = "fc00::2";
 dupObj.segSrc = "fc00::200";
 ASSERT_EQ(getSonicPICTable()->addEntry(dupObj), -1);
+EXPECT_EQ(getSonicPICTable()->getEntry(dupObj.type, dupObj.sonicID), picEntry);
+EXPECT_THAT(picEntry->getFvVector(), UnorderedElementsAreArray(originalFields));
+fvs.clear();
+ASSERT_TRUE(m_picContextTable->get(to_string(picID), fvs));
+EXPECT_THAT(fvs, UnorderedElementsAreArray(originalFields));
+EXPECT_EQ(entry->getSonicPICObjID().id, picID);
+EXPECT_TRUE(m_nhgmgr->isSonicPICIDInUsed(dupObj.type, picID));
 
 ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
 }
@@ -1881,7 +2112,7 @@ TEST_F(FpmSyncdNhgMgr, SonicPICContentWriteToDBEmptyFvVector)
 {
 uint32_t ribID = 91;
 NextHopGroupFull nhgObj = createSingleSRv6VPNNextHopNHGFull(
-        "fc00::1", "fc00::100", "10.0.0.1", ribID);
+        "fc00::1", "fc00::100", "fc00::200", ribID);
 ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObj, AF_INET), 0);
 
 RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
@@ -1905,11 +2136,45 @@ ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
  */
 TEST_F(FpmSyncdNhgMgr, SonicPICContentEntrySetEntryUnsupportedType)
 {
+const auto picType = SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT;
 SonicPICContentObject obj;
-obj.type = static_cast<sonicNhgObjType>(99);
 obj.sonicID = sonicObjectID(1);
-// addEntry internally calls setEntry, which should fail
-ASSERT_EQ(getSonicPICTable()->addEntry(obj), -1);
+obj.nexthop = "fc00::200";
+obj.ifName = "Ethernet4";
+obj.segSrc = "fc00::100";
+obj.vpnSid = "fc00::1";
+const std::vector<FieldValueTuple> expectedFields = {
+        {"nexthop", obj.nexthop}, {"ifname", obj.ifName},
+        {"seg_src", obj.segSrc}, {"vpn_sid", obj.vpnSid}};
+
+for (auto type : {SONIC_NHG_OBJ_TYPE_NHG_NORMAL,
+                  SONIC_NHG_OBJ_TYPE_MAX, static_cast<sonicNhgObjType>(99)})
+{
+    SCOPED_TRACE(static_cast<int>(type));
+    obj.type = type;
+    ASSERT_EQ(getSonicPICTable()->addEntry(obj), -1);
+    EXPECT_EQ(getSonicPICTable()->getEntry(picType, obj.sonicID), nullptr);
+    std::vector<FieldValueTuple> fvs;
+    EXPECT_FALSE(m_picContextTable->get("1", fvs));
+
+    obj.type = picType;
+    ASSERT_EQ(getSonicPICTable()->addEntry(obj), 0);
+    SonicPICContentEntry *picEntry = getSonicPICTable()->getEntry(picType, obj.sonicID);
+    ASSERT_NE(picEntry, nullptr);
+    EXPECT_EQ(picEntry->getType(), picType);
+    EXPECT_EQ(picEntry->getSonicPicContentObjId(), obj.sonicID);
+    EXPECT_THAT(picEntry->getFvVector(), UnorderedElementsAreArray(expectedFields));
+    EXPECT_FALSE(m_picContextTable->get("1", fvs));
+    ASSERT_EQ(getSonicPICTable()->writeToDB(picEntry), 0);
+    fvs.clear();
+    ASSERT_TRUE(m_picContextTable->get("1", fvs));
+    EXPECT_THAT(fvs, UnorderedElementsAreArray(expectedFields));
+
+    getSonicPICTable()->delEntry(picType, obj.sonicID);
+    EXPECT_EQ(getSonicPICTable()->getEntry(picType, obj.sonicID), nullptr);
+    fvs.clear();
+    EXPECT_FALSE(m_picContextTable->get("1", fvs));
+}
 }
 
 /*
@@ -1943,24 +2208,83 @@ ASSERT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribIDParent), nullptr);
  */
 TEST_F(FpmSyncdNhgMgr, SonicIDAllocatorBasicOps)
 {
-// Allocate two IDs for NHG_NORMAL type
-sonicObjectID id1 = getSonicIdManager().allocateID(SONIC_NHG_OBJ_TYPE_NHG_NORMAL);
-ASSERT_NE(id1.id, 0u);
+SonicIDAllocator allocator(APP_NEXTHOP_GROUP_TABLE_NAME);
+sonicObjectID id1 = allocator.allocateID();
+ASSERT_EQ(id1.id, 1u);
+EXPECT_TRUE(allocator.isInUsed(id1));
 
-sonicObjectID id2 = getSonicIdManager().allocateID(SONIC_NHG_OBJ_TYPE_NHG_NORMAL);
+sonicObjectID id2 = allocator.allocateID();
 ASSERT_NE(id2.id, 0u);
 ASSERT_NE(id1.id, id2.id);
+EXPECT_TRUE(allocator.isInUsed(id2));
 
-// Free first ID
-getSonicIdManager().freeID(SONIC_NHG_OBJ_TYPE_NHG_NORMAL, id1);
+allocator.freeID(id1);
+EXPECT_FALSE(allocator.isInUsed(id1));
+EXPECT_TRUE(allocator.isInUsed(id2));
 
-// Free second ID
-getSonicIdManager().freeID(SONIC_NHG_OBJ_TYPE_NHG_NORMAL, id2);
+sonicObjectID id3 = allocator.allocateID();
+ASSERT_NE(id3.id, 0u);
+ASSERT_NE(id3.id, id2.id);
+EXPECT_TRUE(allocator.isInUsed(id3));
 
-// Allocate for PIC type
-sonicObjectID picId = getSonicIdManager().allocateID(SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT);
-ASSERT_NE(picId.id, 0u);
-getSonicIdManager().freeID(SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT, picId);
+allocator.freeID(id2);
+allocator.freeID(id3);
+EXPECT_FALSE(allocator.isInUsed(id2));
+EXPECT_FALSE(allocator.isInUsed(id3));
+}
+
+/*
+ * Test: allocateID skips the reserved id 0 when the counter wraps.
+ */
+TEST_F(FpmSyncdNhgMgr, SonicIDAllocatorSkipsZeroOnWrap)
+{
+SonicIDAllocator allocator(APP_NEXTHOP_GROUP_TABLE_NAME);
+setAllocatorNextID(allocator, UINT32_MAX);
+ASSERT_EQ(allocator.allocateID().id, UINT32_MAX);
+setAllocatorNextID(allocator, UINT32_MAX);
+
+sonicObjectID id = allocator.allocateID();
+ASSERT_EQ(id.id, 1u);
+EXPECT_TRUE(allocator.isInUsed(id));
+EXPECT_FALSE(allocator.isInUsed(sonicObjectID(0)));
+EXPECT_TRUE(allocator.isInUsed(sonicObjectID(UINT32_MAX)));
+
+sonicObjectID next = allocator.allocateID();
+ASSERT_EQ(next.id, 2u);
+EXPECT_TRUE(allocator.isInUsed(next));
+}
+
+TEST_F(FpmSyncdNhgMgr, SonicIDMgrKeepsNHGAndPICAllocatorsIndependent)
+{
+auto &manager = getSonicIdManager();
+const auto nhgType = SONIC_NHG_OBJ_TYPE_NHG_NORMAL;
+const auto picType = SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT;
+sonicObjectID nhgID = manager.allocateID(nhgType);
+sonicObjectID picID = manager.allocateID(picType);
+ASSERT_EQ(nhgID.id, 1u);
+ASSERT_EQ(picID.id, 1u);
+EXPECT_TRUE(manager.isSonicObjIDUsed(nhgType, nhgID));
+EXPECT_TRUE(manager.isSonicObjIDUsed(picType, picID));
+
+manager.freeID(nhgType, nhgID);
+EXPECT_FALSE(manager.isSonicObjIDUsed(nhgType, nhgID));
+EXPECT_TRUE(manager.isSonicObjIDUsed(picType, picID));
+
+sonicObjectID nextNHGID = manager.allocateID(nhgType);
+sonicObjectID nextPICID = manager.allocateID(picType);
+ASSERT_EQ(nextNHGID.id, 2u);
+ASSERT_EQ(nextPICID.id, 2u);
+EXPECT_TRUE(manager.isSonicObjIDUsed(nhgType, nextNHGID));
+EXPECT_TRUE(manager.isSonicObjIDUsed(picType, nextPICID));
+
+manager.freeID(picType, picID);
+manager.freeID(picType, nextPICID);
+EXPECT_FALSE(manager.isSonicObjIDUsed(picType, picID));
+EXPECT_FALSE(manager.isSonicObjIDUsed(picType, nextPICID));
+EXPECT_TRUE(manager.isSonicObjIDUsed(nhgType, nextNHGID));
+
+manager.freeID(nhgType, nextNHGID);
+EXPECT_FALSE(manager.isSonicObjIDUsed(nhgType, nextNHGID));
 }
 
 /*
@@ -1986,7 +2310,7 @@ TEST_F(FpmSyncdNhgMgr, SonicPICContentTableCleanUp)
 {
 uint32_t ribID = 92;
 NextHopGroupFull nhgObj = createSingleSRv6VPNNextHopNHGFull(
-        "fc00::1", "fc00::100", "10.0.0.1", ribID);
+        "fc00::1", "fc00::100", "fc00::200", ribID);
 ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObj, AF_INET), 0);
 
 RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
@@ -2015,7 +2339,7 @@ ASSERT_FALSE(m_nhgmgr->isSonicPICIDInUsed(SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_C
 // Add an entry and check its sonic IDs are tracked
 uint32_t ribID = 94;
 NextHopGroupFull nhgObj = createSingleSRv6VPNNextHopNHGFull(
-        "fc00::1", "fc00::100", "10.0.0.1", ribID);
+        "fc00::1", "fc00::100", "fc00::200", ribID);
 ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObj, AF_INET), 0);
 
 RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
@@ -2095,7 +2419,7 @@ TEST_F(FpmSyncdNhgMgr, RIBNHGEntrySRv6FieldGetters)
 {
 uint32_t ribID = 96;
 NextHopGroupFull nhgObj = createSingleSRv6VPNNextHopNHGFull(
-        "fc00::1", "fc00::100", "10.0.0.1", ribID);
+        "fc00::1", "fc00::100", "fc00::200", ribID);
 ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObj, AF_INET), 0);
 
 RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
@@ -2199,7 +2523,7 @@ TEST_F(FpmSyncdNhgMgr, CreateSonicPICContentObjectKeyFromEntry)
 {
 uint32_t ribID = 260;
 NextHopGroupFull nhgObj = createSingleSRv6VPNNextHopNHGFull(
-        "fc00::1", "fc00::100", "10.0.0.1", ribID);
+        "fc00::1", "fc00::100", "fc00::200", ribID);
 ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObj, AF_INET), 0);
 
 RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
@@ -2230,7 +2554,7 @@ ASSERT_NO_FATAL_FAILURE(callDumpNHGGroupFull(nhgIPv6));
 
 // SRv6 nexthop
 NextHopGroupFull nhgSRv6 = createSingleSRv6VPNNextHopNHGFull(
-        "fc00::1", "fc00::100", "10.0.0.1", 282);
+        "fc00::1", "fc00::100", "fc00::200", 282);
 ASSERT_NO_FATAL_FAILURE(callDumpNHGGroupFull(nhgSRv6));
 
 // Multi nexthop
@@ -2249,4 +2573,510 @@ ASSERT_NO_FATAL_FAILURE(callDumpNHGGroupFull(nhgMulti));
 ASSERT_EQ(m_nhgmgr->delNHGFull(283), 0);
 ASSERT_EQ(m_nhgmgr->delNHGFull(284), 0);
 }
+
+TEST_F(FpmSyncdNhgMgr, NextHopGroupFieldsKeepAlignmentWithEmptyIfName)
+{
+const uint32_t ribIDGroup = 300;
+const vector<uint32_t> memberIDs = { 301, 302, 303 };
+const vector<uint32_t> memberWeights = { 11, 22, 33 };
+
+struct FamilyCase
+{
+    uint8_t af;
+    vector<string> gateways;
+    const char *srcAddr;
+    const char *expectedNexthops;
+};
+const vector<FamilyCase> familyCases = {
+    { AF_INET, { "10.10.3.1", "10.10.3.2", "10.10.3.3" }, "10.10.3.100",
+      "10.10.3.1,10.10.3.2,10.10.3.3" },
+    { AF_INET6, { "fc00:3::1", "fc00:3::2", "fc00:3::3" }, "fc00:3::100",
+      "fc00:3::1,fc00:3::2,fc00:3::3" }
+};
+struct IfNameCase
+{
+    const char *name;
+    vector<string> ifnames;
+    const char *expectedIfnames;
+};
+const vector<IfNameCase> ifnameCases = {
+    { "first empty", { "", "Ethernet8", "Ethernet12" }, "unknown,Ethernet8,Ethernet12" },
+    { "middle empty", { "Ethernet4", "", "Ethernet12" }, "Ethernet4,unknown,Ethernet12" },
+    { "last empty", { "Ethernet4", "Ethernet8", "" }, "Ethernet4,Ethernet8,unknown" },
+    { "all empty", { "", "", "" }, "unknown,unknown,unknown" },
+    { "all named", { "Ethernet4", "Ethernet8", "Ethernet12" }, "Ethernet4,Ethernet8,Ethernet12" }
+};
+
+for (const auto &familyCase : familyCases)
+{
+SCOPED_TRACE(familyCase.af == AF_INET ? "IPv4" : "IPv6");
+for (const auto &ifnameCase : ifnameCases)
+{
+SCOPED_TRACE(ifnameCase.name);
+map<uint32_t, NextHopGroupFull> members;
+map<uint32_t, uint32_t> weightsByID;
+map<uint32_t, uint32_t> numDirects;
+for (size_t i = 0; i < memberIDs.size(); i++)
+{
+NextHopGroupFull member = familyCase.af == AF_INET
+    ? createSingleIPv4NextHopNHGFull(familyCase.gateways[i].c_str(), familyCase.srcAddr, memberIDs[i])
+    : createSingleIPv6NextHopNHGFull(familyCase.gateways[i].c_str(), familyCase.srcAddr, memberIDs[i]);
+member.ifindex = 0;
+member.ifname = ifnameCase.ifnames[i];
+ASSERT_EQ(m_nhgmgr->addNHGFull(member, familyCase.af), 0);
+members.emplace(memberIDs[i], member);
+weightsByID.emplace(memberIDs[i], memberWeights[i]);
+numDirects.emplace(memberIDs[i], 0);
+}
+
+NextHopGroupFull nhgGroup = createMultiNextHopNHGFull(members, weightsByID, numDirects,
+                                                      memberIDs, {}, ribIDGroup);
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhgGroup, familyCase.af), 0);
+
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribIDGroup);
+ASSERT_NE(entry, nullptr);
+uint32_t sonicObjID = entry->getSonicObjID().id;
+ASSERT_NE(sonicObjID, 0u);
+
+std::string nexthops, ifnames, weights;
+ASSERT_TRUE(m_nextHopTable->hget(to_string(sonicObjID), "nexthop", nexthops));
+ASSERT_TRUE(m_nextHopTable->hget(to_string(sonicObjID), "ifname", ifnames));
+ASSERT_TRUE(m_nextHopTable->hget(to_string(sonicObjID), "weight", weights));
+
+EXPECT_EQ(nexthops, familyCase.expectedNexthops);
+EXPECT_EQ(ifnames, ifnameCase.expectedIfnames);
+EXPECT_EQ(weights, "11,22,33");
+
+vector<string> nexthopResults = swss::tokenize(nexthops, ',');
+vector<string> ifnameResults = swss::tokenize(ifnames, ',');
+vector<string> weightResults = swss::tokenize(weights, ',');
+ASSERT_EQ(nexthopResults.size(), 3u);
+ASSERT_EQ(ifnameResults.size(), 3u);
+ASSERT_EQ(weightResults.size(), 3u);
+for (size_t i = 0; i < memberIDs.size(); i++)
+{
+SCOPED_TRACE(memberIDs[i]);
+EXPECT_EQ(nexthopResults[i], familyCase.gateways[i]);
+EXPECT_EQ(ifnameResults[i], ifnameCase.ifnames[i].empty() ? "unknown" : ifnameCase.ifnames[i]);
+EXPECT_EQ(weightResults[i], to_string(memberWeights[i]));
+}
+
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribIDGroup), 0);
+for (auto memberID : memberIDs)
+{
+ASSERT_EQ(m_nhgmgr->delNHGFull(memberID), 0);
+}
+}
+}
+}
+
+TEST_F(FpmSyncdNhgMgr, ResolveIfNameFromIfIndex)
+{
+unsigned int loIndex = if_nametoindex("lo");
+if (loIndex == 0)
+{
+GTEST_SKIP() << "loopback interface not available";
+}
+
+uint32_t ribID = 310;
+NextHopGroupFull nhgObj = createSingleIPv4NextHopNHGFull("10.10.4.1", "10.10.4.100", ribID);
+nhgObj.ifindex = static_cast<fib::ifindex_t>(loIndex);
+nhgObj.ifname = "";
+
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObj, AF_INET), 0);
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
+ASSERT_NE(entry, nullptr);
+EXPECT_EQ(entry->getInterfaceNameStr(), "lo");
+
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
+}
+
+TEST_F(FpmSyncdNhgMgr, UnresolvableIfIndexUsesUnknownIfName)
+{
+uint32_t ribID = 311;
+NextHopGroupFull nhgObj = createSingleIPv4NextHopNHGFull("10.10.5.1", "10.10.5.100", ribID);
+nhgObj.ifindex = static_cast<fib::ifindex_t>(0x7FFFFFFF);
+nhgObj.ifname = "";
+
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObj, AF_INET), 0);
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
+ASSERT_NE(entry, nullptr);
+EXPECT_EQ(entry->getInterfaceNameStr(), "unknown");
+EXPECT_THAT(getRibEntryFvVector(entry), Contains(FieldValueTuple("ifname", "unknown")));
+
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
+}
+
+TEST_F(FpmSyncdNhgMgr, ExplicitIfNameTakesPrecedenceOverIfIndex)
+{
+unsigned int loIndex = if_nametoindex("lo");
+if (loIndex == 0)
+{
+GTEST_SKIP() << "loopback interface not available";
+}
+
+const uint32_t ribID = 312;
+for (const auto &ifname : vector<string>{ "Ethernet12", "unknown" })
+{
+SCOPED_TRACE(ifname);
+NextHopGroupFull nhgObj = createSingleIPv4NextHopNHGFull("10.10.6.1", "10.10.6.100", ribID);
+nhgObj.ifindex = static_cast<fib::ifindex_t>(loIndex);
+nhgObj.ifname = ifname;
+
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhgObj, AF_INET), 0);
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
+ASSERT_NE(entry, nullptr);
+EXPECT_EQ(entry->getInterfaceNameStr(), ifname);
+EXPECT_THAT(getRibEntryFvVector(entry), Contains(FieldValueTuple("ifname", ifname)));
+
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
+}
+}
+
+TEST_F(FpmSyncdNhgMgr, IfIndexIgnoresGatewayAndPreservesIfNameFallback)
+{
+const uint32_t ribID = 320;
+const fib::ifindex_t unresolvedIfIndex = 0x7FFFFFFF;
+for (uint8_t af : std::initializer_list<uint8_t>{ AF_INET, AF_INET6 })
+{
+SCOPED_TRACE(af);
+for (int fill : { 0, 0xa5 })
+{
+SCOPED_TRACE(fill);
+for (fib::ifindex_t ifindex : { 0, unresolvedIfIndex })
+{
+SCOPED_TRACE(ifindex);
+for (const auto &ifname : vector<string>{ "Ethernet12", "unknown", "" })
+{
+SCOPED_TRACE(ifname);
+NextHopGroupFull nhg = createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100", ribID);
+nhg.type = fib::NEXTHOP_TYPE_IFINDEX;
+memset(&nhg.gate, fill, sizeof(nhg.gate));
+nhg.ifindex = ifindex;
+nhg.ifname = ifname;
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhg, af), 0);
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
+ASSERT_NE(entry, nullptr);
+EXPECT_THAT(getRibEntryFvVector(entry), UnorderedElementsAre(
+    FieldValueTuple("nexthop", af == AF_INET ? "0.0.0.0" : "::"),
+    FieldValueTuple("ifname", ifname.empty() ? "unknown" : ifname)));
+EXPECT_TRUE(entry->isSingleNexthop());
+EXPECT_EQ(entry->getSonicObjID().id, 0u);
+EXPECT_FALSE(entry->hasSonicPICObj());
+EXPECT_FALSE(entry->isSharedSonicNHG());
+EXPECT_TRUE(getCreatedSharedNhgMap().empty());
+for (const auto &table : { m_nextHopTable, m_picContextTable })
+{
+vector<string> keys;
+table->getKeys(keys);
+EXPECT_TRUE(keys.empty());
+}
+testing_db::resetOperationCounters();
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
+EXPECT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribID), nullptr);
+EXPECT_EQ(testing_db::getProducerDelCount(APP_NEXTHOP_GROUP_TABLE_NAME), 0u);
+}
+}
+}
+}
+}
+
+TEST_F(FpmSyncdNhgMgr, IfIndexResolvesLoopbackUnlessIfNameIsExplicit)
+{
+unsigned int loIndex = if_nametoindex("lo");
+if (loIndex == 0)
+{
+GTEST_SKIP() << "loopback interface not available";
+}
+const uint32_t ribID = 321;
+for (uint8_t af : std::initializer_list<uint8_t>{ AF_INET, AF_INET6 })
+{
+SCOPED_TRACE(af);
+for (const auto &ifname : vector<string>{ "", "Ethernet12", "unknown" })
+{
+SCOPED_TRACE(ifname);
+NextHopGroupFull nhg = createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100", ribID);
+nhg.type = fib::NEXTHOP_TYPE_IFINDEX;
+memset(&nhg.gate, 0xa5, sizeof(nhg.gate));
+nhg.ifindex = static_cast<fib::ifindex_t>(loIndex);
+nhg.ifname = ifname;
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhg, af), 0);
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
+ASSERT_NE(entry, nullptr);
+EXPECT_THAT(getRibEntryFvVector(entry), UnorderedElementsAre(
+    FieldValueTuple("nexthop", af == AF_INET ? "0.0.0.0" : "::"),
+    FieldValueTuple("ifname", ifname.empty() ? "lo" : ifname)));
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
+}
+}
+}
+
+TEST_F(FpmSyncdNhgMgr, IfIndexRejectsUnspecAndRetriesUsingAddressFamily)
+{
+const uint32_t ribID = 322;
+for (uint8_t af : std::initializer_list<uint8_t>{ AF_INET, AF_INET6 })
+{
+SCOPED_TRACE(af);
+NextHopGroupFull nhg = createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100", ribID);
+nhg.type = fib::NEXTHOP_TYPE_IFINDEX;
+nhg.ifindex = 0;
+nhg.ifname = "Ethernet12";
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhg, AF_UNSPEC), -1);
+EXPECT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribID), nullptr);
+EXPECT_EQ(m_nhgmgr->getSonicPICByRIBID(ribID), nullptr);
+EXPECT_TRUE(getCreatedSharedNhgMap().empty());
+for (const auto &table : { m_nextHopTable, m_picContextTable })
+{
+vector<string> keys;
+table->getKeys(keys);
+EXPECT_TRUE(keys.empty());
+}
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhg, af), 0);
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
+ASSERT_NE(entry, nullptr);
+EXPECT_THAT(getRibEntryFvVector(entry), UnorderedElementsAre(
+    FieldValueTuple("nexthop", af == AF_INET ? "0.0.0.0" : "::"),
+    FieldValueTuple("ifname", "Ethernet12")));
+EXPECT_EQ(entry->getSonicObjID().id, 0u);
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
+EXPECT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribID), nullptr);
+}
+for (auto type : { SONIC_NHG_OBJ_TYPE_NHG_NORMAL, SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT })
+{
+sonicObjectID firstID = getSonicIdManager().allocateID(type);
+EXPECT_EQ(firstID.id, 1u);
+getSonicIdManager().freeID(type, firstID);
+}
+}
+
+TEST_F(FpmSyncdNhgMgr, IpNextHopUsesTypeInsteadOfAddressFamily)
+{
+const uint32_t ribID = 328;
+for (auto type : { fib::NEXTHOP_TYPE_IPV4, fib::NEXTHOP_TYPE_IPV4_IFINDEX,
+                   fib::NEXTHOP_TYPE_IPV6, fib::NEXTHOP_TYPE_IPV6_IFINDEX })
+{
+SCOPED_TRACE(type);
+bool ipv4 = type == fib::NEXTHOP_TYPE_IPV4 || type == fib::NEXTHOP_TYPE_IPV4_IFINDEX;
+const char *gateway = ipv4 ? "192.0.2.1" : "fc00::1";
+for (uint8_t af : std::initializer_list<uint8_t>{ AF_INET, AF_INET6, AF_UNSPEC })
+{
+SCOPED_TRACE(af);
+NextHopGroupFull nhg = createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100", ribID);
+nhg.type = type;
+nhg.ifindex = 0;
+nhg.ifname = "Ethernet12";
+memset(&nhg.gate, 0, sizeof(nhg.gate));
+ASSERT_EQ(inet_pton(ipv4 ? AF_INET : AF_INET6, gateway, &nhg.gate), 1);
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhg, af), 0);
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
+ASSERT_NE(entry, nullptr);
+EXPECT_THAT(getRibEntryFvVector(entry), UnorderedElementsAre(
+    FieldValueTuple("nexthop", gateway), FieldValueTuple("ifname", "Ethernet12")));
+EXPECT_EQ(entry->getSonicObjID().id, 0u);
+EXPECT_FALSE(entry->hasSonicPICObj());
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
+}
+}
+}
+
+TEST_F(FpmSyncdNhgMgr, InvalidLeafTypesRejectWithoutResidualState)
+{
+const uint32_t ribID = 329;
+for (auto type : { fib::NEXTHOP_TYPE_INVALID, static_cast<fib::nexthop_types_t>(7) })
+{
+SCOPED_TRACE(type);
+for (uint8_t af : std::initializer_list<uint8_t>{ AF_INET, AF_INET6, AF_UNSPEC })
+{
+SCOPED_TRACE(af);
+NextHopGroupFull nhg = createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100", ribID);
+nhg.type = type;
+nhg.ifindex = 0;
+nhg.ifname = "Ethernet12";
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhg, af), -1);
+EXPECT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribID), nullptr);
+EXPECT_EQ(m_nhgmgr->getSonicPICByRIBID(ribID), nullptr);
+EXPECT_TRUE(getCreatedSharedNhgMap().empty());
+for (const auto &table : { m_nextHopTable, m_picContextTable })
+{
+vector<string> keys;
+table->getKeys(keys);
+EXPECT_TRUE(keys.empty());
+}
+nhg.type = fib::NEXTHOP_TYPE_IPV6;
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhg, af), 0);
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
+ASSERT_NE(entry, nullptr);
+EXPECT_THAT(getRibEntryFvVector(entry), UnorderedElementsAre(
+    FieldValueTuple("nexthop", "fc00::1"), FieldValueTuple("ifname", "Ethernet12")));
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
+}
+}
+for (auto type : { SONIC_NHG_OBJ_TYPE_NHG_NORMAL, SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT })
+{
+sonicObjectID firstID = getSonicIdManager().allocateID(type);
+EXPECT_EQ(firstID.id, 1u);
+getSonicIdManager().freeID(type, firstID);
+}
+}
+
+TEST_F(FpmSyncdNhgMgr, BlackholeSubtypesRejectWithoutResidualState)
+{
+const uint32_t ribID = 323;
+for (auto bhType : { fib::BLACKHOLE_UNSPEC, fib::BLACKHOLE_NULL,
+                     fib::BLACKHOLE_REJECT, fib::BLACKHOLE_ADMINPROHIB })
+{
+SCOPED_TRACE(bhType);
+for (uint8_t af : std::initializer_list<uint8_t>{ AF_INET, AF_INET6, AF_UNSPEC })
+{
+SCOPED_TRACE(af);
+NextHopGroupFull nhg = createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100", ribID);
+nhg.type = fib::NEXTHOP_TYPE_BLACKHOLE;
+memset(&nhg.gate, 0xa5, sizeof(nhg.gate));
+nhg.bh_type = bhType;
+nhg.ifindex = 0;
+nhg.ifname = "Ethernet12";
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhg, af), -1);
+EXPECT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribID), nullptr);
+EXPECT_EQ(m_nhgmgr->getSonicPICByRIBID(ribID), nullptr);
+EXPECT_TRUE(getCreatedSharedNhgMap().empty());
+for (const auto &table : { m_nextHopTable, m_picContextTable })
+{
+vector<string> keys;
+table->getKeys(keys);
+EXPECT_TRUE(keys.empty());
+}
+nhg.type = fib::NEXTHOP_TYPE_IPV6_IFINDEX;
+ASSERT_EQ(inet_pton(AF_INET6, "fc00::1", &nhg.gate.ipv6), 1);
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhg, AF_INET6), 0);
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
+ASSERT_NE(entry, nullptr);
+EXPECT_THAT(getRibEntryFvVector(entry), UnorderedElementsAre(
+    FieldValueTuple("nexthop", "fc00::1"), FieldValueTuple("ifname", "Ethernet12")));
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
+EXPECT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribID), nullptr);
+}
+}
+for (auto type : { SONIC_NHG_OBJ_TYPE_NHG_NORMAL, SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT })
+{
+sonicObjectID firstID = getSonicIdManager().allocateID(type);
+EXPECT_EQ(firstID.id, 1u);
+getSonicIdManager().freeID(type, firstID);
+}
+}
+
+TEST_F(FpmSyncdNhgMgr, SRv6GatewayUsesTypeAndPreservesExactVpnFields)
+{
+const uint32_t ribID = 324;
+for (uint8_t af : std::initializer_list<uint8_t>{ AF_INET, AF_INET6, AF_UNSPEC })
+{
+SCOPED_TRACE(af);
+NextHopGroupFull nhg = createSingleSRv6VPNNextHopNHGFull("fc00:1::1", "fc00:2::1", "fc00:3::1", ribID);
+ASSERT_EQ(m_nhgmgr->addNHGFull(nhg, af), 0);
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
+ASSERT_NE(entry, nullptr);
+EXPECT_EQ(entry->getNextHopStr(), "fc00:3::1");
+EXPECT_EQ(entry->getVPNSIDStr(), "fc00:1::1");
+EXPECT_EQ(entry->getSegSrcStr(), "fc00:2::1");
+EXPECT_THAT(getRibEntryFvVector(entry), UnorderedElementsAre(
+    FieldValueTuple("nexthop", "fc00:3::1"), FieldValueTuple("ifname", "Ethernet1"),
+    FieldValueTuple("seg_src", "fc00:2::1")));
+SonicPICContentEntry *pic = m_nhgmgr->getSonicPICByRIBID(ribID);
+ASSERT_NE(pic, nullptr);
+const uint32_t sonicID = entry->getSonicObjID().id;
+const uint32_t picID = entry->getSonicPICObjID().id;
+ASSERT_NE(sonicID, 0u);
+ASSERT_NE(picID, 0u);
+vector<FieldValueTuple> fields;
+ASSERT_TRUE(m_nextHopTable->get(to_string(sonicID), fields));
+EXPECT_THAT(fields, UnorderedElementsAreArray(getRibEntryFvVector(entry)));
+ASSERT_TRUE(m_picContextTable->get(to_string(picID), fields));
+EXPECT_THAT(fields, UnorderedElementsAre(
+    FieldValueTuple("nexthop", "fc00:3::1"), FieldValueTuple("ifname", "Ethernet1"),
+    FieldValueTuple("seg_src", "fc00:2::1"), FieldValueTuple("vpn_sid", "fc00:1::1")));
+ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
+EXPECT_FALSE(m_nextHopTable->get(to_string(sonicID), fields));
+EXPECT_FALSE(m_picContextTable->get(to_string(picID), fields));
+EXPECT_TRUE(getCreatedSharedNhgMap().empty());
+}
+}
+
+TEST_F(FpmSyncdNhgMgr, SRv6EmptySegmentStackRejectedWithoutResidualState)
+{
+    const uint32_t ribID = 328;
+    NextHopGroupFull emptySegs = createSingleSRv6VPNNextHopNHGFull(
+        "fc00:1::1", "fc00:2::1", "fc00:3::1", ribID);
+    emptySegs.nh_srv6->seg6_segs->num_segs = 0;
+    ASSERT_EQ(m_nhgmgr->addNHGFull(emptySegs, AF_INET6), -1);
+    EXPECT_EQ(m_nhgmgr->getRIBNHGEntryByRIBID(ribID), nullptr);
+    EXPECT_EQ(m_nhgmgr->getSonicPICByRIBID(ribID), nullptr);
+    EXPECT_TRUE(getCreatedSharedNhgMap().empty());
+    for (const auto &table : { m_nextHopTable, m_picContextTable })
+    {
+        vector<string> keys;
+        table->getKeys(keys);
+        EXPECT_TRUE(keys.empty());
+    }
+
+    NextHopGroupFull nhg = createSingleSRv6VPNNextHopNHGFull(
+        "fc00:1::1", "fc00:2::1", "fc00:3::1", ribID);
+    ASSERT_EQ(m_nhgmgr->addNHGFull(nhg, AF_INET6), 0);
+    RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(ribID);
+    ASSERT_NE(entry, nullptr);
+    EXPECT_EQ(entry->getSonicObjID().id, 1u);
+    EXPECT_EQ(entry->getSonicPICObjID().id, 1u);
+    EXPECT_EQ(entry->getVPNSIDStr(), "fc00:1::1");
+    ASSERT_EQ(m_nhgmgr->delNHGFull(ribID), 0);
+}
+
+TEST_F(FpmSyncdNhgMgr, DumpNHGGroupFullWithEmptySRv6SegmentStackDoesNotCrash)
+{
+    NextHopGroupFull nhg = createSingleSRv6VPNNextHopNHGFull(
+        "fc00:1::1", "fc00:2::1", "fc00:3::1", 328);
+    nhg.nh_srv6->seg6_segs->num_segs = 0;
+    ASSERT_NO_FATAL_FAILURE(callDumpNHGGroupFull(nhg));
+}
+
+TEST_F(FpmSyncdNhgMgr, MixedIpAndIfIndexGroupPreservesFieldsAndOffload)
+{
+const uint32_t ipID = 325, ifIndexID = 326, groupID = 327;
+for (uint8_t af : std::initializer_list<uint8_t>{ AF_INET, AF_INET6 })
+{
+SCOPED_TRACE(af);
+NextHopGroupFull ip = af == AF_INET
+    ? createSingleIPv4NextHopNHGFull("192.0.2.1", "192.0.2.100", ipID)
+    : createSingleIPv6NextHopNHGFull("fc00::1", "fc00::100", ipID);
+NextHopGroupFull ifIndex = createSingleIPv6NextHopNHGFull("fc00::2", "fc00::100", ifIndexID);
+ip.ifname = "Ethernet4";
+ip.ifindex = 0;
+ifIndex.type = fib::NEXTHOP_TYPE_IFINDEX;
+memset(&ifIndex.gate, 0xa5, sizeof(ifIndex.gate));
+ifIndex.ifname = "Ethernet8";
+ifIndex.ifindex = 0;
+ASSERT_EQ(m_nhgmgr->addNHGFull(ip, af), 0);
+ASSERT_EQ(m_nhgmgr->addNHGFull(ifIndex, af), 0);
+NextHopGroupFull group = createMultiNextHopNHGFull(
+    { { ipID, ip }, { ifIndexID, ifIndex } }, { { ipID, 11 }, { ifIndexID, 22 } },
+    { { ipID, 0 }, { ifIndexID, 0 } }, { ipID, ifIndexID }, {}, groupID);
+group.type = fib::NEXTHOP_TYPE_INVALID;
+ASSERT_EQ(m_nhgmgr->addNHGFull(group, AF_UNSPEC), 0);
+RIBNHGEntry *entry = m_nhgmgr->getRIBNHGEntryByRIBID(groupID);
+ASSERT_NE(entry, nullptr);
+EXPECT_FALSE(entry->isSingleNexthop());
+const uint32_t sonicID = entry->getSonicObjID().id;
+ASSERT_NE(sonicID, 0u);
+EXPECT_TRUE(m_nhgmgr->isSonicNHGIDInUsed(sonicID));
+EXPECT_THAT(getRibEntryFvVector(entry), UnorderedElementsAre(
+    FieldValueTuple("nexthop", af == AF_INET ? "192.0.2.1,0.0.0.0" : "fc00::1,::"),
+    FieldValueTuple("ifname", "Ethernet4,Ethernet8"), FieldValueTuple("weight", "11,22")));
+vector<FieldValueTuple> fields;
+ASSERT_TRUE(m_nextHopTable->get(to_string(sonicID), fields));
+EXPECT_THAT(fields, UnorderedElementsAreArray(getRibEntryFvVector(entry)));
+ASSERT_EQ(m_nhgmgr->delNHGFull(groupID), 0);
+EXPECT_FALSE(m_nextHopTable->get(to_string(sonicID), fields));
+EXPECT_FALSE(m_nhgmgr->isSonicNHGIDInUsed(sonicID));
+ASSERT_EQ(m_nhgmgr->delNHGFull(ipID), 0);
+ASSERT_EQ(m_nhgmgr->delNHGFull(ifIndexID), 0);
+}
+}
+
 }

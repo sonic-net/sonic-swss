@@ -169,12 +169,14 @@ struct SonicPICContentObject {
     string vpnSid;    /* SRv6 VPN SID (only for SRv6 type) */
     string ifName;    /* Outgoing interface name */
     string segSrc;    /* SRv6 segment source (optional, only for SRv6 type) */
-    uint32_t ifIndex = 0;  /* Interface index */
     sonicObjectID sonicID = sonicObjectID(0);       /* Allocated Sonic object ID in APP_DB */
 };
 
 /* Sonic ID allocator, used to allocate id for single type Sonic NHG Object */
 class SonicIDAllocator {
+    /* Allow unit test fixture to access private members for testing */
+    friend struct ut_fpmsyncd::FpmSyncdNhgMgr;
+
 public:
     SonicIDAllocator(string tableName) {
         g_id = 1;
@@ -284,14 +286,6 @@ public:
     SonicPICContentObject getObj() { return m_sonic_pic_obj; }
 
     /*
-     * get the SonicNHGObjectKey of SonicPICContentEntry
-     * SonicNHGObjectKey is used to map the SonicPICContentObject from Object fields
-     */
-    SonicNHGObjectKey getSonicPICContentObjKey() {
-        return m_sonic_obj_key;
-    };
-
-    /*
      * get the type of SonicPICContentEntry
      * below are the supported types:
      *    SONIC_NHG_OBJ_TYPE_NHG_NORMAL
@@ -322,17 +316,7 @@ public:
      */
     int setEntry(const SonicPICContentObject &obj);
 
-    /*
-     * get the ref count of the entry
-     */
-    uint32_t getRefCount() {
-        return m_ref_count;
-    };
 private:
-    /*
-     * Sonic PIC Object Key of the entry
-     */
-    SonicNHGObjectKey m_sonic_obj_key;
 
     /*
      * Sonic PIC Object ID of the entry
@@ -361,11 +345,6 @@ private:
     vector<FieldValueTuple> m_fvVector;
 
     /*
-     * ref count of the entry
-     */
-    uint32_t m_ref_count = 1;
-
-    /*
      * set the value of entry from SonicPICContentObject for SRv6 PIC Object
      */
     int setSRv6PICEntry(const SonicPICContentObject &obj);
@@ -385,7 +364,7 @@ private:
 class SonicPICContentTable {
 
 public:
-    SonicPICContentTable(RedisPipeline *pipeline, const std::string &tableName, bool isStateTable);
+    SonicPICContentTable(RedisPipeline *pipeline, const std::string &tableName, bool buffered);
     ~SonicPICContentTable(){
 
     };
@@ -486,11 +465,6 @@ public:
     vector<FieldValueTuple> getFvVector() { return m_fvVector; }
 
     /*
-     * get the NextHopGroupFull Object of RIBNHGEntry
-     */
-    NextHopGroupFull getNHG() { return m_nhg; }
-
-    /*
      * get the Sonic Object ID of RIBNHGEntry
      */
     sonicObjectID getSonicObjID() { return m_sonic_obj_id; }
@@ -511,11 +485,6 @@ public:
      * type uint32_t
      */
     uint32_t getRIBIDNum() { return m_rib_id.id; }
-
-    /*
-     * get the address family of RIBNHGEntry
-     */
-    uint8_t getAddressFamily() { return m_af; }
 
     /*
      * get the nexthop str in FV Vector of RIBNHGEntry
@@ -792,7 +761,7 @@ class RIBNHGTable {
     friend struct ut_fpmsyncd::FpmSyncdNhgMgr;
 
 public:
-    RIBNHGTable(RedisPipeline *pipeline, const std::string &tableName, bool isStateTable);
+    RIBNHGTable(RedisPipeline *pipeline, const std::string &tableName, bool buffered);
     ~RIBNHGTable(){
 
     };
@@ -849,7 +818,7 @@ class NHGMgr {
     friend struct ut_fpmsyncd::FpmSyncdNhgMgr;
 
 public:
-    NHGMgr(RedisPipeline *pipeline, const std::string &nexthopTableName, const std::string &picTableName, bool isStateTable);
+    NHGMgr(RedisPipeline *pipeline, const std::string &nexthopTableName, const std::string &picTableName, bool buffered);
     ~NHGMgr() {
         if (m_rib_nhg_table != nullptr) {
             m_rib_nhg_table->cleanUp();

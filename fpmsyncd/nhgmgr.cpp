@@ -1,6 +1,7 @@
 #include "nhgmgr.h"
 #include "logger.h"
 #include <string.h>
+#include <net/if.h>
 
 
 using namespace std;
@@ -66,10 +67,10 @@ void registerSwssLogger() {
                     static_cast<int>(fib::getLogLevel()));
 }
 
-NHGMgr::NHGMgr(RedisPipeline *pipeline, const std::string &nexthopTableName, const std::string &picTableName, bool isStateTable)
+NHGMgr::NHGMgr(RedisPipeline *pipeline, const std::string &nexthopTableName, const std::string &picTableName, bool buffered)
    {
-    m_rib_nhg_table = new RIBNHGTable(pipeline, nexthopTableName, isStateTable);
-    m_sonic_pic_table = new SonicPICContentTable(pipeline, picTableName, isStateTable);
+    m_rib_nhg_table = new RIBNHGTable(pipeline, nexthopTableName, buffered);
+    m_sonic_pic_table = new SonicPICContentTable(pipeline, picTableName, buffered);
     m_sonic_id_manager.init({SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT, SONIC_NHG_OBJ_TYPE_NHG_NORMAL});
     m_rib_nhg_table->setSonicIDManager(&m_sonic_id_manager);
 
@@ -208,7 +209,7 @@ int NHGMgr::createSonicPICObject(RIBNHGEntry *entry) {
     if (sonicEntry == nullptr) {
         SWSS_LOG_ERROR("Failed to get sonic PIC entry for %d", entry->getRIBIDNum());
         m_sonic_id_manager.freeID(sType, sonicPICContentID);
-        return ret;
+        return -1;
     }
 
     // write to DB
@@ -280,7 +281,8 @@ void NHGMgr::dumpNHGGroupFull(const fib::NextHopGroupFull &nhg) {
     for (auto it = nhg.dependents.begin(); it != nhg.dependents.end(); it++) {
         SWSS_LOG_DEBUG("   dependents member %d", *it);
     }
-    if (nhg.nh_srv6 != nullptr && nhg.nh_srv6->seg6_segs != nullptr){
+    if (nhg.nh_srv6 != nullptr && nhg.nh_srv6->seg6_segs != nullptr &&
+        nhg.nh_srv6->seg6_segs->num_segs > 0) {
         char seg_str[INET6_ADDRSTRLEN] = {0};
         inet_ntop(AF_INET6, &nhg.nh_srv6->seg6_segs->seg[0], seg_str, INET6_ADDRSTRLEN);
         SWSS_LOG_DEBUG("   srv6 seg6_segs %s", seg_str);
@@ -344,8 +346,8 @@ bool SonicIDMgr::isSonicObjIDUsed(sonicNhgObjType type, sonicObjectID id) {
     return false;
 }
 
-RIBNHGTable::RIBNHGTable(RedisPipeline *pipeline, const std::string &tableName, bool isStateTable)
-    : m_nexthop_groupTable(pipeline, tableName, isStateTable){
+RIBNHGTable::RIBNHGTable(RedisPipeline *pipeline, const std::string &tableName, bool buffered)
+    : m_nexthop_groupTable(pipeline, tableName, buffered){
 }
 
 /*
@@ -373,9 +375,12 @@ void RIBNHGTable::delEntry(ribID ribId) {
 
     if (entry->isSharedSonicNHG()){
         this->subSonicNHGObjectRef(entry->getSonicNHGObjectKey());
-    }else{
+    }else if (sonicNHGID.id != 0){
+        // ID 0 means no Sonic NHG object was published for this RIB entry.
         this->removeFromDB(sonicNHGID);
         m_sonic_id_manager->freeID(SONIC_NHG_OBJ_TYPE_NHG_NORMAL, sonicNHGID);
+    }else{
+        SWSS_LOG_DEBUG("Skip Sonic NHG object deletion for RIB NHG %u: Sonic NHG ID is 0", ribId.id);
     }
     delete entry;
     m_nhg_map.erase(ribId);
@@ -701,6 +706,7 @@ int RIBNHGEntry::getNextHopGroupFields() {
     string weights = "";
     string vpnSids = "";
     string segSrcs = "";
+    bool first = true;
     for (const auto &nh: m_resolvedGroup) {
         ribID ribId(nh.first.id);
         string weight = to_string(nh.second.weight);
@@ -709,13 +715,10 @@ int RIBNHGEntry::getNextHopGroupFields() {
             return -1;
         }
         RIBNHGEntry *entry = this->m_table->getEntry(ribId);
-        if (!nexthops.empty()) {
+        // Preserve member positions even when optional fields are empty.
+        if (!first) {
             nexthops += NHG_DELIMITER;
-        }
-        if (!ifnames.empty()) {
             ifnames += NHG_DELIMITER;
-        }
-        if (!weights.empty()) {
             weights += NHG_DELIMITER;
         }
         nexthops += entry->getNextHopStr();
@@ -727,16 +730,15 @@ int RIBNHGEntry::getNextHopGroupFields() {
 
         /* SRv6 VPN SID */
         if(m_sonic_obj_type == SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT){
-            if (!vpnSids.empty()){
+            if (!first){
                 vpnSids += NHG_DELIMITER;
-            }
-            if(!segSrcs.empty()){
                 segSrcs += NHG_DELIMITER;
             }
             vpnSids += entry->getVPNSIDStr();
             segSrcs += entry->getSegSrcStr();
             SWSS_LOG_DEBUG(" entry vpnSid: [%s], segSrc: [%s]", vpnSids.c_str(), segSrcs.c_str());
         }
+        first = false;
     }
     m_nexthop = nexthops;
     m_ifName = ifnames;
@@ -761,28 +763,67 @@ int RIBNHGEntry::getNextHopGroupFields() {
  */
 int RIBNHGEntry::getNextHopFields() {
 
-    if (m_af == AF_INET) {
-        char gateway[INET_ADDRSTRLEN] = {0};
-        inet_ntop(AF_INET, &m_nhg.gate.ipv4, gateway, INET_ADDRSTRLEN);
-        m_nexthop = gateway;
-        m_ifName = m_nhg.ifname;
-    }else if(m_af == AF_INET6) {
-        char gateway[INET6_ADDRSTRLEN] = {0};
-        inet_ntop(AF_INET6, &m_nhg.gate.ipv6, gateway, INET6_ADDRSTRLEN);
-        m_nexthop = gateway;
-        m_ifName = m_nhg.ifname;
+    switch (m_nhg.type) {
+        case fib::NEXTHOP_TYPE_IFINDEX:
+            if (m_af == AF_INET) {
+                m_nexthop = "0.0.0.0";
+            } else if (m_af == AF_INET6) {
+                m_nexthop = "::";
+            } else {
+                SWSS_LOG_ERROR("Unsupported address family %d for IFINDEX RIB NHG %u", m_af, m_rib_id.id);
+                return -1;
+            }
+            break;
+        case fib::NEXTHOP_TYPE_BLACKHOLE:
+            SWSS_LOG_ERROR("Unsupported blackhole RIB NHG %u (type %d, bh_type %d, af %d)",
+                           m_rib_id.id, m_nhg.type, m_nhg.bh_type, m_af);
+            return -1;
+        case fib::NEXTHOP_TYPE_IPV4:
+        case fib::NEXTHOP_TYPE_IPV4_IFINDEX: {
+            char gateway[INET_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET, &m_nhg.gate.ipv4, gateway, INET_ADDRSTRLEN);
+            m_nexthop = gateway;
+            break;
+        }
+        case fib::NEXTHOP_TYPE_IPV6:
+        case fib::NEXTHOP_TYPE_IPV6_IFINDEX: {
+            char gateway[INET6_ADDRSTRLEN] = {0};
+            inet_ntop(AF_INET6, &m_nhg.gate.ipv6, gateway, INET6_ADDRSTRLEN);
+            m_nexthop = gateway;
+            break;
+        }
+        default:
+            SWSS_LOG_ERROR("Unsupported next-hop type for RIB NHG %u (type %d, af %d)",
+                           m_rib_id.id, m_nhg.type, m_af);
+            return -1;
+    }
+    m_ifName = m_nhg.ifname;
+
+    if (m_ifName.empty() && m_nhg.ifindex != 0) {
+        char ifname[IFNAMSIZ] = {0};
+        if (if_indextoname(static_cast<unsigned int>(m_nhg.ifindex), ifname)) {
+            m_ifName = ifname;
+        } else {
+            SWSS_LOG_WARN("Failed to resolve ifname for RIB NHG %u with ifindex %u",
+                          m_rib_id.id, static_cast<unsigned int>(m_nhg.ifindex));
+        }
+    }
+    if (m_ifName.empty()) {
+        // The consumer's tokenizer discards trailing empty fields.
+        m_ifName = "unknown";
     }
 
     if (m_sonic_obj_type == SONIC_NHG_OBJ_TYPE_NHG_WITH_SRV6_PIC_CONTEXT) {
         char sid[INET6_ADDRSTRLEN] = {0};
         char seg_src[INET6_ADDRSTRLEN] = {0};
-        if (m_nhg.nh_srv6 != nullptr && m_nhg.nh_srv6->seg6_segs != nullptr){
+        if (m_nhg.nh_srv6 != nullptr && m_nhg.nh_srv6->seg6_segs != nullptr &&
+            m_nhg.nh_srv6->seg6_segs->num_segs > 0){
             inet_ntop(AF_INET6, &m_nhg.nh_srv6->seg6_segs->seg[0], sid, INET6_ADDRSTRLEN);
             m_vpnSid = sid;
             inet_ntop(AF_INET6, &m_nhg.nh_srv6->seg6_src, seg_src, INET6_ADDRSTRLEN);
             m_segSrc = seg_src;
         }else{
-            SWSS_LOG_ERROR("single nexthop id %d type srv6 gateway has no seg6_segs", m_rib_id.id);
+            SWSS_LOG_ERROR("SRv6 PIC nexthop id %d has no segment in seg6_segs", m_rib_id.id);
             return -1;
         }
     }
@@ -802,7 +843,12 @@ int RIBNHGEntry::getResolvedGroupFromNHGFull() {
         for (auto nhg: m_nhg.nh_grp_full_list) {
             if (nhg.num_direct == 0) {
                 m_resolvedGroup.insert(std::make_pair(nhg.id, nhg.weight));
-                SWSS_LOG_DEBUG("NextHop id %d add resolved group %d.", m_rib_id.id, nhg.id);
+                SWSS_LOG_DEBUG("NHG %u: collect normal leaf member %u (num_direct %u, weight %u)",
+                               m_rib_id.id, nhg.id, static_cast<unsigned int>(nhg.num_direct),
+                               static_cast<unsigned int>(nhg.weight));
+            } else {
+                SWSS_LOG_DEBUG("NHG %u: skip normal group member %u (num_direct %u)",
+                               m_rib_id.id, nhg.id, static_cast<unsigned int>(nhg.num_direct));
             }
         }
 
@@ -810,13 +856,31 @@ int RIBNHGEntry::getResolvedGroupFromNHGFull() {
         for (auto nhg: m_nhg.nh_grp_full_list){
             RIBNHGEntry *entry = m_table->getEntry(nhg.id);
             if (entry == nullptr){
-                SWSS_LOG_ERROR("NextHop id %d in group not found.", nhg.id);
+                SWSS_LOG_ERROR("NHG %u: SRv6 PIC member %u not found (num_direct %u)",
+                               m_rib_id.id, nhg.id, static_cast<unsigned int>(nhg.num_direct));
                 return -1;
             }
-            if (entry->hasSonicPICObj()){
-                m_resolvedGroup.insert(std::make_pair(nhg.id, nhg.weight));
-                SWSS_LOG_DEBUG("NextHop id %d add resolved group %d, type %d.", m_rib_id.id, nhg.id, entry->getSonicObjType());
+            if (!entry->hasSonicPICObj()){
+                /*
+                 * A PIC group can only encode members that carry SRv6 VPN info.
+                 * Skipping a member here would silently program a subset of the
+                 * ECMP group, so reject the whole group instead.
+                 */
+                SWSS_LOG_ERROR("NHG %u: member %u has no PIC object, "
+                               "mixed SRv6 and non-SRv6 members are not supported",
+                               m_rib_id.id, nhg.id);
+                return -1;
             }
+            /* Only resolved leaves (num_direct == 0) carry SRv6 VPN info; skip intermediate groups. */
+            if (nhg.num_direct != 0) {
+                SWSS_LOG_DEBUG("NHG %u: skip SRv6 PIC group member %u (num_direct %u)",
+                               m_rib_id.id, nhg.id, static_cast<unsigned int>(nhg.num_direct));
+                continue;
+            }
+            m_resolvedGroup.insert(std::make_pair(nhg.id, nhg.weight));
+            SWSS_LOG_DEBUG("NHG %u: collect SRv6 PIC leaf member %u (num_direct %u, weight %u)",
+                           m_rib_id.id, nhg.id, static_cast<unsigned int>(nhg.num_direct),
+                           static_cast<unsigned int>(nhg.weight));
         }
     }
     if(m_resolvedGroup.size() <= 1){
@@ -824,6 +888,8 @@ int RIBNHGEntry::getResolvedGroupFromNHGFull() {
     }else{
         m_is_single = false;
     }
+    SWSS_LOG_DEBUG("NHG %u: resolved members %zu, type %d, is_single %s",
+                   m_rib_id.id, m_resolvedGroup.size(), m_sonic_obj_type, m_is_single ? "true" : "false");
     return 0;
 }
 
@@ -921,8 +987,8 @@ void RIBNHGEntry::checkNeedCreateSonicNHGObj() {
 }
 
 
-SonicPICContentTable::SonicPICContentTable(RedisPipeline *pipeline, const std::string &picTableName, bool isStateTable)
-    : m_pic_contextTable(pipeline, picTableName, isStateTable){
+SonicPICContentTable::SonicPICContentTable(RedisPipeline *pipeline, const std::string &picTableName, bool buffered)
+    : m_pic_contextTable(pipeline, picTableName, buffered){
 }
 
 /*
@@ -979,8 +1045,9 @@ int SonicPICContentTable::addEntry(const SonicPICContentObject &sonicObj) {
             break;
         }
         default: {
-            SWSS_LOG_WARN("Skip SonicPICContentObject type");
-            break;
+            SWSS_LOG_ERROR("Unsupported SonicPICContentObject type: %d", entry->getType());
+            delete entry;
+            return -1;
         }
     }
 
@@ -1167,7 +1234,6 @@ int SonicPICContentEntry::setEntry(const SonicPICContentObject &obj) {
 int SonicPICContentEntry::setSRv6PICEntry(const SonicPICContentObject &obj) {
     m_sonic_pic_obj = obj;
     m_sonic_obj_id = obj.sonicID;
-    m_sonic_obj_key = SonicNHGObjectKey::createSonicPICContentObjectKey(obj);
     m_group.clear();
     for (auto member: obj.groupMember) {
         SonicPICContentEntry *entry = m_table->getEntry(obj.type, sonicObjectID(member.first.id));
@@ -1247,10 +1313,9 @@ sonicObjectID SonicIDAllocator::allocateID() {
             SWSS_LOG_ERROR("ID space exhausted");
             return 0;
         }
+        g_id++;
         if (g_id == 0) {
             g_id = 1;
-        } else {
-            g_id++;
         }
     }
     m_id_map[g_id] = 1;
