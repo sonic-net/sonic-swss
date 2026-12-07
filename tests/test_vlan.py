@@ -50,14 +50,15 @@ class TestVlan(object):
         self.dvs_vlan.verify_vlan_member(vlan_oid, interface)
 
         # Verify the physical port configuration
-        member_port = self.dvs_vlan.asic_db.get_entry("ASIC_STATE:SAI_OBJECT_TYPE_PORT",
-                                                      dvs.asic_db.port_name_map[interface])
-        assert member_port.get("SAI_PORT_ATTR_PORT_VLAN_ID") == vlan
+        # Member creation precedes the asynchronous port/hostif attribute writes.
+        self.dvs_vlan.asic_db.wait_for_field_match(
+            "ASIC_STATE:SAI_OBJECT_TYPE_PORT", dvs.asic_db.port_name_map[interface],
+            {"SAI_PORT_ATTR_PORT_VLAN_ID": vlan})
 
         # Verify the host interface configuration
-        member_iface = self.dvs_vlan.asic_db.get_entry("ASIC_STATE:SAI_OBJECT_TYPE_HOSTIF",
-                                              dvs.asic_db.hostif_name_map[interface])
-        assert member_iface.get("SAI_HOSTIF_ATTR_VLAN_TAG") == "SAI_HOSTIF_VLAN_TAG_KEEP"
+        self.dvs_vlan.asic_db.wait_for_field_match(
+            "ASIC_STATE:SAI_OBJECT_TYPE_HOSTIF", dvs.asic_db.hostif_name_map[interface],
+            {"SAI_HOSTIF_ATTR_VLAN_TAG": "SAI_HOSTIF_VLAN_TAG_KEEP"})
 
         self.dvs_vlan.remove_vlan_member(vlan, interface)
         self.dvs_vlan.get_and_verify_vlan_member_ids(0)
