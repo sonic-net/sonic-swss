@@ -120,7 +120,7 @@ copp_group_queue1_group1 = {
         "meter_type":"packets",
         "mode":"sr_tcm",
         "cir":"6000",
-        "cbs":"6000",
+        "cbs":"4000",
         "red_action":"drop"
 }
 
