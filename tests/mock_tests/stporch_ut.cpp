@@ -42,22 +42,46 @@ namespace stporch_test
         return SAI_STATUS_SUCCESS;
     }
 
+    const sai_object_id_t UT_DEFAULT_STP_OID = 0x10000000000001;
+    bool g_default_stp_get_fails = false;
+    bool g_max_stp_get_fails = false;
+    sai_object_id_t g_last_vlan_stp_oid = SAI_NULL_OBJECT_ID;
+    int g_vlan_stp_set_count = 0;
+
     sai_status_t _ut_stub_sai_get_switch_attribute(
         _In_ sai_object_id_t switch_id,
         _In_ uint32_t attr_count,
         _Inout_ sai_attribute_t *attr_list)
     {
-        return SAI_STATUS_SUCCESS;
-        if (attr_count == 2)
+        for (uint32_t i = 0; i < attr_count; i++)
         {
-            if (attr_list[0].id == SAI_SWITCH_ATTR_DEFAULT_STP_INST_ID)
+            if (attr_list[i].id == SAI_SWITCH_ATTR_DEFAULT_STP_INST_ID)
             {
-                attr_list[0].value.oid = 0;
+                if (g_default_stp_get_fails)
+                {
+                    return SAI_STATUS_FAILURE;
+                }
+                attr_list[i].value.oid = UT_DEFAULT_STP_OID;
             }
-            if (attr_list[1].id == SAI_SWITCH_ATTR_MAX_STP_INSTANCE)
+            else if (attr_list[i].id == SAI_SWITCH_ATTR_MAX_STP_INSTANCE)
             {
-                attr_list[1].value.u32 = 510;
+                if (g_max_stp_get_fails)
+                {
+                    return SAI_STATUS_ATTR_NOT_SUPPORTED_0;
+                }
+                attr_list[i].value.u32 = 510;
             }
+        }
+        return SAI_STATUS_SUCCESS;
+    }
+
+    sai_status_t _ut_stub_sai_set_vlan_stp_attribute(_In_ sai_object_id_t vlan_oid,
+                    _In_ const sai_attribute_t *attr)
+    {
+        if (attr && attr->id == SAI_VLAN_ATTR_STP_INSTANCE)
+        {
+            g_last_vlan_stp_oid = attr->value.oid;
+            g_vlan_stp_set_count++;
         }
         return SAI_STATUS_SUCCESS;
     }
@@ -120,6 +144,10 @@ namespace stporch_test
                 "STP_PORT_STATE_TABLE",
                 "STP_FASTAGEING_FLUSH_TABLE",
                 "STP_INST_PORT_FLUSH_TABLE"};
+            g_default_stp_get_fails = false;
+            g_max_stp_get_fails = false;
+            g_last_vlan_stp_oid = SAI_NULL_OBJECT_ID;
+            g_vlan_stp_set_count = 0;
             _hook_sai_switch_api();
             // STATE_DB is shared across tests. Start each one without a
             // BPDU-guard record, or StpOrch replays the last test's ports.
@@ -451,6 +479,62 @@ namespace stporch_test
         _unhook_sai_stp_api();
         _unhook_sai_vlan_api();
         _unhook_sai_fdb_api();
+    }
+
+    TEST_F(StpOrchTest, MaxInstanceGetFailurePublishesFallback) {
+        Table stateStp(m_state_db.get(), STATE_STP_TABLE_NAME);
+        stateStp.del("GLOBAL");
+        delete gStpOrch;
+        g_max_stp_get_fails = true;
+        vector<string> tableNames = {"STP_VLAN_INSTANCE_TABLE"};
+        gStpOrch = new StpOrch(m_app_db.get(), m_state_db.get(), tableNames);
+
+        EXPECT_EQ(gStpOrch->m_defaultStpId, UT_DEFAULT_STP_OID);
+        string max;
+        ASSERT_TRUE(stateStp.hget("GLOBAL", "max_stp_inst", max));
+        EXPECT_EQ(max, to_string(STP_FALLBACK_MAX_INSTANCES));
+    }
+
+    TEST_F(StpOrchTest, VlanDelWithoutDefaultInstanceDrains) {
+        delete gStpOrch;
+        g_default_stp_get_fails = true;
+        vector<string> tableNames = {"STP_VLAN_INSTANCE_TABLE"};
+        gStpOrch = new StpOrch(m_app_db.get(), m_state_db.get(), tableNames);
+        EXPECT_EQ(gStpOrch->m_defaultStpId, SAI_NULL_OBJECT_ID);
+
+        _hook_sai_vlan_api();
+        sai_vlan_api->set_vlan_attribute = _ut_stub_sai_set_vlan_stp_attribute;
+        auto vlanConsumer = dynamic_cast<Consumer *>(gStpOrch->getExecutor("STP_VLAN_INSTANCE_TABLE"));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({VLAN_1000, "DEL", {{}}});
+        vlanConsumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+
+        EXPECT_TRUE(vlanConsumer->m_toSync.empty());
+        EXPECT_EQ(g_vlan_stp_set_count, 0);
+        _unhook_sai_vlan_api();
+    }
+
+    TEST_F(StpOrchTest, VlanDelReadsTheDefaultInstanceAgain) {
+        delete gStpOrch;
+        g_default_stp_get_fails = true;
+        vector<string> tableNames = {"STP_VLAN_INSTANCE_TABLE"};
+        gStpOrch = new StpOrch(m_app_db.get(), m_state_db.get(), tableNames);
+        g_default_stp_get_fails = false;
+
+        _hook_sai_vlan_api();
+        sai_vlan_api->set_vlan_attribute = _ut_stub_sai_set_vlan_stp_attribute;
+        auto vlanConsumer = dynamic_cast<Consumer *>(gStpOrch->getExecutor("STP_VLAN_INSTANCE_TABLE"));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({VLAN_1000, "DEL", {{}}});
+        vlanConsumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+
+        EXPECT_TRUE(vlanConsumer->m_toSync.empty());
+        EXPECT_EQ(gStpOrch->m_defaultStpId, UT_DEFAULT_STP_OID);
+        EXPECT_EQ(g_vlan_stp_set_count, 1);
+        EXPECT_EQ(g_last_vlan_stp_oid, UT_DEFAULT_STP_OID);
+        _unhook_sai_vlan_api();
     }
 
     // ---------------------------------------------------------------------

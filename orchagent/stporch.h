@@ -6,6 +6,8 @@
 #include "orch.h"
 
 #define STP_INVALID_INSTANCE 0xFFFF
+// Instance count published when the SAI cannot report one; stpmgrd uses the same default.
+#define STP_FALLBACK_MAX_INSTANCES 255
 #define APP_STP_INST_PORT_FLUSH_TABLE_NAME "STP_INST_PORT_FLUSH_TABLE"
 
 typedef enum _stp_state
@@ -43,12 +45,15 @@ private:
     static constexpr const char *BPDU_GUARD_STATE_KEY = "BPDU_GUARD";
     static constexpr const char *BPDU_GUARD_PORTS_FIELD = "err_disabled_ports";
 
+    bool readDefaultStpId();
+    void publishMaxStpInstance();
+
     unique_ptr<Table> m_stpTable;
     std::map<sai_uint16_t, sai_object_id_t> m_stpInstToOid;//Mapping from STP instance id to corresponding object id
-    sai_object_id_t m_defaultStpId;
+    sai_object_id_t m_defaultStpId = SAI_NULL_OBJECT_ID;
     std::map<sai_uint16_t, StpInstEntry> m_vlanAliasToStpInstanceMap;
 
-    sai_uint16_t m_maxStpInstance;
+    sai_uint16_t m_maxStpInstance = 0;
     // Instances the hardware had no room for. Each is tried again once an
     // instance has been removed, not on every pass.
     std::set<sai_uint16_t> m_stpInstancesRefused;
