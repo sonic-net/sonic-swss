@@ -7792,6 +7792,12 @@ bool PortsOrch::removeBridgePort(Port &port)
             {
                 for (const auto &entry : port.m_stp_port_ids)
                 {
+                    if (entry.second == SAI_NULL_OBJECT_ID)
+                    {
+                        // The cache may already have dropped this owner.
+                        // removeStpPorts() removes its stale mapping below.
+                        continue;
+                    }
                     sai_attribute_t attr{};
                     attr.id = SAI_STP_PORT_ATTR_STATE;
                     status = sai_stp_api->get_stp_port_attribute(entry.second, 1, &attr);
