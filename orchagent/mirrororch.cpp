@@ -1,8 +1,11 @@
 #include <linux/if_ether.h>
 
+#include <algorithm>
+#include <cstring>
 #include <unordered_map>
 #include <utility>
 #include <exception>
+#include <iterator>
 
 #include "sai_serialize.h"
 #include "orch.h"
@@ -34,6 +37,7 @@
 #define MIRROR_SESSION_TYPE                 "type"
 #define MIRROR_SESSION_SAMPLE_RATE          "sample_rate"
 #define MIRROR_SESSION_TRUNCATE_SIZE        "truncate_size"
+#define MIRROR_SESSION_LABEL                "label"
 
 #define MIRROR_SESSION_DEFAULT_VLAN_PRI 0
 #define MIRROR_SESSION_DEFAULT_VLAN_CFI 0
@@ -57,6 +61,27 @@ extern PortsOrch*       gPortsOrch;
 extern string           gMySwitchType;
 
 using namespace std::rel_ops;
+
+namespace
+{
+bool isValidMirrorSessionLabel(const string& label)
+{
+    constexpr size_t maxLabelLength =
+        sizeof(((sai_attribute_value_t *)nullptr)->chardata) - 1;
+
+    if (label.empty() || label.size() > maxLabelLength)
+    {
+        return false;
+    }
+
+    return std::all_of(label.begin(), label.end(), [](unsigned char character) {
+        return (character >= 'a' && character <= 'z') ||
+               (character >= 'A' && character <= 'Z') ||
+               (character >= '0' && character <= '9') ||
+               character == '_' || character == '-';
+    });
+}
+}
 
 MirrorEntry::MirrorEntry(const string& platform) :
         status(false),
@@ -394,10 +419,27 @@ bool MirrorOrch::isHwResourcesAvailable()
     return availCount > 0;
 }
 
+bool MirrorOrch::isMirrorSessionLabelInUse(const string& label, string& sessionName) const
+{
+    auto duplicate = std::find_if(
+        m_syncdMirrors.begin(),
+        m_syncdMirrors.end(),
+        [&label](const auto& session) {
+            return session.second.label == label;
+        });
+
+    if (duplicate == m_syncdMirrors.end())
+    {
+        return false;
+    }
+
+    sessionName = duplicate->first;
+    return true;
+}
+
 task_process_status MirrorOrch::createEntry(const string& key, const vector<FieldValueTuple>& data)
 {
     SWSS_LOG_ENTER();
-
 
     if (m_syncdMirrors.find(key) != m_syncdMirrors.end())
     {
@@ -447,14 +489,6 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
             }
             else if (fvField(i) == MIRROR_SESSION_POLICER)
             {
-                if (!m_policerOrch->policerExists(fvValue(i)))
-                {
-                    SWSS_LOG_ERROR("Failed to get policer %s",
-                            fvValue(i).c_str());
-                    return task_process_status::task_need_retry;
-                }
-
-                m_policerOrch->increaseRefCount(fvValue(i));
                 entry.policer = fvValue(i);
             }
             else if (fvField(i) == MIRROR_SESSION_SRC_PORT)
@@ -507,6 +541,26 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
                     return task_process_status::task_invalid_entry;
                 }
             }
+            else if (fvField(i) == MIRROR_SESSION_LABEL)
+            {
+                const string& label = fvValue(i);
+                if (!isValidMirrorSessionLabel(label))
+                {
+                    SWSS_LOG_ERROR("Invalid label for mirror session %s", key.c_str());
+                    return task_process_status::task_invalid_entry;
+                }
+
+                string existingSession;
+                if (isMirrorSessionLabelInUse(label, existingSession))
+                {
+                    SWSS_LOG_ERROR(
+                        "Failed to create mirror session %s: label %s is already used by session %s",
+                        key.c_str(), label.c_str(), existingSession.c_str());
+                    return task_process_status::task_invalid_entry;
+                }
+
+                entry.label = label;
+            }
             else
             {
                 SWSS_LOG_ERROR("Failed to parse session %s configuration. Unknown attribute %s", key.c_str(), fvField(i).c_str());
@@ -549,6 +603,15 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
         return task_process_status::task_invalid_entry;
     }
 
+    // Platform capability: reject early if LABEL CREATE is not supported
+    if (!entry.label.empty() && !m_capabilities.isMirrorSessionLabelSupported())
+    {
+        SWSS_LOG_ERROR(
+            "Failed to create mirror session %s: LABEL CREATE is not supported by SAI",
+            key.c_str());
+        return task_process_status::task_invalid_entry;
+    }
+
     // Platform capability: reject early if the per-direction sampled mirroring
     // capability is not supported by the ASIC.
     if (entry.sample_rate > 0)
@@ -585,6 +648,18 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
     {
         SWSS_LOG_ERROR("Failed to create session %s: HW resources are not available", key.c_str());
         return task_process_status::task_failed;
+    }
+
+    if (!entry.policer.empty())
+    {
+        if (!m_policerOrch->policerExists(entry.policer))
+        {
+            SWSS_LOG_WARN("Failed to reference policer %s for mirror session %s: policer does not exist, retrying",
+                          entry.policer.c_str(), key.c_str());
+            return task_process_status::task_need_retry;
+        }
+
+        m_policerOrch->increaseRefCount(entry.policer);
     }
 
     m_syncdMirrors.emplace(key, entry);
@@ -740,6 +815,14 @@ void MirrorOrch::setSessionState(const string& name, const MirrorEntry& session,
         {
             m_mirrorTable.hdel(name, MIRROR_SESSION_TRUNCATE_SIZE);
         }
+    }
+
+    // Label is create-only. Publish it when CONFIG defined one; omit the
+    // field for unlabeled/legacy sessions so STATE_DB stays backward
+    // compatible. Session delete removes the whole STATE_DB key.
+    if ((attr.empty() || attr == MIRROR_SESSION_LABEL) && !session.label.empty())
+    {
+        fvVector.emplace_back(MIRROR_SESSION_LABEL, session.label);
     }
 
     m_mirrorTable.set(name, fvVector);
@@ -946,18 +1029,41 @@ bool MirrorOrch::setUnsetPortMirror(Port port,
         {
             std::vector<Port> portv;
             m_portsOrch->getLagMember(port, portv);
-            for (const auto &p : portv)
+            const auto direction = ingress ? MirrorBindDirection::Ingress : MirrorBindDirection::Egress;
+
+            // Program the LAG all-or-nothing: when a member fails, undo the
+            // members already programmed so none is left bound to the session.
+            auto rollback = [&](std::vector<Port>::const_iterator failed_member)
             {
-                if (p.m_type != Port::PHY)
+                SWSS_LOG_NOTICE("Rolling back %s sampled mirror %s for session 0x%" PRIx64
+                                " on LAG %s after failure on member %s",
+                                ingress ? "RX" : "TX", set ? "bind" : "unbind", sessionId,
+                                port.m_alias.c_str(), failed_member->m_alias.c_str());
+
+                for (auto it = portv.cbegin(); it != failed_member; ++it)
+                {
+                    if (!setUnsetSampledMirrorOnPhyPort(it->m_port_id, it->m_alias, !set,
+                            direction, sessionId, samplepacketId))
+                    {
+                        SWSS_LOG_ERROR("Failed to roll back member port %s of LAG %s",
+                                       it->m_alias.c_str(), port.m_alias.c_str());
+                    }
+                }
+            };
+
+            for (auto it = portv.cbegin(); it != portv.cend(); ++it)
+            {
+                if (it->m_type != Port::PHY)
                 {
                     SWSS_LOG_ERROR("Failed to locate PHY member port %s of LAG %s",
-                                   p.m_alias.c_str(), port.m_alias.c_str());
+                                   it->m_alias.c_str(), port.m_alias.c_str());
+                    rollback(it);
                     return false;
                 }
-                if (!setUnsetSampledMirrorOnPhyPort(p.m_port_id, p.m_alias, set,
-                        ingress ? MirrorBindDirection::Ingress : MirrorBindDirection::Egress,
-                        sessionId, samplepacketId))
+                if (!setUnsetSampledMirrorOnPhyPort(it->m_port_id, it->m_alias, set,
+                        direction, sessionId, samplepacketId))
                 {
+                    rollback(it);
                     return false;
                 }
             }
@@ -995,23 +1101,50 @@ bool MirrorOrch::setUnsetPortMirror(Port port,
     {
         vector<Port> portv;
         m_portsOrch->getLagMember(port, portv);
-        for (const auto &p : portv)
+
+        // Program the LAG all-or-nothing: when a member fails, apply the
+        // inverse attribute to the members already programmed.
+        auto rollback = [&](vector<Port>::const_iterator failed_member)
         {
-            if (p.m_type != Port::PHY)
+            SWSS_LOG_NOTICE("Rolling back %s mirror %s for session 0x%" PRIx64
+                            " on LAG %s after failure on member %s",
+                            ingress ? "RX" : "TX", set ? "bind" : "unbind", sessionId,
+                            port.m_alias.c_str(), failed_member->m_alias.c_str());
+
+            sai_attribute_t undo_attr;
+            undo_attr.id = port_attr.id;
+            undo_attr.value.objlist.count = set ? 0 : 1;
+            undo_attr.value.objlist.list = set ? nullptr : &sessionId;
+            for (auto it = portv.cbegin(); it != failed_member; ++it)
             {
-                SWSS_LOG_ERROR("Failed to locate port %s", p.m_alias.c_str());
+                sai_status_t undo_status = sai_port_api->set_port_attribute(it->m_port_id, &undo_attr);
+                if (undo_status != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("Failed to roll back %s session on member port %s of LAG %s, status %d",
+                                   ingress ? "RX" : "TX", it->m_alias.c_str(), port.m_alias.c_str(), undo_status);
+                }
+            }
+        };
+
+        for (auto it = portv.cbegin(); it != portv.cend(); ++it)
+        {
+            if (it->m_type != Port::PHY)
+            {
+                SWSS_LOG_ERROR("Failed to locate port %s", it->m_alias.c_str());
+                rollback(it);
                 return false;
             }
-            status = sai_port_api->set_port_attribute(p.m_port_id, &port_attr);
+            status = sai_port_api->set_port_attribute(it->m_port_id, &port_attr);
             if (status != SAI_STATUS_SUCCESS)
             {
                 SWSS_LOG_ERROR("Failed to configure %s session on port %s: %s, status %d, sessionId %lx",
                                 ingress ? "RX" : "TX", port.m_alias.c_str(),
-                                p.m_alias.c_str(), status, sessionId);
+                                it->m_alias.c_str(), status, sessionId);
                 task_process_status handle_status =  handleSaiSetStatus(SAI_API_PORT, status);
                 if (handle_status != task_success)
                 {
-                    return parseHandleSaiStatusFailure(handle_status);
+                    rollback(it);
+                    return false;
                 }
             }
         }
@@ -1026,7 +1159,7 @@ bool MirrorOrch::setUnsetPortMirror(Port port,
             task_process_status handle_status =  handleSaiSetStatus(SAI_API_PORT, status);
             if (handle_status != task_success)
             {
-                return parseHandleSaiStatusFailure(handle_status);
+                return false;
             }
         }
     }
@@ -1035,35 +1168,74 @@ bool MirrorOrch::setUnsetPortMirror(Port port,
 
 bool MirrorOrch::configurePortMirrorSession(const string& name, MirrorEntry& session, bool set)
 {
-    auto ports = tokenize(session.src_port, ',');
-    if (ports.size() != 0)
+    const bool rx = (session.direction == MIRROR_RX_DIRECTION || session.direction == MIRROR_BOTH_DIRECTION);
+    const bool tx = (session.direction == MIRROR_TX_DIRECTION || session.direction == MIRROR_BOTH_DIRECTION);
+    const auto ports = tokenize(session.src_port, ',');
+
+    auto unbind = [&](const Port& rollback_port, bool ingress)
     {
-        for (auto alias : ports)
+        if (!setUnsetPortMirror(rollback_port, ingress, !set, session.sessionId, session.samplepacketId, session.sample_rate))
         {
-            Port port;
-            if (!gPortsOrch->getPort(alias, port))
+            SWSS_LOG_ERROR("Failed to roll back %s mirror session %s port %s",
+                           ingress ? "RX" : "TX", name.c_str(), rollback_port.m_alias.c_str());
+        }
+    };
+
+    // Undo what was programmed so far: the ports from the first one up to and
+    // including failed_port. Ports before failed_port are fully programmed;
+    // failed_port has only its RX programmed, and only when failed_rx_done is
+    // true. Ports after failed_port were never touched.
+    auto rollback = [&](vector<string>::const_iterator failed_port, bool failed_rx_done)
+    {
+        SWSS_LOG_NOTICE("Rolling back port mirror %s for session %s (0x%" PRIx64
+                        ") after failure on source %s",
+                        set ? "bind" : "unbind", name.c_str(), session.sessionId,
+                        failed_port->c_str());
+
+        const auto rollback_end = std::next(failed_port);
+        for (auto it = ports.cbegin(); it != rollback_end; ++it)
+        {
+            const bool is_failed_port = (it == failed_port);
+            Port rollback_port;
+            if (!gPortsOrch->getPort(*it, rollback_port))
             {
-                SWSS_LOG_ERROR("Failed to locate port/LAG %s", alias.c_str());
-                return false;
+                SWSS_LOG_ERROR("Failed to locate port/LAG %s when rolling back mirror session %s",
+                               it->c_str(), name.c_str());
+                continue;
             }
-            if (session.direction == MIRROR_RX_DIRECTION  || session.direction == MIRROR_BOTH_DIRECTION)
+            if (tx && !is_failed_port)
             {
-                if (!setUnsetPortMirror(port, true, set, session.sessionId, session.samplepacketId, session.sample_rate))
-                {
-                    SWSS_LOG_ERROR("Failed to configure mirror session %s port %s",
-                        name.c_str(), port.m_alias.c_str());
-                    return false;
-                }
+                unbind(rollback_port, false);
             }
-            if (session.direction == MIRROR_TX_DIRECTION || session.direction == MIRROR_BOTH_DIRECTION)
+            if (rx && (!is_failed_port || failed_rx_done))
             {
-                if (!setUnsetPortMirror(port, false, set, session.sessionId, session.samplepacketId, session.sample_rate))
-                {
-                    SWSS_LOG_ERROR("Failed to configure mirror session %s port %s",
-                        name.c_str(), port.m_alias.c_str());
-                    return false;
-                }
+                unbind(rollback_port, true);
             }
+        }
+    };
+
+    for (auto it = ports.cbegin(); it != ports.cend(); ++it)
+    {
+        Port port;
+        if (!gPortsOrch->getPort(*it, port))
+        {
+            SWSS_LOG_ERROR("Failed to locate port/LAG %s", it->c_str());
+            rollback(it, false);
+            return false;
+        }
+        if (rx && !setUnsetPortMirror(port, true, set, session.sessionId, session.samplepacketId, session.sample_rate))
+        {
+            SWSS_LOG_ERROR("Failed to configure mirror session %s port %s",
+                name.c_str(), port.m_alias.c_str());
+            rollback(it, false);    // this port's RX was not programmed
+            return false;
+        }
+        if (tx && !setUnsetPortMirror(port, false, set, session.sessionId, session.samplepacketId, session.sample_rate))
+        {
+            SWSS_LOG_ERROR("Failed to configure mirror session %s port %s",
+                name.c_str(), port.m_alias.c_str());
+            rollback(it, rx);       // this port's RX was programmed when the session has RX
+            return false;
         }
     }
 
@@ -1212,6 +1384,14 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
 
         attr.id = SAI_MIRROR_SESSION_ATTR_POLICER;
         attr.value.oid = oid;
+        attrs.push_back(attr);
+    }
+
+    if (!session.label.empty())
+    {
+        attr.id = SAI_MIRROR_SESSION_ATTR_LABEL;
+        memset(attr.value.chardata, 0, sizeof(attr.value.chardata));
+        memcpy(attr.value.chardata, session.label.data(), session.label.size());
         attrs.push_back(attr);
     }
 
