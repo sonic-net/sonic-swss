@@ -7,6 +7,7 @@
 #include "mock_orchagent_main.h"
 #undef private
 #include "mock_table.h"
+#include "mlagorch.h"
 #include <memory>
 #include <limits>
 #include <vector>
@@ -204,6 +205,9 @@ namespace intfsorch_test
 
             TableConnector stateDbFdb(m_state_db.get(), STATE_FDB_TABLE_NAME);
             TableConnector stateMclagDbFdb(m_state_db.get(), STATE_MCLAG_REMOTE_FDB_TABLE_NAME);
+            vector<string> mlag_tables = {CFG_MCLAG_TABLE_NAME, CFG_MCLAG_INTF_TABLE_NAME};
+            ASSERT_EQ(gMlagOrch, nullptr);
+            gMlagOrch = new MlagOrch(m_config_db.get(), mlag_tables);
             ASSERT_EQ(gFdbOrch, nullptr);
             gFdbOrch = new FdbOrch(m_app_db.get(), app_fdb_tables, stateDbFdb, stateMclagDbFdb, gPortsOrch,
                                    m_config_db.get());
@@ -310,6 +314,9 @@ namespace intfsorch_test
 
             delete gFdbOrch;
             gFdbOrch = nullptr;
+
+            delete gMlagOrch;
+            gMlagOrch = nullptr;
 
             delete gPortsOrch;
             gPortsOrch = nullptr;
