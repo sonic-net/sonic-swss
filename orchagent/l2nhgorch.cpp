@@ -215,15 +215,15 @@ bool L2NhgOrch::deleteL2NextHopGroup(string nhg_id)
             }
 
             /* Remove all the next hops under this next hop group */
-            status = removeSaiNextHop(it->second);
+            status = removeSaiNextHop(m_nhg_nh[nhg_id], it->second);
             if (!status)
             {
                 SWSS_LOG_ERROR("Failed to remove SAI next hop for %s", nhg_id.c_str());
                 return false;
             }
             m_nhg_vtep[it->first].ref_count -= 1;
-            vtep_ptr->updateRemoteEndPointIpRef(m_nhg_vtep[it->first].ip, false);
-            vtep_ptr->cleanupDynamicDIPTunnel(m_nhg_vtep[it->first].ip);
+            vtep_ptr->updateRemoteEndPointIpRef(it->second.remote_vtep, false);
+            vtep_ptr->cleanupDynamicDIPTunnel(it->second.remote_vtep);
             if (m_nhg_vtep[it->first].ref_count == 0)
             {
                 SWSS_LOG_DEBUG("Removing VTEP %s from L2NhgOrch cache", m_nhg_vtep[it->first].ip.c_str());
@@ -245,12 +245,22 @@ bool L2NhgOrch::deleteL2NextHopGroup(string nhg_id)
     return true;
 }
 
-pair<sai_object_id_t, sai_object_id_t> L2NhgOrch::createSaiNextHop(sai_object_id_t l2_nhg_id,
-                                                                   sai_object_id_t tunnel_oid,
-                                                                   const string& remote_vtep_ip)
+L2NhgOrch::NhIds L2NhgOrch::createSaiNextHop(const l2nhg_nh_info& group, sai_object_id_t tunnel_oid,
+                                            const string& remote_vtep_ip)
 {
     SWSS_LOG_ENTER();
 
+    // A bridge-port NHG needs only one SAI member for each tunnel.
+    auto shared = find_if(group.next_hops.begin(), group.next_hops.end(),
+        [tunnel_oid](const auto& nh) {
+            return nh.second.tunnel_oid == tunnel_oid && nh.second.isProgrammed();
+        });
+    if (shared != group.next_hops.end())
+    {
+        return {shared->second.nhgm_oid, shared->second.nh_oid, tunnel_oid, remote_vtep_ip};
+    }
+
+    const auto l2_nhg_id = group.oid;
     sai_object_id_t nh_oid = SAI_NULL_OBJECT_ID;
     sai_object_id_t nhgm_oid = SAI_NULL_OBJECT_ID;
 
@@ -282,7 +292,7 @@ pair<sai_object_id_t, sai_object_id_t> L2NhgOrch::createSaiNextHop(sai_object_id
         {
             parseHandleSaiStatusFailure(handle_status);
         }
-        return {SAI_NULL_OBJECT_ID, SAI_NULL_OBJECT_ID};
+        return {};
     }
 
     /* Add this l2 next hop to the next hop group */
@@ -304,55 +314,51 @@ pair<sai_object_id_t, sai_object_id_t> L2NhgOrch::createSaiNextHop(sai_object_id
     if (status != SAI_STATUS_SUCCESS)
     {
         SWSS_LOG_ERROR("Failed to create an L2 Next Hop Group Member to group 0x%" PRIx64 ": rc: %d", l2_nhg_id, status);
-        bool ret = removeSaiNextHop({nhgm_oid, nh_oid});
-        if (!ret)
+        NhIds created{SAI_NULL_OBJECT_ID, nh_oid, tunnel_oid, remote_vtep_ip};
+        if (!removeSaiNextHop(group, created))
         {
             SWSS_LOG_ERROR("Failed to remove SAI next hop for 0x%" PRIx64, l2_nhg_id);
-            task_process_status handle_status = handleSaiRemoveStatus(SAI_API_NEXT_HOP_GROUP, status);
-            if (handle_status != task_success)
-            {
-                parseHandleSaiStatusFailure(handle_status);
-            }
-            return {SAI_NULL_OBJECT_ID, SAI_NULL_OBJECT_ID};;
         }
+        return {};
     }
 
-    return {nhgm_oid, nh_oid};
+    return {nhgm_oid, nh_oid, tunnel_oid, remote_vtep_ip};
 }
 
-bool L2NhgOrch::removeSaiNextHop(NhIds nh_ids)
+bool L2NhgOrch::removeSaiNextHop(const l2nhg_nh_info& group, NhIds& nh_ids)
 {
     SWSS_LOG_ENTER();
-    sai_status_t status;
 
     if (nh_ids.nhgm_oid != SAI_NULL_OBJECT_ID)
     {
-        status = sai_next_hop_group_api->remove_next_hop_group_member(nh_ids.nhgm_oid);
-        if (status != SAI_STATUS_SUCCESS)
+        const auto users = count_if(group.next_hops.begin(), group.next_hops.end(),
+            [&nh_ids](const auto& nh) { return nh.second.nhgm_oid == nh_ids.nhgm_oid; });
+        if (users > 1)
+        {
+            nh_ids.nhgm_oid = nh_ids.nh_oid = SAI_NULL_OBJECT_ID;
+            return true;
+        }
+
+        const auto status = sai_next_hop_group_api->remove_next_hop_group_member(nh_ids.nhgm_oid);
+        if (status != SAI_STATUS_SUCCESS && status != SAI_STATUS_ITEM_NOT_FOUND)
         {
             SWSS_LOG_ERROR("Failed to delete L2 Next Hop group member of type Bridge port 0x%" PRIx64 ": rc: %d", nh_ids.nhgm_oid, status);
-            task_process_status handle_status = handleSaiRemoveStatus(SAI_API_NEXT_HOP, status);
-            if (handle_status != task_success)
-            {
-                return parseHandleSaiStatusFailure(handle_status);
-            }
+            handleSaiRemoveStatus(SAI_API_NEXT_HOP_GROUP, status);
             return false;
         }
+        nh_ids.nhgm_oid = SAI_NULL_OBJECT_ID;
     }
 
     if (nh_ids.nh_oid != SAI_NULL_OBJECT_ID)
     {
-        status = sai_next_hop_api->remove_next_hop(nh_ids.nh_oid);
-        if (status != SAI_STATUS_SUCCESS)
+        const auto status = sai_next_hop_api->remove_next_hop(nh_ids.nh_oid);
+        if (status != SAI_STATUS_SUCCESS && status != SAI_STATUS_ITEM_NOT_FOUND)
         {
             SWSS_LOG_ERROR("Failed to delete L2 Next Hop of type Bridge port 0x%" PRIx64 ": rc: %d", nh_ids.nh_oid, status);
-            task_process_status handle_status = handleSaiRemoveStatus(SAI_API_NEXT_HOP, status);
-            if (handle_status != task_success)
-            {
-                return parseHandleSaiStatusFailure(handle_status);
-            }
+            handleSaiRemoveStatus(SAI_API_NEXT_HOP, status);
             return false;
         }
+        nh_ids.nh_oid = SAI_NULL_OBJECT_ID;
     }
 
     return true;
@@ -431,10 +437,12 @@ bool L2NhgOrch::addL2NextHopGroupEntry(string nhg_id, string nh_ids, string sour
      */
     for (string i : v_del_stale_nh)
     {
-        if (vxlan_orch->getTunnelPort(m_nhg_vtep[i].ip, tunnel, false) && tunnel.m_tunnel_id != 0)
+        auto& group = m_nhg_nh[nhg_id];
+        auto& nextHop = group.next_hops.at(i);
+        const auto remoteVtep = nextHop.remote_vtep;
+        if (vxlan_orch->getTunnelPort(remoteVtep, tunnel, false) && tunnel.m_tunnel_id != 0)
         {
-            bool ret = removeSaiNextHop(m_nhg_nh[nhg_id].next_hops[i]);
-            if (!ret)
+            if (!removeSaiNextHop(group, nextHop))
             {
                 SWSS_LOG_INFO("Failed to remove SAI next hop %s for %s", i.c_str(), nhg_id.c_str());
                 return false;
@@ -442,18 +450,18 @@ bool L2NhgOrch::addL2NextHopGroupEntry(string nhg_id, string nh_ids, string sour
         }
         else
         {
-            SWSS_LOG_INFO("P2P Tunnel to %s does not exist", m_nhg_vtep[i].ip.c_str());
+            SWSS_LOG_INFO("P2P Tunnel to %s does not exist", remoteVtep.c_str());
             return false;
         }
-        m_nhg_nh[nhg_id].next_hops.erase(i);
+        group.next_hops.erase(i);
 
         /* Get vtep_ptr from individual nexthop's source_vtep */
         string nh_source_vtep = m_nhg_vtep[i].source_vtep;
         auto vtep_ptr = evpn_orch->getEVPNVtep();
         if (vtep_ptr)
         {
-            vtep_ptr->updateRemoteEndPointIpRef(m_nhg_vtep[i].ip, false);
-            vtep_ptr->cleanupDynamicDIPTunnel(m_nhg_vtep[i].ip);
+            vtep_ptr->updateRemoteEndPointIpRef(remoteVtep, false);
+            vtep_ptr->cleanupDynamicDIPTunnel(remoteVtep);
         }
         m_nhg_vtep[i].ref_count -= 1;
     }
@@ -481,12 +489,11 @@ bool L2NhgOrch::addL2NextHopGroupEntry(string nhg_id, string nh_ids, string sour
             }
 
             /* Create and add next hop group member */
-            auto nh_info = createSaiNextHop(m_nhg_nh[nhg_id].oid, tunnel.m_tunnel_id, m_nhg_vtep[i].ip);
-            if (nh_info.first != SAI_NULL_OBJECT_ID && nh_info.second != SAI_NULL_OBJECT_ID)
+            auto& group = m_nhg_nh[nhg_id];
+            auto nh_info = createSaiNextHop(group, tunnel.m_tunnel_id, m_nhg_vtep[i].ip);
+            if (nh_info.isProgrammed())
             {
-                // Storing next hop group member id and next hop id
-                m_nhg_nh[nhg_id].next_hops[i].nhgm_oid = nh_info.first;
-                m_nhg_nh[nhg_id].next_hops[i].nh_oid = nh_info.second;
+                group.next_hops[i] = nh_info;
                 vtep_ptr->updateRemoteEndPointIpRef(m_nhg_vtep[i].ip, true);
                 m_nhg_vtep[i].ref_count += 1;
             }
@@ -524,22 +531,24 @@ bool L2NhgOrch::addL2NextHopGroupEntry(string nhg_id, string nh_ids, string sour
                 {
                     if (m_nhg_nh[nhg_id].next_hops.count(i))
                     {
-                        bool ret = removeSaiNextHop(m_nhg_nh[nhg_id].next_hops[i]);
-                        if (!ret)
+                        auto& group = m_nhg_nh[nhg_id];
+                        auto& nextHop = group.next_hops.at(i);
+                        if (!removeSaiNextHop(group, nextHop))
                         {
                             SWSS_LOG_ERROR("Failed to remove SAI next hop %s for %s during cleanup", i.c_str(), nhg_id.c_str());
                             cleanup_failed = true;
                             continue; // Try to clean up remaining NHs
                         }
-                        m_nhg_nh[nhg_id].next_hops.erase(i);
+                        const auto remoteVtep = nextHop.remote_vtep;
+                        group.next_hops.erase(i);
 
                         /* Get vtep_ptr from individual nexthop's source_vtep */
                         string nh_source_vtep = m_nhg_vtep[i].source_vtep;
                         auto vtep_ptr = evpn_orch->getEVPNVtep();
                         if (vtep_ptr)
                         {
-                            vtep_ptr->updateRemoteEndPointIpRef(m_nhg_vtep[i].ip, false);
-                            vtep_ptr->cleanupDynamicDIPTunnel(m_nhg_vtep[i].ip);
+                            vtep_ptr->updateRemoteEndPointIpRef(remoteVtep, false);
+                            vtep_ptr->cleanupDynamicDIPTunnel(remoteVtep);
                         }
                         m_nhg_vtep[i].ref_count -= 1;
                     }
@@ -617,16 +626,17 @@ bool L2NhgOrch::deleteL2NextHop(string nh_id)
         {
             SWSS_LOG_INFO("L2 nexthop %s is referenced in nexthop group %s",
                           nh_id.c_str(), it->first.c_str());
-            bool ret = removeSaiNextHop(it->second.next_hops[nh_id]);
-            if (!ret)
+            auto& nextHop = it->second.next_hops.at(nh_id);
+            if (!removeSaiNextHop(it->second, nextHop))
             {
                 SWSS_LOG_ERROR("Failed to remove SAI next hop %s for %s", nh_id.c_str(), it->first.c_str());
                 return false;
             }
+            const auto remoteVtep = nextHop.remote_vtep;
             it->second.next_hops.erase(nh_id);
             m_nhg_vtep[nh_id].ref_count -= 1;
-            vtep_ptr->updateRemoteEndPointIpRef(m_nhg_vtep[nh_id].ip, false);
-            vtep_ptr->cleanupDynamicDIPTunnel(m_nhg_vtep[nh_id].ip);
+            vtep_ptr->updateRemoteEndPointIpRef(remoteVtep, false);
+            vtep_ptr->cleanupDynamicDIPTunnel(remoteVtep);
             it = find_if(it, m_nhg_nh.end(), has_next_hop);
         }
     }
@@ -658,75 +668,70 @@ bool L2NhgOrch::updateL2NhgVtepIp(string nh_id, string new_vtep_ip)
 {
     VxlanTunnelOrch* vxlan_orch = gDirectory.get<VxlanTunnelOrch*>();
     EvpnNvoOrch* evpn_orch = gDirectory.get<EvpnNvoOrch*>();
-    string source_vtep = m_nhg_vtep.count(nh_id) ? m_nhg_vtep[nh_id].source_vtep : "";
+    auto& vtep = m_nhg_vtep.at(nh_id);
     auto vtep_ptr = evpn_orch->getEVPNVtep();
-    Port tunnel;
 
     if (!vtep_ptr)
     {
-        SWSS_LOG_ERROR("Unable to find EVPN VTEP %s", source_vtep.c_str());
+        SWSS_LOG_ERROR("Unable to find EVPN VTEP %s", vtep.source_vtep.c_str());
         return false;
     }
 
-
-    // Loop through the groups using the L2 NH, update the SAI next hop
-    auto has_next_hop = [&nh_id](const auto &it) -> bool { return it.second.next_hops.count(nh_id); };
-    if (count_if(m_nhg_nh.begin(), m_nhg_nh.end(), has_next_hop) > 0)
+    Port newTunnel;
+    if (!vxlan_orch->getTunnelPort(new_vtep_ip, newTunnel, false) || newTunnel.m_tunnel_id == 0)
     {
-        for (auto it = find_if(m_nhg_nh.begin(), m_nhg_nh.end(), has_next_hop); it != m_nhg_nh.end();)
+        SWSS_LOG_ERROR("Cannot create next hop group member. P2P Tunnel to %s does not exist", new_vtep_ip.c_str());
+        return false;
+    }
+
+    vtep.move_pending = true;
+    for (auto& entry : m_nhg_nh)
+    {
+        auto& group = entry.second;
+        auto member = group.next_hops.find(nh_id);
+        if (member == group.next_hops.end())
         {
-            SWSS_LOG_INFO("L2 nexthop %s is referenced in nexthop group %s",
-                          nh_id.c_str(), it->first.c_str());
+            continue;
+        }
 
-            // Delete the SAI next hop for old vtep and add the SAI next hop for new vtep
-            if (vxlan_orch->getTunnelPort(m_nhg_vtep[nh_id].ip, tunnel, false) && tunnel.m_tunnel_id != 0)
-            {
-                bool ret = removeSaiNextHop(it->second.next_hops[nh_id]);
-                if (!ret)
-                {
-                    SWSS_LOG_ERROR("Failed to remove SAI next hop %s for %s", nh_id.c_str(), it->first.c_str());
-                    return false;
-                }
-            }
-            else
-            {
-                SWSS_LOG_ERROR("updateL2NhgVtepIp: P2P Tunnel to %s does not exist", m_nhg_vtep[nh_id].ip.c_str());
-                return false;
-            }
-            it->second.next_hops.erase(nh_id);
-            m_nhg_vtep[nh_id].ref_count -= 1;
-            vtep_ptr->updateRemoteEndPointIpRef(m_nhg_vtep[nh_id].ip, false);
-            vtep_ptr->cleanupDynamicDIPTunnel(m_nhg_vtep[nh_id].ip);
+        auto& nextHop = member->second;
+        const auto oldVtep = nextHop.remote_vtep;
+        if (oldVtep == new_vtep_ip && nextHop.isProgrammed())
+        {
+            continue;
+        }
 
-            if (vxlan_orch->getTunnelPort(new_vtep_ip, tunnel, false) && tunnel.m_tunnel_id != 0)
-            {
-                /* Create and add next hop group member */
-                auto nh_info = createSaiNextHop(it->second.oid, tunnel.m_tunnel_id, new_vtep_ip);
-                if (nh_info.first != SAI_NULL_OBJECT_ID && nh_info.second != SAI_NULL_OBJECT_ID)
-                {
-                    // Storing next hop group member id and next hop id
-                    it->second.next_hops[nh_id].nhgm_oid = nh_info.first;
-                    it->second.next_hops[nh_id].nh_oid = nh_info.second;
-                    vtep_ptr->updateRemoteEndPointIpRef(m_nhg_vtep[nh_id].ip, true);
-                    m_nhg_vtep[nh_id].ref_count += 1;
-                }
-                else
-                {
-                    SWSS_LOG_ERROR("Failed to create new next hop and a member to next hop group 0x%" PRIx64, it->second.oid);
-                    return false;
-                }
-            }
-            else
-            {
-                SWSS_LOG_ERROR("Cannot create next hop group member. P2P Tunnel to %s does not exist", new_vtep_ip.c_str());
-                return false;
-            }
-            auto next_it = std::next(it);
-            it = find_if(next_it, m_nhg_nh.end(), has_next_hop);
+        Port oldTunnel;
+        if (!vxlan_orch->getTunnelPort(oldVtep, oldTunnel, false) || oldTunnel.m_tunnel_id == 0)
+        {
+            SWSS_LOG_ERROR("updateL2NhgVtepIp: P2P Tunnel to %s does not exist", oldVtep.c_str());
+            return false;
+        }
+        if (!removeSaiNextHop(group, nextHop))
+        {
+            SWSS_LOG_ERROR("Failed to remove SAI next hop %s for %s", nh_id.c_str(), entry.first.c_str());
+            return false;
+        }
+
+        // Keep the logical member and its tunnel reference until the replacement succeeds.
+        auto replacement = createSaiNextHop(group, newTunnel.m_tunnel_id, new_vtep_ip);
+        if (!replacement.isProgrammed())
+        {
+            SWSS_LOG_ERROR("Failed to create new next hop and a member to next hop group 0x%" PRIx64, group.oid);
+            return false;
+        }
+        nextHop = replacement;
+
+        if (oldVtep != new_vtep_ip)
+        {
+            vtep_ptr->updateRemoteEndPointIpRef(new_vtep_ip, true);
+            vtep_ptr->updateRemoteEndPointIpRef(oldVtep, false);
+            vtep_ptr->cleanupDynamicDIPTunnel(oldVtep);
         }
     }
 
-    m_nhg_vtep[nh_id].ip = new_vtep_ip;
+    vtep.ip = new_vtep_ip;
+    vtep.move_pending = false;
     return true;
 }
 
@@ -799,8 +804,7 @@ bool L2NhgOrch::updateL2Nhg(string& key, KeyOpFieldsValuesTuple& t, Consumer& co
                               nhg_id.c_str(),
                               m_nhg_vtep[nhg_id].ip.c_str(),
                               m_nhg_vtep[nhg_id].ref_count);
-                if (m_nhg_vtep[nhg_id].ip != nh_value) {
-                    // This is the case of changing vtep ip.
+                if (m_nhg_vtep[nhg_id].ip != nh_value || m_nhg_vtep[nhg_id].move_pending) {
                     SWSS_LOG_INFO("updateL2Nhg: adding L2 nexthop %s pointing to the tunnel with different IP %s",
                                   nhg_id.c_str(),
                                   m_nhg_vtep[nhg_id].ip.c_str());
