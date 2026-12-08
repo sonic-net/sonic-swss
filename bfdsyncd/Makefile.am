@@ -1,8 +1,6 @@
-INCLUDES = -I $(top_srcdir) -I $(top_srcdir)/warmrestart  -I /usr/include/sai
+INCLUDES = -I $(top_srcdir) -I $(top_srcdir)/warmrestart
 
 bin_PROGRAMS = bfdsyncd
-
-CFLAGS_SAI = -I /usr/include/sai
 
 if DEBUG
 DBGFLAGS = -ggdb -DDEBUG

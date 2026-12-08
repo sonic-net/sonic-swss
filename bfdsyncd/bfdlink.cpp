@@ -19,12 +19,6 @@
 
 #include <arpa/inet.h>
 
-
-extern "C" {
-#include "sai.h"
-#include "saistatus.h"
-}
-
 using namespace std;
 using namespace swss;
 
