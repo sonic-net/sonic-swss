@@ -396,6 +396,11 @@ bool EvpnMhOrch::isEsBackupSupported()
     return m_esBackupSupported;
 }
 
+/*
+ * EVPN_ES_BACKUP_NHG_TABLE: a SET attaches the port's backup group (applied once the group
+ * and the bridge port exist, from m_esBackupPending otherwise). A DEL detaches it, or is
+ * held while the group carries a down port's traffic (holdEsBackupDelete).
+ */
 void EvpnMhOrch::doEvpnEsBackupNhgTask(Consumer &consumer)
 {
     auto it = consumer.m_toSync.begin();
@@ -476,6 +481,22 @@ void EvpnMhOrch::doEvpnEsBackupNhgTask(Consumer &consumer)
     }
 }
 
+/*
+ * A refused set is retried from m_esBackupPending on every pass; it is logged as an error
+ * once, until a set on the entry succeeds again.
+ */
+static void logEsBackupSetFailure(EsBackupEntry &entry, const std::string &what)
+{
+    if (entry.set_failed)
+    {
+        SWSS_LOG_INFO("%s", what.c_str());
+        return;
+    }
+    entry.set_failed = true;
+    SWSS_LOG_ERROR("%s, retrying", what.c_str());
+}
+
+/* Sets (or with SAI_NULL_OBJECT_ID clears) the protection group. Returns false if the SAI refuses. */
 bool EvpnMhOrch::setEsBackupNhg(EsBackupEntry &entry, const std::string &port_name, sai_object_id_t oid)
 {
     sai_attribute_t attr;
@@ -484,10 +505,13 @@ bool EvpnMhOrch::setEsBackupNhg(EsBackupEntry &entry, const std::string &port_na
     sai_status_t status = sai_bridge_api->set_bridge_port_attribute(entry.bridge_port_id, &attr);
     if (status != SAI_STATUS_SUCCESS)
     {
-        SWSS_LOG_ERROR("ES %s: failed to set protection next hop group on bridge port 0x%" PRIx64 ", rv:%d",
-                       port_name.c_str(), entry.bridge_port_id, status);
+        char buf[192];
+        snprintf(buf, sizeof(buf), "ES %s: failed to set protection next hop group on bridge port 0x%" PRIx64 ", rv:%d",
+                 port_name.c_str(), entry.bridge_port_id, status);
+        logEsBackupSetFailure(entry, buf);
         return false;
     }
+    entry.set_failed = false;
     entry.nhg_oid = oid;
     SWSS_LOG_NOTICE("ES %s: protection next hop group 0x%" PRIx64 " (%s)", port_name.c_str(),
                     oid, entry.nhg_id.c_str());
@@ -512,10 +536,13 @@ bool EvpnMhOrch::setEsBackupSwitchover(EsBackupEntry &entry, const std::string &
     sai_status_t status = sai_bridge_api->set_bridge_port_attribute(entry.bridge_port_id, &attr);
     if (status != SAI_STATUS_SUCCESS)
     {
-        SWSS_LOG_ERROR("ES %s: failed to switch %s on bridge port 0x%" PRIx64 ", rv:%d",
-                       port_name.c_str(), on ? "over" : "back", entry.bridge_port_id, status);
+        char buf[192];
+        snprintf(buf, sizeof(buf), "ES %s: failed to switch %s on bridge port 0x%" PRIx64 ", rv:%d",
+                 port_name.c_str(), on ? "over" : "back", entry.bridge_port_id, status);
+        logEsBackupSetFailure(entry, buf);
         return false;
     }
+    entry.set_failed = false;
     entry.switchover = on;
     SWSS_LOG_NOTICE("ES %s: %s backup next hop group %s", port_name.c_str(),
                     on ? "switched over to" : "switched back from", entry.nhg_id.c_str());
@@ -586,6 +613,12 @@ bool EvpnMhOrch::applyEsBackup(const std::string &port_name)
     return true;
 }
 
+/*
+ * Switches the port back and takes the group off its bridge port. Returns false if the SAI
+ * refuses a set; the caller retries (entry state matches what the SAI accepted so far).
+ * Ends the port's switchback hold, and flushes the port's MACs if it is down, since nothing
+ * carries them once the group is off.
+ */
 bool EvpnMhOrch::detachEsBackup(EsBackupEntry &entry, const std::string &port_name)
 {
     m_esBackupSwitchback.erase(port_name);
@@ -767,6 +800,13 @@ void EvpnMhOrch::updateEsBackupSwitchover(const std::string &port_name, bool dow
     m_esBackupSwitchback.erase(port_name);
     if (!e->second.switchover && !setEsBackupSwitchover(e->second, port_name, true))
     {
+        /* Nothing carries the port until a retry succeeds: flush its MACs so they flood
+         * rather than blackhole, as on a port without a backup group. */
+        Port port;
+        if (gFdbOrch && gPortsOrch->getPort(port_name, port))
+        {
+            gFdbOrch->flushPortFdbEntries(port);
+        }
         m_esBackupPending.insert(port_name);
     }
 }
@@ -886,6 +926,11 @@ void EvpnMhOrch::onEsBackupBridgePortChange(const Port &port, bool add)
              * PortsOrch notifies before it removes the bridge port: take the group off it
              * first, so nothing stays switched over if the removal fails and the bridge
              * port stays (it is then notified again as added, and attached again).
+             */
+            /*
+             * Not retried on failure: if the removal goes through, the attributes go with the
+             * bridge port; if the SAI refuses it, PortsOrch notifies the bridge port as added
+             * again and it is set up from scratch below.
              */
             if (e->second.bridge_port_id == port.m_bridge_port_id)
             {

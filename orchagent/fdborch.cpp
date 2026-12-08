@@ -1870,7 +1870,9 @@ void FdbOrch::updatePortOperState(const PortOperStateUpdate& update)
             SWSS_LOG_NOTICE("Ignoring fdb flush on MCLAG port:%s", p.m_alias.c_str());
             return;
         }
-        /* The ES backup group carries the port's MACs while it is down (switchover). */
+        /* The ES backup group carries the port's MACs while it is down (switchover). Attached,
+         * not switched over: EvpnMhOrch may see this oper down after FdbOrch, and it flushes
+         * the port itself if the switchover is refused. */
         if (gEvpnMhOrch && gEvpnMhOrch->isEsBackupAttached(p.m_alias))
         {
             SWSS_LOG_NOTICE("Keeping fdb entries of ES port %s on its backup next hop group",

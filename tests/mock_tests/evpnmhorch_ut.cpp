@@ -1449,8 +1449,9 @@ namespace evpnmhorch_test
         ASSERT_EQ(fdbPortOf(kept), TEST_INTERFACE_1);
     }
 
-    /* Down with the group attached but the switchover refused: nothing carries the port, so a LEARN on it
-     * flushes the port and is dropped, as on any down port. */
+    /* Down with the group attached but the switchover refused: nothing carries the port, so its MACs
+     * are flushed, and a LEARN on it flushes the port and is dropped, as on any down port. The
+     * switchover is retried. */
     TEST_F(EvpnMhEsBackupTest, LearnWhileDownNotSwitchedOverFlushes)
     {
         activateBackupNhg();
@@ -1463,13 +1464,19 @@ namespace evpnmhorch_test
         setOper(SAI_PORT_OPER_STATUS_DOWN);
         ASSERT_TRUE(gEvpnMhOrch->isEsBackupAttached(TEST_INTERFACE_1));
         ASSERT_FALSE(gEvpnMhOrch->isEsSwitchedOver(TEST_INTERFACE_1));
-        ASSERT_EQ(es_flush_calls, 0);
-        ASSERT_EQ(fdbPortOf(kept), TEST_INTERFACE_1);
+        ASSERT_EQ(es_flush_calls, 1);
+        ASSERT_TRUE(gEvpnMhOrch->m_esBackupPending.count(TEST_INTERFACE_1));
+        ASSERT_TRUE(gEvpnMhOrch->m_esBackup[TEST_INTERFACE_1].set_failed);
 
         const MacAddress mac("00:cc:cc:cc:cc:02");
         learnOnEsPort(mac);
-        ASSERT_EQ(es_flush_calls, 1);
+        ASSERT_EQ(es_flush_calls, 2);
         ASSERT_EQ(fdbPortOf(mac), "");
+
+        static_cast<Orch *>(gEvpnMhOrch)->doTask();
+        ASSERT_TRUE(gEvpnMhOrch->isEsSwitchedOver(TEST_INTERFACE_1));
+        ASSERT_FALSE(gEvpnMhOrch->m_esBackup[TEST_INTERFACE_1].set_failed);
+        ASSERT_FALSE(gEvpnMhOrch->m_esBackupPending.count(TEST_INTERFACE_1));
     }
 
     /* Records the FDB flushes FdbOrch reports to its observers (NeighOrch among them). */

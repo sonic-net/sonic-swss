@@ -48,6 +48,7 @@ struct EsBackupEntry
     /* The table entry is deleted but the group still carries the port's traffic
      * (isEsBackupInUse): attached until that ends, a SET, or the group or ES goes. */
     bool deleted = false;
+    bool set_failed = false; /* a SAI set was refused and is being retried */
 };
 
 class EvpnMhOrch : public Orch, public Observer
