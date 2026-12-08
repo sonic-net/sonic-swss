@@ -707,7 +707,7 @@ bool L2NhgOrch::updateL2NhgVtepIp(string nh_id, string new_vtep_ip)
                     // Storing next hop group member id and next hop id
                     it->second.next_hops[nh_id].nhgm_oid = nh_info.first;
                     it->second.next_hops[nh_id].nh_oid = nh_info.second;
-                    vtep_ptr->updateRemoteEndPointIpRef(m_nhg_vtep[nh_id].ip, true);
+                    vtep_ptr->updateRemoteEndPointIpRef(new_vtep_ip, true);
                     m_nhg_vtep[nh_id].ref_count += 1;
                 }
                 else
