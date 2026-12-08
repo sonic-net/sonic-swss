@@ -527,6 +527,16 @@ bool VNetOrch::addOperation(const Request& request)
 
             if (it == std::end(vnet_table_))
             {
+                decap_tunnel_list.erase(tunnel);
+                for (const auto& decap_tunnel : decap_tunnel_list)
+                {
+                    if (!vxlan_orch->isTunnelExists(decap_tunnel))
+                    {
+                        SWSS_LOG_WARN("Vxlan tunnel '%s' doesn't exist", decap_tunnel.c_str());
+                        return false;
+                    }
+                }
+
                 VNetInfo vnet_info = { tunnel, vni, peer_list, scope, advertise_prefix, overlay_dmac, decap_tunnel_list };
                 obj = createObject<VNetVrfObject>(vnet_name, vnet_info, attrs);
                 create = true;
@@ -542,12 +552,6 @@ bool VNetOrch::addOperation(const Request& request)
 
                 for (const auto& decap_tunnel : decap_tunnel_list)
                 {
-                    if (!vxlan_orch->isTunnelExists(decap_tunnel))
-                    {
-                        SWSS_LOG_WARN("Vxlan tunnel '%s' doesn't exist", decap_tunnel.c_str());
-                        return false;
-                    }
-
                     if (!vxlan_orch->createVxlanTunnelMap(decap_tunnel, TUNNEL_MAP_T_VIRTUAL_ROUTER, vni,
                                                           vrf_obj->getEncapMapId(), vrf_obj->getDecapMapId(), VXLAN_ENCAP_TTL))
                     {
@@ -625,19 +629,21 @@ bool VNetOrch::delOperation(const Request& request)
                 return false;
             }
 
-            if (!vxlan_orch->removeVxlanTunnelMap(vrf_obj->getTunnelName(), vrf_obj->getVni()))
-            {
-                SWSS_LOG_ERROR("VNET '%s' map delete failed", vnet_name.c_str());
-                return false;
-            }
-
-            for (const auto& decap_tunnel : vrf_obj->getDecapTunnelList())
+            const set<string> decap_tunnels = vrf_obj->getDecapTunnelList();
+            for (const auto& decap_tunnel : decap_tunnels)
             {
                 if (!vxlan_orch->removeVxlanTunnelMap(decap_tunnel, vrf_obj->getVni()))
                 {
                     SWSS_LOG_ERROR("VNET '%s' decap map delete failed", vnet_name.c_str());
                     return false;
                 }
+                vrf_obj->removeDecapTunnel(decap_tunnel);
+            }
+
+            if (!vxlan_orch->removeVxlanTunnelMap(vrf_obj->getTunnelName(), vrf_obj->getVni()))
+            {
+                SWSS_LOG_ERROR("VNET '%s' map delete failed", vnet_name.c_str());
+                return false;
             }
         }
     }
@@ -1953,7 +1959,12 @@ bool VNetRouteOrch::handleRoutes(const Request& request)
     }
     else
     {
-        delRoute(ip_pfx);
+        auto route_itr = syncd_routes_.find(ip_pfx);
+        if (route_itr != syncd_routes_.end() &&
+            route_itr->second.find(vnet_name) != route_itr->second.end())
+        {
+            delRoute(ip_pfx);
+        }
     }
 
     if (vnet_orch_->isVnetExecVrf())
@@ -3409,6 +3420,11 @@ bool VNetRouteOrch::handleTunnel(const Request& request)
     auto ip_pfx = request.getKeyIpPrefix(1);
     auto op = request.getOperation();
 
+    if (op == SET_COMMAND && deferIfRegularRouteExists(vnet_name, ip_pfx))
+    {
+        return false;
+    }
+
     vnet_tunnel_route_check_directly_connected[vnet_name] = check_directly_connected;
 
     SWSS_LOG_INFO("VNET-RT '%s' op '%s' for pfx %s", vnet_name.c_str(),
@@ -3554,6 +3570,28 @@ bool VNetRouteOrch::deferIfTunnelRouteExists(const std::string& vnet,
 
     SWSS_LOG_INFO("VNET_ROUTE SET deferred: vnet=%s prefix=%s "
                   "waiting for VNET_ROUTE_TUNNEL DEL for same prefix)",
+                  vnet.c_str(), prefix.to_string().c_str());
+    return true;
+}
+
+bool VNetRouteOrch::deferIfRegularRouteExists(const std::string& vnet,
+                                              const swss::IpPrefix& prefix)
+{
+    SWSS_LOG_ENTER();
+
+    if (!vnet_orch_->isVnetExecVrf() || !vnet_orch_->isVnetExists(vnet))
+    {
+        return false;
+    }
+
+    const auto& routes = vnet_orch_->getTypePtr<VNetVrfObject>(vnet)->getRouteMap();
+    if (routes.find(prefix) == routes.end())
+    {
+        return false;
+    }
+
+    SWSS_LOG_INFO("VNET_ROUTE_TUNNEL SET deferred: vnet=%s prefix=%s "
+                  "waiting for VNET_ROUTE DEL for same prefix",
                   vnet.c_str(), prefix.to_string().c_str());
     return true;
 }

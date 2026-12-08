@@ -139,6 +139,11 @@ public:
         return decap_tunnel_list_;
     }
 
+    void removeDecapTunnel(const string& tunnel)
+    {
+        decap_tunnel_list_.erase(tunnel);
+    }
+
     uint32_t getVni() const
     {
         return vni_;
@@ -537,6 +542,7 @@ private:
     bool handleRoutes(const Request&);
     bool handleTunnel(const Request&);
     bool deferIfTunnelRouteExists(const std::string& vnet, const swss::IpPrefix& prefix);
+    bool deferIfRegularRouteExists(const std::string& vnet, const swss::IpPrefix& prefix);
 
     bool hasNextHopGroup(const string&, const NextHopGroupKey&);
     sai_object_id_t getNextHopGroupId(const string&, const NextHopGroupKey&);
