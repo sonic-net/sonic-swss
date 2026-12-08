@@ -16,7 +16,7 @@
 #include "dbconnector.h"
 #include "producerstatetable.h"
 
-// if name in bfddp_session struct: char ifname[64];
+/* Interface name capacity matches the BFD data-plane session name field. */
 #define IFNAME_LEN 64
 #define BFD_MAX_MSG_LEN 256
 
@@ -31,7 +31,6 @@ typedef bfddp_message_header bfd_msg_hdr_t;
 static inline size_t
 bfd_msg_len (const bfd_msg_hdr_t *hdr)
 {
-  //return ntohs (hdr->msg_len);
   return ntohs (hdr->length);
 }
 
@@ -111,7 +110,6 @@ private:
 
     unsigned int m_bufSize;
     char *m_sendBuffer;
-    char m_printbuf[1024];
     unsigned int m_pos;
     std::map<std::string, struct bfddp_message> m_key2bfd;
 

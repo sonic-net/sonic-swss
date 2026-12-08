@@ -303,21 +303,20 @@ void BfdOrch::doTask(NotificationConsumer &consumer)
                     // session remote attributes, so get_bfd_session_attribute() above always
                     // returns a failure status in the vstest environment and this success path
                     // is unreachable there.
-                    for (uint32_t i = 0; i < attrs.size(); ++i) {
-                        sai_attribute_t attr = attrs[i];
-                        auto attr_id = attr.id;
-                        switch (attr_id) {
+                    for (uint32_t attr_idx = 0; attr_idx < attrs.size(); ++attr_idx) {
+                        const sai_attribute_t &session_attr = attrs[attr_idx];
+                        switch (session_attr.id) {
                             case SAI_BFD_SESSION_ATTR_REMOTE_DISCRIMINATOR:
-                                fvVector.emplace_back("remote_discriminator", to_string((uint32_t)attr.value.u32));
+                                fvVector.emplace_back("remote_discriminator", to_string((uint32_t)session_attr.value.u32));
                                 break;
                             case SAI_BFD_SESSION_ATTR_REMOTE_MULTIPLIER:
-                                fvVector.emplace_back("remote_multiplier", to_string((uint32_t)attr.value.u32));
+                                fvVector.emplace_back("remote_multiplier", to_string((uint32_t)session_attr.value.u32));
                                 break;
                             case SAI_BFD_SESSION_ATTR_REMOTE_MIN_RX:
-                                fvVector.emplace_back("remote_min_rx", to_string((uint32_t)attr.value.u32));
+                                fvVector.emplace_back("remote_min_rx", to_string((uint32_t)session_attr.value.u32));
                                 break;
                             case SAI_BFD_SESSION_ATTR_REMOTE_MIN_TX:
-                                fvVector.emplace_back("remote_min_tx", to_string((uint32_t)attr.value.u32));
+                                fvVector.emplace_back("remote_min_tx", to_string((uint32_t)session_attr.value.u32));
                                 break;
                         }
                     }

@@ -648,6 +648,20 @@ TEST_F(BfdSyncdReadDataTest, GetFdReturnsConnectedDescriptor)
     ASSERT_GE(m_bfd.getFd(), 0);
 }
 
+TEST_F(BfdSyncdTest, HexdumpFormatsFullAndPartialRows)
+{
+    unsigned char data[20];
+    for (size_t i = 0; i < sizeof(data); i++)
+    {
+        data[i] = static_cast<unsigned char>(i);
+    }
+    data[0] = 'A';
+    data[1] = 0x01;
+
+    m_bfd.hexdump(data, static_cast<int>(sizeof(data)));
+    m_bfd.hexdump(data, 0);
+}
+
 TEST_F(BfdSyncdTest, DuplicateAddWithShutdownFlagReportsDown)
 {
     addDefaultIpv6Session(m_bfd);

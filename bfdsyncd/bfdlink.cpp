@@ -10,6 +10,7 @@
 
 #include <cstdio>
 #include <cctype>
+#include <cstdarg>
 #include <cstdint>
 #include <iostream>
 #include <memory>
@@ -231,37 +232,55 @@ unsigned short BfdLink::getServerPort() const
     return ntohs(addr.sin_port);
 }
 
+static size_t hexdump_append(char *dst, size_t cap, size_t off, const char *fmt, ...)
+    __attribute__((format(printf, 4, 5)));
+
+static size_t hexdump_append(char *dst, size_t cap, size_t off, const char *fmt, ...)
+{
+    if (off >= cap)
+    {
+        return cap - 1; // LCOV_EXCL_LINE: a hexdump row always fits in the line buffer
+    }
+
+    va_list args;
+    va_start(args, fmt);
+    int wrote = vsnprintf(dst + off, cap - off, fmt, args);
+    va_end(args);
+    if (wrote < 0 || static_cast<size_t>(wrote) >= cap - off)
+    {
+        return cap - 1; // LCOV_EXCL_LINE: formatted hexdump fields always fit the line buffer
+    }
+    return off + static_cast<size_t>(wrote);
+}
+
 void BfdLink::hexdump(void *ptr, int buflen)
 {
-    char str[100];
-    m_printbuf[0]=0;
-    unsigned char *buf = (unsigned char*)ptr;
-    int i, j;
-    for (i=0; i<buflen; i+=16) {
-        snprintf(str, 100, "%06x: ", i);
-        strcat(m_printbuf, str);
-        for (j=0; j<16; j++)
+    unsigned char *buf = static_cast<unsigned char *>(ptr);
+    /* Each row holds an offset, sixteen hex bytes, and sixteen characters. */
+    char line[128];
+
+    for (int i = 0; i < buflen; i += 16)
+    {
+        size_t off = 0;
+        off = hexdump_append(line, sizeof(line), off, "%06x: ", i);
+        for (int j = 0; j < 16; j++)
         {
-            if (i+j < buflen)
-                snprintf(str, 100, "%02x ", buf[i+j]);
+            if (i + j < buflen)
+                off = hexdump_append(line, sizeof(line), off, "%02x ", buf[i + j]);
             else
-                snprintf(str, 100, "   ");
-            strcat(m_printbuf, str);
+                off = hexdump_append(line, sizeof(line), off, "   ");
         }
-        snprintf(str, 100, " ");
-        strcat(m_printbuf, str);
-        for (j=0; j<16; j++)
+        off = hexdump_append(line, sizeof(line), off, " ");
+        for (int j = 0; j < 16; j++)
         {
-            if (i+j < buflen)
+            if (i + j < buflen)
             {
-                snprintf(str, 100, "%c", isprint(buf[i+j]) ? buf[i+j] : '.');
-                strcat(m_printbuf, str);
+                unsigned char ch = buf[i + j];
+                off = hexdump_append(line, sizeof(line), off, "%c", isprint(ch) ? ch : '.');
             }
         }
-        snprintf(str, 100, "\n");
-        strcat(m_printbuf, str);
-        SWSS_LOG_INFO("%s", m_printbuf);
-        m_printbuf[0]=0;
+        hexdump_append(line, sizeof(line), off, "\n");
+        SWSS_LOG_INFO("%s", line);
     }
 }
 
