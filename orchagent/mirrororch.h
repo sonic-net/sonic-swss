@@ -144,7 +144,7 @@ private:
     bool isHwResourcesAvailable();
 
     task_process_status createEntry(const string&, const vector<FieldValueTuple>&);
-    task_process_status deleteEntry(const string&, bool replacingForNewBinding = false);
+    task_process_status deleteEntry(const string&);
 
     bool activateSession(const string&, MirrorEntry&);
     bool deactivateSession(const string&, MirrorEntry&);
@@ -203,9 +203,8 @@ private:
     SamplingMode m_samplingMode = SamplingMode::NONE;
     SamplingMode configuredSamplingMode() const;
     bool claimSamplingMode(SamplingMode requested);
-    bool hasSampleBindingForSession(const string& name, bool includeConfig = true);
-    bool hasConfiguredSampleBinding(const string& name, bool onlyNew = false);
-    bool hasQueuedReplacement(const string& table, const string& key);
+    bool hasSampleBindingForSession(const string& name);
+    bool hasConfiguredSampleBinding(const string& name);
     map<string, SampleBinding> m_sampleBindings;
     std::set<string> m_sampleRetries;
     enum class ExportDeactivation { DETACH_BINDINGS, REMOVE_SESSION };

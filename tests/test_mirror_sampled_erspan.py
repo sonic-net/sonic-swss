@@ -14,30 +14,32 @@ class TestSampledMirror:
         self.bindings = []
         self.lag_members = []
         self.lags = []
-        self.route_up = False
-        yield
-        for key in self.bindings:
-            port, direction = key.split('|')
-            self.dvs_mirror.remove_sample_binding(port, direction)
-        dvs.asic_db.wait_for_n_keys('ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET', 0)
-        for name in self.exports:
-            self.dvs_mirror.remove_mirror_session(name)
-            dvs.state_db.wait_for_deleted_entry('MIRROR_SESSION_TABLE', name)
-        for lag, port in self.lag_members:
-            self.dvs_lag.remove_port_channel_member(lag, port)
-        for lag in self.lags:
-            self.dvs_lag.remove_port_channel(lag)
-        dvs.config_db.delete_entry('SFLOW', 'global')
-        if self.route_up:
-            self.remove_route()
+        self.route_cleanup_needed = False
+        try:
+            yield
+            for key in self.bindings:
+                port, direction = key.split('|')
+                self.dvs_mirror.remove_sample_binding(port, direction)
+            dvs.asic_db.wait_for_n_keys('ASIC_STATE:SAI_OBJECT_TYPE_SAMPLEPACKET', 0)
+            for name in self.exports:
+                self.dvs_mirror.remove_mirror_session(name)
+                dvs.state_db.wait_for_deleted_entry('MIRROR_SESSION_TABLE', name)
+            for lag, port in self.lag_members:
+                self.dvs_lag.remove_port_channel_member(lag, port)
+            for lag in self.lags:
+                self.dvs_lag.remove_port_channel(lag)
+            dvs.config_db.delete_entry('SFLOW', 'global')
+        finally:
+            if self.route_cleanup_needed:
+                self.remove_route()
 
     def add_route(self):
         dvs = self.dvs
+        self.route_cleanup_needed = True
         dvs.set_interface_status('Ethernet16', 'up')
         dvs.add_ip_address('Ethernet16', '10.0.0.0/30')
         dvs.add_neighbor('Ethernet16', '10.0.0.1', '02:04:06:08:10:12')
         dvs.add_route('2.2.2.2', '10.0.0.1')
-        self.route_up = True
 
     def remove_route(self):
         dvs = self.dvs
@@ -45,7 +47,7 @@ class TestSampledMirror:
         dvs.remove_neighbor('Ethernet16', '10.0.0.1')
         dvs.remove_ip_address('Ethernet16', '10.0.0.0/30')
         dvs.set_interface_status('Ethernet16', 'down')
-        self.route_up = False
+        self.route_cleanup_needed = False
 
     def export(self, name='SAMPLED_EXPORT'):
         self.dvs_mirror.create_erspan_session(name, '1.1.1.1', '2.2.2.2', '0x8949', '8', '64', '0')

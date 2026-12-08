@@ -651,7 +651,7 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
     return task_process_status::task_success;
 }
 
-task_process_status MirrorOrch::deleteEntry(const string& name, bool replacingForNewBinding)
+task_process_status MirrorOrch::deleteEntry(const string& name)
 {
     SWSS_LOG_ENTER();
 
@@ -665,7 +665,7 @@ task_process_status MirrorOrch::deleteEntry(const string& name, bool replacingFo
 
     auto& session = sessionIter->second;
 
-    if (hasSampleBindingForSession(name, !replacingForNewBinding))
+    if (hasSampleBindingForSession(name))
     {
         return task_need_retry;
     }
@@ -682,7 +682,8 @@ task_process_status MirrorOrch::deleteEntry(const string& name, bool replacingFo
         if (!deactivateSession(name, session))
         {
             SWSS_LOG_ERROR("Failed to remove mirror session %s", name.c_str());
-            return task_process_status::task_failed;
+            // Keep the configuration DEL until the pending hardware withdrawal finishes.
+            return m_pendingExportDeactivations.count(name) ? task_need_retry : task_failed;
         }
     }
 
@@ -849,8 +850,7 @@ bool MirrorOrch::getNeighborInfo(const string& name, MirrorEntry& session)
                     session.neighborInfo.port.m_vlan_info.vlan_id);
 
             if (session.neighborInfo.port.m_vlan_info.vlan_oid == session.waitingFdbVlan &&
-                session.neighborInfo.mac == session.waitingFdbMac &&
-                session.neighborInfo.portId == SAI_NULL_OBJECT_ID)
+                session.neighborInfo.mac == session.waitingFdbMac)
             {
                 return false;
             }
@@ -1258,14 +1258,10 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
         create_mirror_session(&session.sessionId, gSwitchId, (uint32_t)attrs.size(), attrs.data());
     if (status != SAI_STATUS_SUCCESS)
     {
-        SWSS_LOG_ERROR("Failed to activate mirroring session %s", name.c_str());
+        SWSS_LOG_ERROR("Failed to activate mirroring session %s: %d", name.c_str(), status);
         session.status = false;
-
-        task_process_status handle_status =  handleSaiCreateStatus(SAI_API_MIRROR, status);
-        if (handle_status != task_success)
-        {
-            return parseHandleSaiStatusFailure(handle_status);
-        }
+        session.sessionId = SAI_NULL_OBJECT_ID;
+        return handleSaiCreateStatus(SAI_API_MIRROR, status) != task_need_retry;
     }
 
     session.status = true;
@@ -1286,7 +1282,6 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
     {
         session.programmedDestination = session.resolvedDestination();
     }
-    session.waitingFdbVlan = SAI_NULL_OBJECT_ID;
     setSessionState(name, session);
 
     MirrorSessionUpdate update = { name, true };
@@ -1438,7 +1433,7 @@ bool MirrorOrch::updateSessionDstMac(const string& name, MirrorEntry& session)
 }
 
 
-bool MirrorOrch::hasSampleBindingForSession(const string& name, bool includeConfig)
+bool MirrorOrch::hasSampleBindingForSession(const string& name)
 {
     for (const auto& binding : m_sampleBindings)
     {
@@ -1447,27 +1442,17 @@ bool MirrorOrch::hasSampleBindingForSession(const string& name, bool includeConf
             return true;
         }
     }
-    return includeConfig && hasConfiguredSampleBinding(name);
+    return hasConfiguredSampleBinding(name);
 }
 
-bool MirrorOrch::hasConfiguredSampleBinding(const string& name, bool onlyNew)
+bool MirrorOrch::hasConfiguredSampleBinding(const string& name)
 {
     vector<string> keys;
     m_sampleConfigTable.getKeys(keys);
     string referenced;
     for (const auto& key : keys)
     {
-        if (!m_sampleConfigTable.hget(key, "mirror_session", referenced) || referenced != name)
-        {
-            continue;
-        }
-        if (!onlyNew)
-        {
-            return true;
-        }
-        const auto binding = m_sampleBindings.find(key);
-        if (binding == m_sampleBindings.end() || binding->second.deleting ||
-            hasQueuedReplacement(PORT_MIRROR_SAMPLE_TABLE, key))
+        if (m_sampleConfigTable.hget(key, "mirror_session", referenced) && referenced == name)
         {
             return true;
         }
@@ -1475,39 +1460,15 @@ bool MirrorOrch::hasConfiguredSampleBinding(const string& name, bool onlyNew)
     return false;
 }
 
-bool MirrorOrch::hasQueuedReplacement(const string& table, const string& key)
-{
-    auto* consumer = static_cast<Consumer*>(getExecutor(table));
-    if (consumer->getConsumerTable()->hasData())
-    {
-        consumer->refillToSync();
-    }
-    return consumer->m_toSync.count(key) > 1;
-}
-
 MirrorOrch::SamplingMode MirrorOrch::configuredSamplingMode() const
 {
-    bool sflow = false, mirror = false;
-    auto readConfig = [&](swss::DBConnector& db) {
-        vector<FieldValueTuple> fields;
-        vector<string> keys;
-        sflow |= Table(&db, "SFLOW").get("global", fields);
-        Table(&db, PORT_MIRROR_SAMPLE_TABLE).getKeys(keys);
-        mirror |= !keys.empty();
-    };
-    readConfig(m_configDb);
-    if (swss::SonicDBConfig::isGlobalInit())
-    {
-        for (const auto& ns : swss::SonicDBConfig::getNamespaces())
-        {
-            if (ns == m_configDb.getNamespace())
-            {
-                continue;
-            }
-            swss::DBConnector db("CONFIG_DB", 1000, false, ns);
-            readConfig(db);
-        }
-    }
+    vector<FieldValueTuple> fields;
+    const bool sflow = Table(&m_configDb, "SFLOW").get("global", fields);
+
+    vector<string> bindingKeys;
+    Table(&m_configDb, PORT_MIRROR_SAMPLE_TABLE).getKeys(bindingKeys);
+    const bool mirror = !bindingKeys.empty();
+
     if (sflow && mirror)
     {
         SWSS_LOG_ERROR("Both SFLOW|global and PORT_MIRROR_SAMPLE are configured; remove the conflict and restart orchagent");
@@ -1602,6 +1563,7 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
     }
     if (current)
     {
+        // Only admin_state can change in place; toggling it allows a previously rejected binding to be retried.
         if (binding.session != current->session || binding.rate != current->rate ||
             binding.truncate != current->truncate)
         {
@@ -1631,17 +1593,11 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
     binding.port = key.substr(0, separator);
     binding.ingress = direction == "rx";
 
-    auto session = m_syncdMirrors.find(binding.session);
-    if (session != m_syncdMirrors.end())
+    // A binding may arrive before its export; activating the export will reconcile it.
+    const auto session = m_syncdMirrors.find(binding.session);
+    if (session != m_syncdMirrors.end() && !session->second.isSampleExport())
     {
-        if (hasQueuedReplacement(CFG_MIRROR_SESSION_TABLE_NAME, binding.session))
-        {
-            return task_need_retry;
-        }
-        if (!session->second.isSampleExport())
-        {
-            return task_invalid_entry;
-        }
+        return task_invalid_entry;
     }
     // Only an HWSFLOW session allows a binding without a rate. An unknown session is checked when it arrives.
     if (binding.rate == 0 && session != m_syncdMirrors.end() && session->second.type != MIRROR_SESSION_HWSFLOW)
@@ -2338,9 +2294,6 @@ void MirrorOrch::updateNeighbor(const NeighborUpdate& update)
 }
 
 // The function is called when SUBJECT_TYPE_FDB_CHANGE is received.
-// This function will handle the case when new FDB entry is learned/added in the VLAN,
-// or when the old FDB entry gets removed. Only when the neighbor is VLAN will the case
-// be handled.
 void MirrorOrch::updateFdb(const FdbUpdate& update)
 {
     SWSS_LOG_ENTER();
@@ -2349,6 +2302,13 @@ void MirrorOrch::updateFdb(const FdbUpdate& update)
     {
         const auto& name = it->first;
         auto& session = it->second;
+
+        // The FDB entry can be relearned while the route is using a different next hop.
+        if (update.add && update.entry.bv_id == session.waitingFdbVlan &&
+            update.entry.mac == session.waitingFdbMac)
+        {
+            session.waitingFdbVlan = SAI_NULL_OBJECT_ID;
+        }
 
         // Check the following three conditions:
         // 1) mirror session is pointing to a VLAN
@@ -2583,26 +2543,17 @@ void MirrorOrch::doTask(Consumer& consumer)
         }
         else if (op == DEL_COMMAND)
         {
-            const bool replacingForNewBinding = consumer.m_toSync.count(key) > 1 &&
-                                                hasConfiguredSampleBinding(key, true);
-            task_status = deleteEntry(key, replacingForNewBinding);
-            if (task_status == task_need_retry ||
-                (task_status == task_failed &&
-                 (replacingForNewBinding || m_pendingExportDeactivations.count(key))))
-            {
-                it = consumer.m_toSync.upper_bound(key);
-                continue;
-            }
+            task_status = deleteEntry(key);
         }
         else
         {
             SWSS_LOG_ERROR("Unknown operation type %s", op.c_str());
         }
 
-        // Specifically retry the task when asked
         if (task_status == task_process_status::task_need_retry)
         {
-            it++;
+            // A queued SET for this session must wait for its DEL to finish.
+            it = consumer.m_toSync.upper_bound(key);
         }
         else
         {
