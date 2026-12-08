@@ -26,6 +26,7 @@ using namespace swss;
 #define VRF_MGMT            "mgmt"
 
 #define LOOPBACK_DEFAULT_MTU_STR "65536"
+static constexpr int IPV6_MIN_MTU = 1280;
 #define DEFAULT_MTU_STR 9100
 extern MacAddress gMacAddress;
 extern MacAddress gSagMacAddress;
@@ -37,6 +38,7 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
         m_cfgLagIntfTable(cfgDb, CFG_LAG_INTF_TABLE_NAME),
         m_cfgLoopbackIntfTable(cfgDb, CFG_LOOPBACK_INTERFACE_TABLE_NAME),
         m_cfgSagTable(cfgDb, CFG_SAG_TABLE_NAME),
+        m_cfgVlanSubIntfTable(cfgDb, CFG_VLAN_SUB_INTF_TABLE_NAME),
         m_statePortTable(stateDb, STATE_PORT_TABLE_NAME),
         m_stateLagTable(stateDb, STATE_LAG_TABLE_NAME),
         m_stateVlanTable(stateDb, STATE_VLAN_TABLE_NAME),
@@ -80,7 +82,7 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
     }
 }
 
-void IntfMgr::setIntfIp(const string &alias, const string &opCmd,
+bool IntfMgr::setIntfIp(const string &alias, const string &opCmd,
                         const IpPrefix &ipPrefix)
 {
     stringstream    cmd;
@@ -119,13 +121,13 @@ void IntfMgr::setIntfIp(const string &alias, const string &opCmd,
     int ret = swss::exec(cmd.str(), res);
     if (ret)
     {
-        if (!ipPrefix.isV4() && opCmd == "add")
+        if (!ipPrefix.isV4() && (opCmd == "add" || opCmd == "replace"))
         {
             SWSS_LOG_NOTICE("Failed to assign IPv6 on interface %s with return code %d, trying to enable IPv6 and retry", alias.c_str(), ret);
             if (!enableIpv6Flag(alias))
             {
                 SWSS_LOG_ERROR("Failed to enable IPv6 on interface %s", alias.c_str());
-                return;
+                return false;
             }
             ret = swss::exec(cmd.str(), res);
         }
@@ -135,6 +137,7 @@ void IntfMgr::setIntfIp(const string &alias, const string &opCmd,
             SWSS_LOG_ERROR("Command '%s' failed with rc %d", cmd.str().c_str(), ret);
         }
     }
+    return ret == 0;
 }
 
 void IntfMgr::setSagFdbEntry(const string &op, const string &alias, const string &mac_str)
@@ -1227,7 +1230,7 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
 
 bool IntfMgr::doIntfAddrTask(const vector<string>& keys,
         const vector<FieldValueTuple>& data,
-        const string& op)
+        const string& op, bool mtuRecovery)
 {
     SWSS_LOG_ENTER();
 
@@ -1247,7 +1250,10 @@ bool IntfMgr::doIntfAddrTask(const vector<string>& keys,
             return false;
         }
 
-        setIntfIp(alias, "add", ip_prefix);
+        if (!setIntfIp(alias, mtuRecovery ? "replace" : "add", ip_prefix) && mtuRecovery)
+        {
+            return false;
+        }
 
         if (!ip_prefix.isV4() && ip_prefix.getIp().getAddrScope() == IpAddress::AddrScope::LINK_SCOPE)
         {
@@ -1356,7 +1362,11 @@ void IntfMgr::doTask(Consumer &consumer)
         KeyOpFieldsValuesTuple t = it->second;
         if ((table_name == STATE_PORT_TABLE_NAME) || (table_name == STATE_LAG_TABLE_NAME))
         {
-            doPortTableTask(kfvKey(t), kfvFieldsValues(t), kfvOp(t));
+            if (!doPortTableTask(kfvKey(t), kfvFieldsValues(t), kfvOp(t)))
+            {
+                ++it;
+                continue;
+            }
         }
         else
         {
@@ -1423,11 +1433,74 @@ void IntfMgr::doTask(Consumer &consumer)
     }
 }
 
-void IntfMgr::doPortTableTask(const string& key, vector<FieldValueTuple> data, string op)
+bool IntfMgr::replayIpv6AddressesForHostIntf(const string &hostAlias)
 {
+    bool replayed = true;
+    auto replay = [&](Table &table, bool subinterfaces)
+    {
+        vector<string> tableKeys;
+        table.getKeys(tableKeys);
+        for (const auto &key : tableKeys)
+        {
+            const auto keys = tokenize(key, config_db_key_delimiter);
+            if (keys.size() != 2)
+            {
+                continue;
+            }
+
+            const auto &alias = keys[0];
+            if (subinterfaces)
+            {
+                const subIntf child(alias);
+                if (!child.isValid() || child.parentIntf() != hostAlias)
+                {
+                    continue;
+                }
+                const auto it = m_subIntfList.find(alias);
+                if (it != m_subIntfList.end() && !it->second.mtu.empty() &&
+                    it->second.mtu != MTU_INHERITANCE && stoul(it->second.mtu) < IPV6_MIN_MTU)
+                {
+                    continue;
+                }
+            }
+            else if (alias != hostAlias)
+            {
+                continue;
+            }
+
+            try
+            {
+                if (IpPrefix(keys[1]).isV4())
+                {
+                    continue;
+                }
+            }
+            catch (const std::invalid_argument &e)
+            {
+                SWSS_LOG_ERROR("Invalid interface address %s: %s", key.c_str(), e.what());
+                continue;
+            }
+
+            vector<FieldValueTuple> fields;
+            if (table.get(key, fields) && !doIntfAddrTask(keys, fields, SET_COMMAND, true))
+            {
+                SWSS_LOG_INFO("Retry IPv6 address %s after MTU recovery", key.c_str());
+                replayed = false;
+            }
+        }
+    };
+
+    replay(hostAlias.compare(0, strlen(LAG_PREFIX), LAG_PREFIX) == 0 ? m_cfgLagIntfTable : m_cfgIntfTable, false);
+    replay(m_cfgVlanSubIntfTable, true);
+    return replayed;
+}
+
+bool IntfMgr::doPortTableTask(const string& key, const vector<FieldValueTuple>& data, const string& op)
+{
+    bool processed = true;
     if (op == SET_COMMAND)
     {
-        for (auto idx : data)
+        for (const auto &idx : data)
         {
             const auto &field = fvField(idx);
             const auto &value = fvValue(idx);
@@ -1444,11 +1517,42 @@ void IntfMgr::doPortTableTask(const string& key, vector<FieldValueTuple> data, s
             }
             else if (field == "mtu")
             {
+                int mtu;
+                try
+                {
+                    if (value.find_first_not_of("0123456789") != string::npos)
+                    {
+                        throw std::invalid_argument("Expected a decimal MTU");
+                    }
+                    mtu = stoi(value);
+                }
+                catch (const std::logic_error &e)
+                {
+                    SWSS_LOG_ERROR("Invalid MTU '%s' for %s: %s", value.c_str(), key.c_str(), e.what());
+                    continue;
+                }
+
                 SWSS_LOG_INFO("Port %s MTU %s", key.c_str(), value.c_str());
-                updateSubIntfMtu(key, value);
+                try
+                {
+                    updateSubIntfMtu(key, value);
+                }
+                catch (const std::runtime_error &e)
+                {
+                    SWSS_LOG_WARN("Retry MTU update on %s: %s", key.c_str(), e.what());
+                    processed = false;
+                    continue;
+                }
+
+                // STATE_DB SETs can coalesce, so the low MTU may never have reached intfmgr.
+                if (mtu >= IPV6_MIN_MTU && !replayIpv6AddressesForHostIntf(key))
+                {
+                    processed = false;
+                }
             }
         }
     }
+    return processed;
 }
 
 void IntfMgr::updateSagMac(const std::string &macAddr)
@@ -1514,7 +1618,14 @@ bool IntfMgr::enableIpv6Flag(const string &alias)
 {
     stringstream cmd;
     string temp_res;
-    cmd << "sysctl -w net.ipv6.conf." << shellquote(alias) << ".disable_ipv6=0";
+    if (alias.find(VLAN_SUB_INTERFACE_SEPARATOR) != string::npos)
+    {
+        cmd << "sysctl -w net/ipv6/conf/" << shellquote(alias) << "/disable_ipv6=0";
+    }
+    else
+    {
+        cmd << "sysctl -w net.ipv6.conf." << shellquote(alias) << ".disable_ipv6=0";
+    }
     int ret = swss::exec(cmd.str(), temp_res);
     SWSS_LOG_INFO("disable_ipv6 flag is set to 0 for iface: %s, cmd: %s, ret: %d", alias.c_str(), cmd.str().c_str(), ret);
     return (ret == 0) ? true : false;
