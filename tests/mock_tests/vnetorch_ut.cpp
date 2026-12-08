@@ -2365,9 +2365,7 @@ namespace vnetorch_test
 
     TEST_F(VNetOrchTest, VnetDecapTunnelListMissingTunnelFailsAdd)
     {
-        EXPECT_CALL(*mock_sai_virtual_router_api, create_virtual_router)
-            .Times(1)
-            .WillOnce(Invoke(m_vrMock.get(), &VirtualRouterSaiMock::handleCreate));
+        EXPECT_CALL(*mock_sai_virtual_router_api, create_virtual_router).Times(0);
 
         setVxlanTunnel("tunnel_v4", "10.1.0.32");
 
@@ -2378,12 +2376,8 @@ namespace vnetorch_test
         m_vnetOrch->addExistingData(&tbl);
         static_cast<Orch *>(m_vnetOrch)->doTask();
 
-        ASSERT_EQ(m_tun.mapEntries.size(), 2U);
-        int vni_to_vr = 0;
-        for (const auto &e : m_tun.mapEntries)
-            if (e.map_type == SAI_TUNNEL_MAP_TYPE_VNI_TO_VIRTUAL_ROUTER_ID)
-                vni_to_vr++;
-        EXPECT_EQ(vni_to_vr, 1);
+        EXPECT_TRUE(m_tun.mapEntries.empty());
+        EXPECT_FALSE(m_vnetOrch->isVnetExists("Vnet_bad"));
     }
 
     TEST_F(VNetOrchTest, VnetDecapTunnelListProgramsEntriesForMultipleTunnels)

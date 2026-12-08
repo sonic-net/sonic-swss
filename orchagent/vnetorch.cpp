@@ -527,6 +527,16 @@ bool VNetOrch::addOperation(const Request& request)
 
             if (it == std::end(vnet_table_))
             {
+                decap_tunnel_list.erase(tunnel);
+                for (const auto& decap_tunnel : decap_tunnel_list)
+                {
+                    if (!vxlan_orch->isTunnelExists(decap_tunnel))
+                    {
+                        SWSS_LOG_WARN("Vxlan tunnel '%s' doesn't exist", decap_tunnel.c_str());
+                        return false;
+                    }
+                }
+
                 VNetInfo vnet_info = { tunnel, vni, peer_list, scope, advertise_prefix, overlay_dmac, decap_tunnel_list };
                 obj = createObject<VNetVrfObject>(vnet_name, vnet_info, attrs);
                 create = true;
@@ -542,12 +552,6 @@ bool VNetOrch::addOperation(const Request& request)
 
                 for (const auto& decap_tunnel : decap_tunnel_list)
                 {
-                    if (!vxlan_orch->isTunnelExists(decap_tunnel))
-                    {
-                        SWSS_LOG_WARN("Vxlan tunnel '%s' doesn't exist", decap_tunnel.c_str());
-                        return false;
-                    }
-
                     if (!vxlan_orch->createVxlanTunnelMap(decap_tunnel, TUNNEL_MAP_T_VIRTUAL_ROUTER, vni,
                                                           vrf_obj->getEncapMapId(), vrf_obj->getDecapMapId(), VXLAN_ENCAP_TTL))
                     {
@@ -625,19 +629,21 @@ bool VNetOrch::delOperation(const Request& request)
                 return false;
             }
 
-            if (!vxlan_orch->removeVxlanTunnelMap(vrf_obj->getTunnelName(), vrf_obj->getVni()))
-            {
-                SWSS_LOG_ERROR("VNET '%s' map delete failed", vnet_name.c_str());
-                return false;
-            }
-
-            for (const auto& decap_tunnel : vrf_obj->getDecapTunnelList())
+            const set<string> decap_tunnels = vrf_obj->getDecapTunnelList();
+            for (const auto& decap_tunnel : decap_tunnels)
             {
                 if (!vxlan_orch->removeVxlanTunnelMap(decap_tunnel, vrf_obj->getVni()))
                 {
                     SWSS_LOG_ERROR("VNET '%s' decap map delete failed", vnet_name.c_str());
                     return false;
                 }
+                vrf_obj->removeDecapTunnel(decap_tunnel);
+            }
+
+            if (!vxlan_orch->removeVxlanTunnelMap(vrf_obj->getTunnelName(), vrf_obj->getVni()))
+            {
+                SWSS_LOG_ERROR("VNET '%s' map delete failed", vnet_name.c_str());
+                return false;
             }
         }
     }

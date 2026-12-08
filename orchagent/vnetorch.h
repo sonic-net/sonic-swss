@@ -139,6 +139,11 @@ public:
         return decap_tunnel_list_;
     }
 
+    void removeDecapTunnel(const string& tunnel)
+    {
+        decap_tunnel_list_.erase(tunnel);
+    }
+
     uint32_t getVni() const
     {
         return vni_;
