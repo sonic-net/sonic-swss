@@ -93,7 +93,9 @@ public:
     ~NeighOrch();
     void detachObservers() override;
 
-    bool hasNextHop(const NextHopKey&);
+    bool hasSyncdNextHop(const NextHopKey&);
+    bool ensureNextHop(const NextHopKey&);
+    bool ensureLocalNextHop(const NextHopKey&);
     bool isNeighborResolved(const NextHopKey&);
     bool isDelayedNextHopCreation() const;
     bool addNextHop(NeighborContext& ctx);
@@ -189,6 +191,12 @@ private:
 
     EntityBulker<sai_neighbor_api_t> gNeighBulker;
     ObjectBulker<sai_next_hop_api_t> gNextHopBulker;
+
+    // Internal mux-aware read-only existence check (tunnel override OR own
+    // syncd next hop). External callers must instead pick one of the intent
+    // APIs: ensureNextHop/ensureLocalNextHop (check-before-use),
+    // hasSyncdNextHop (read-only teardown), or isNeighborResolved.
+    bool hasNextHop(const NextHopKey&);
 
     bool removeNextHop(const IpAddress&, const string&);
     bool processBulkAddNextHop(NeighborContext&);

@@ -2343,7 +2343,7 @@ sai_object_id_t AclRulePacket::getRedirectObjectId(const string& redirect_value)
     try
     {
         NextHopKey nh(target);
-        if (m_pAclOrch->m_neighOrch->hasNextHop(nh))
+        if (m_pAclOrch->m_neighOrch->ensureNextHop(nh))
         {
             m_redirect_target_next_hop = target;
             m_pAclOrch->m_neighOrch->increaseNextHopRefCount(nh);

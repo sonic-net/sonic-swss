@@ -630,7 +630,7 @@ sai_object_id_t NextHopGroupMember::getNhId() const
     {
         nh_id = gIntfsOrch->getRouterIntfsId(m_key.alias);
     }
-    else if (gNeighOrch->hasNextHop(m_key))
+    else if (gNeighOrch->ensureNextHop(m_key))
     {
         nh_id = gNeighOrch->getNextHopId(m_key);
         if (m_key.isSrv6NextHop())
@@ -748,7 +748,7 @@ NextHopGroupMember::~NextHopGroupMember()
 {
     SWSS_LOG_ENTER();
 
-    if (m_key.isSrv6NextHop() && gNeighOrch->hasNextHop(m_key) &&
+    if (m_key.isSrv6NextHop() && gNeighOrch->hasSyncdNextHop(m_key) &&
                 !gNeighOrch->getNextHopRefCount(m_key))
     {
         if (!gSrv6Orch->removeSrv6NexthopWithoutVpn(m_key))
@@ -764,7 +764,7 @@ NextHopGroupMember::~NextHopGroupMember()
      * next hop.
      */
     else if (isLabeled() &&
-        gNeighOrch->hasNextHop(m_key) &&
+        gNeighOrch->hasSyncdNextHop(m_key) &&
         (gNeighOrch->getNextHopRefCount(m_key) == 0))
     {
         gNeighOrch->removeMplsNextHop(m_key);

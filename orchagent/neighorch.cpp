@@ -539,6 +539,41 @@ bool NeighOrch::hasNextHop(const NextHopKey &nexthop)
     return m_syncdNextHops.find(nexthop) != m_syncdNextHops.end();
 }
 
+// Read-only: does this neighbor's own SAI next hop already exist? Unlike
+// ensureNextHop(), this ignores any MuxOrch tunnel override and never creates.
+// Use on teardown paths and anywhere creating a next hop would be wrong.
+bool NeighOrch::hasSyncdNextHop(const NextHopKey &nexthop)
+{
+    return m_syncdNextHops.find(nexthop) != m_syncdNextHops.end();
+}
+
+// Check-before-use: the caller is about to use the next hop and needs it to
+// exist. Returns whether a usable next hop is available for the key (including
+// a MuxOrch tunnel override). When on-demand creation is enabled this also
+// creates the neighbor's own next hop if it is missing; creation is wired in a
+// later change, so for now this matches the legacy hasNextHop() behavior.
+bool NeighOrch::ensureNextHop(const NextHopKey &nexthop)
+{
+    // First check if mux has NH
+    MuxOrch* mux_orch = gDirectory.get<MuxOrch*>();
+    sai_object_id_t nhid = mux_orch->getNextHopId(nexthop);
+    if (nhid != SAI_NULL_OBJECT_ID)
+    {
+        return true;
+    }
+
+    return m_syncdNextHops.find(nexthop) != m_syncdNextHops.end();
+}
+
+// Like ensureNextHop(), but concerns only the neighbor's own next hop and
+// ignores any MuxOrch tunnel override. Used by call sites that then read the
+// local next-hop id (getLocalNextHopId()). Creation is wired in a later change,
+// so for now this is a read-only existence check of the neighbor's own object.
+bool NeighOrch::ensureLocalNextHop(const NextHopKey &nexthop)
+{
+    return m_syncdNextHops.find(nexthop) != m_syncdNextHops.end();
+}
+
 // Check if the underlying neighbor is resolved for a given next hop key.
 bool NeighOrch::isNeighborResolved(const NextHopKey &nexthop)
 {

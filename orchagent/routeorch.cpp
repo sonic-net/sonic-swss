@@ -1371,7 +1371,7 @@ void RouteOrch::doTask(ConsumerBase& consumer)
         // routes in this bulk. Groups above may also have removed it already.
         for (const auto& nexthop : m_bulkMplsNhReducedRefCnt)
         {
-            if (m_neighOrch->hasNextHop(nexthop) &&
+            if (m_neighOrch->hasSyncdNextHop(nexthop) &&
                 m_neighOrch->getNextHopRefCount(nexthop) == 0)
             {
                 m_neighOrch->removeMplsNextHop(nexthop);
@@ -1688,14 +1688,14 @@ bool RouteOrch::addNextHopGroup(const NextHopGroupKey &nexthops)
     for (auto it : next_hop_set)
     {
         sai_object_id_t next_hop_id;
-        if (m_neighOrch->hasNextHop(it))
+        if (m_neighOrch->ensureNextHop(it))
         {
             // this can be tunnel nh id when mux neighbor is disabled
             next_hop_id = m_neighOrch->getNextHopId(it);
         }
         /* See if there is an IP neighbor NH for MPLS NH*/
         else if (it.isMplsNextHop() &&
-                 m_neighOrch->hasNextHop(NextHopKey(it.ip_address, it.alias)))
+                 m_neighOrch->isNeighborResolved(it))
         {
             NeighborContext ctx = NeighborContext(it);
             m_neighOrch->addNextHop(ctx);
@@ -1902,7 +1902,7 @@ bool RouteOrch::removeNextHopGroup(const NextHopGroupKey &nexthops, const bool i
             continue;
         }
 
-        if (m_neighOrch->isPrefixNeighborNh(nhop->first) && !m_neighOrch->hasNextHop(nhop->first))
+        if (m_neighOrch->isPrefixNeighborNh(nhop->first) && !m_neighOrch->hasSyncdNextHop(nhop->first))
         {
             SWSS_LOG_INFO("Skip NHG member remove for %s in group %" PRIx64 ": nexthop missing",
                           nhop->first.to_string().c_str(),
@@ -2210,7 +2210,7 @@ void RouteOrch::addTempProtRoute(RouteBulkContext& ctx, const NextHopGroupKey &w
     {
         for (const auto &nh : side->getNextHops())
         {
-            if (m_neighOrch->hasNextHop(nh) &&
+            if (m_neighOrch->ensureNextHop(nh) &&
                 !m_neighOrch->isNextHopFlagSet(nh, NHFLAGS_IFDOWN))
             {
                 candidates.add(nh);
@@ -2334,7 +2334,7 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
         {
             for (const auto &nh : side->getNextHops())
             {
-                if (!m_neighOrch->hasNextHop(nh))
+                if (!m_neighOrch->isNeighborResolved(nh))
                 {
                     m_neighOrch->resolveNeighbor(nh);
                     waiting.add(nh);
@@ -2444,7 +2444,7 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
         }
         else
         {
-            if (m_neighOrch->hasNextHop(nexthop))
+            if (m_neighOrch->ensureNextHop(nexthop))
             {
                 next_hop_id = m_neighOrch->getNextHopId(nexthop);
                 if (srv6_nh)
@@ -2547,7 +2547,7 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
                 for(auto it = nextHops.getNextHops().begin(); it != nextHops.getNextHops().end(); ++it)
                 {
                     const NextHopKey& nextHop = *it;
-                    if(!m_neighOrch->hasNextHop(nextHop))
+                    if(!m_neighOrch->hasSyncdNextHop(nextHop))
                     {
                         if(overlay_nh)
                         {
@@ -2821,7 +2821,7 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
         }
         else
         {
-            if (!m_neighOrch->hasNextHop(nexthop))
+            if (!m_neighOrch->ensureNextHop(nexthop))
             {
                 SWSS_LOG_INFO("Failed to get next hop %s for %s",
                         nextHops.to_string().c_str(), ipPrefix.to_string().c_str());
@@ -3605,7 +3605,7 @@ bool RouteOrch::removeOverlayNextHops(sai_object_id_t vrf_id, const NextHopGroup
     SWSS_LOG_NOTICE("Remove overlay Nexthop %s", ol_nextHops.to_string().c_str());
     for (auto &tunnel_nh : ol_nextHops.getNextHops())
     {
-        if (m_neighOrch->hasNextHop(tunnel_nh) &&
+        if (m_neighOrch->hasSyncdNextHop(tunnel_nh) &&
             !m_neighOrch->getNextHopRefCount(tunnel_nh))
         {
             if(!m_neighOrch->removeTunnelNextHop(tunnel_nh))

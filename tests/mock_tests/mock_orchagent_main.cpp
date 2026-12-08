@@ -18,6 +18,7 @@ string gMySwitchSubType = "SmartSwitch";
 int32_t gVoqMySwitchId = 0;
 string gMyHostName = "Linecard1";
 string gMyAsicName = "Asic0";
+bool gNeighborNexthopOnDemand = false;
 bool gTraditionalFlexCounter = false;
 bool gRouteStateAsyncPublish = false;
 bool gSyncMode = false;
