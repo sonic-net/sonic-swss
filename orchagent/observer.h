@@ -24,7 +24,14 @@ enum SubjectType
     SUBJECT_TYPE_MLAG_INTF_CHANGE,
     SUBJECT_TYPE_MLAG_ISL_CHANGE,
     SUBJECT_TYPE_FDB_FLUSH_CHANGE,
-    SUBJECT_TYPE_BFD_SESSION_STATE_CHANGE
+    SUBJECT_TYPE_BFD_SESSION_STATE_CHANGE,
+    // L2NhgUpdate is synchronous: READY permits reservations, WITHDRAWING
+    // requests hardware detach, and REMOVED follows confirmed SAI deletion.
+    SUBJECT_TYPE_L2_NHG_CHANGE,
+    // Notify protection before attempting bridge-port removal.
+    SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE,
+    // Notify protection if bridge-port removal fails.
+    SUBJECT_TYPE_BRIDGE_PORT_REMOVE_FAILED
 };
 
 class Observer
