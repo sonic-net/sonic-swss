@@ -27,6 +27,7 @@ int main(int argc, char **argv)
     NetDispatcher::getInstance().registerRawMessageHandler(RTM_NEWNEIGH, &sync);
     NetDispatcher::getInstance().registerRawMessageHandler(RTM_DELNEIGH, &sync);
     NetDispatcher::getInstance().registerMessageHandler(RTM_NEWLINK, &sync);
+    NetDispatcher::getInstance().registerMessageHandler(RTM_DELLINK, &sync);
     NetDispatcher::getInstance().registerRawMessageHandler(RTM_NEWNEXTHOP, &sync);
     NetDispatcher::getInstance().registerRawMessageHandler(RTM_DELNEXTHOP, &sync);
 
@@ -92,6 +93,7 @@ int main(int argc, char **argv)
             s.addSelectable(sync.getMclagRemoteFdbStateTable());
             s.addSelectable(sync.getCfgEvpnNvoTable());
             s.addSelectable(sync.getStateFdbSyncTable());
+            s.addSelectable(sync.getCfgVxlanMapTable());
             while (true)
             {
                 s.select(&temps);
@@ -118,6 +120,10 @@ int main(int argc, char **argv)
                 else if (temps == (Selectable *)sync.getStateFdbSyncTable())
                 {
                     sync.processStateFdbSync();
+                }
+                else if (temps == (Selectable *)sync.getCfgVxlanMapTable())
+                {
+                    sync.processCfgVxlanMap();
                 }
                 else if (temps == &replayCheckTimer)
                 {
