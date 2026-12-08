@@ -4,6 +4,15 @@ import pytest
 import pdb
 
 from swsscommon import swsscommon
+from dvslib.dvs_common import wait_for_result
+
+def wait_for_key_count(tbl, count):
+    # Kernel netlink acknowledgement does not wait for fdbsyncd's APP write.
+    def check():
+        keys = tbl.getKeys()
+        return len(keys) == count, keys
+    return wait_for_result(check)[1]
+
 
 def create_entry(tbl, key, pairs):
     fvs = swsscommon.FieldValuePairs(pairs)
@@ -250,7 +259,7 @@ class TestFdbsync(object):
         # Check in the APP DB for the FDB entry to be present APP_VXLAN_FDB_TABLE_NAME "APP_VXLAN_FDB_TABLE_NAME"
         # check application database
         tbl = swsscommon.Table(dvs.pdb, app_fdb_name+tunnel_vlan)
-        intf_entries = tbl.getKeys()
+        intf_entries = wait_for_key_count(tbl, 1)
         assert len(intf_entries) == 1
         assert intf_entries[0] == tunnel_remote_fdb2
         (status, fvs) = tbl.get(intf_entries[0])
@@ -269,7 +278,7 @@ class TestFdbsync(object):
         # Remove the fdb entry, and check the APP_DB
         dvs.runcmd("bridge fdb del {} dev {} dst {} self {}".format(tunnel_remote_fdb2, tunnel_device, tunnel_remote_ip, tunnel_remote_fdb_type_static))
         ebl = swsscommon.Table(dvs.pdb, app_fdb_name+tunnel_vlan)
-        intf_entries = tbl.getKeys()
+        intf_entries = wait_for_key_count(tbl, 0)
         assert len(intf_entries) == 0
 
     def test_AddVxlanIMET(self, dvs, testlog):
@@ -284,7 +293,7 @@ class TestFdbsync(object):
         # Check in the APP DB for the FDB entry to be present APP_VXLAN_FDB_TABLE_NAME "APP_VXLAN_FDB_TABLE_NAME"
         # check application database
         tbl = swsscommon.Table(dvs.pdb, app_imet_name+tunnel_vlan)
-        intf_entries = tbl.getKeys()
+        intf_entries = wait_for_key_count(tbl, 1)
         assert len(intf_entries) == 1
         assert intf_entries[0] == tunnel_remote_ip 
         (status, fvs) = tbl.get(intf_entries[0])
@@ -299,7 +308,7 @@ class TestFdbsync(object):
         # Remove the fdb entry, and check the APP_DB
         dvs.runcmd("bridge fdb del {} dev {} dst {} self {}".format(tunnel_remote_imet, tunnel_device, tunnel_remote_ip, tunnel_remote_imet_type))
         tbl = swsscommon.Table(dvs.pdb, app_imet_name+tunnel_vlan)
-        intf_entries = tbl.getKeys()
+        intf_entries = wait_for_key_count(tbl, 0)
         assert len(intf_entries) == 0
 
     def test_VxlanFDBToLocal(self, dvs, testlog):
@@ -313,7 +322,7 @@ class TestFdbsync(object):
         # Check in the APP DB for the FDB entry to be present APP_VXLAN_FDB_TABLE_NAME "APP_VXLAN_FDB_TABLE_NAME"
         # check application database
         tbl = swsscommon.Table(dvs.pdb, app_fdb_name+tunnel_vlan)
-        intf_entries = tbl.getKeys()
+        intf_entries = wait_for_key_count(tbl, 1)
         assert len(intf_entries) == 1
         assert intf_entries[0] == tunnel_remote_fdb2
         (status, fvs) = tbl.get(intf_entries[0])
@@ -402,7 +411,7 @@ class TestFdbsync(object):
         # Check in the APP DB for the FDB entry to be present APP_VXLAN_FDB_TABLE_NAME "APP_VXLAN_FDB_TABLE_NAME"
         # check application database
         tbl = swsscommon.Table(dvs.pdb, app_fdb_name+tunnel_vlan)
-        intf_entries = tbl.getKeys()
+        intf_entries = wait_for_key_count(tbl, 1)
         assert len(intf_entries) == 1
         assert intf_entries[0] == tunnel_remote_fdb
         (status, fvs) = tbl.get(intf_entries[0])
