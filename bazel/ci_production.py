@@ -30,9 +30,14 @@ from production_graph import (
 ROOT = Path(__file__).resolve().parents[1]
 GCOV_PRELOAD_TEST = "//gcovpreload:gcovpreload_test"
 PROTOBUF_RUNTIME_TEST = "//bazel:protobuf_runtime_test"
-CODEQL_COMPILE_TARGETS = [GCOV_PRELOAD_TEST, PROTOBUF_RUNTIME_TEST]
-NATIVE_TEST_TARGETS = [GCOV_PRELOAD_TEST, PROTOBUF_RUNTIME_TEST]
-CODEQL_TEST_SOURCES = {"gcovpreload/gcovpreload_test.cpp", "bazel/protobuf_runtime_test.cpp"}
+SAI_PROTECTION_TEST = "//bazel:sai_protection_contract_test"
+CODEQL_COMPILE_TARGETS = [GCOV_PRELOAD_TEST, PROTOBUF_RUNTIME_TEST, SAI_PROTECTION_TEST]
+NATIVE_TEST_TARGETS = [GCOV_PRELOAD_TEST, PROTOBUF_RUNTIME_TEST, SAI_PROTECTION_TEST]
+CODEQL_TEST_SOURCES = {
+    "gcovpreload/gcovpreload_test.cpp",
+    "bazel/protobuf_runtime_test.cpp",
+    "bazel/sai_protection_contract_test.cpp",
+}
 CODEQL_FEATURE_SOURCES = {"gcovpreload/gcovpreload.cpp"}
 FEATURE_SOURCE_BOUNDARIES = CODEQL_FEATURE_SOURCES | {"lib/asan.cpp", "lib/asan_ctor.cpp"}
 NATIVE_SOURCE_SUFFIXES = (".c", ".cc", ".cpp", ".cxx")
