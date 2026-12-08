@@ -1178,7 +1178,13 @@ task_process_status MACsecOrch::taskUpdateIngressSA(
             if (has_active_field)
             {
                 // Delete MACsec SA explicitly by set active to false
-                return deleteMACsecSA(port_sci_an, SAI_MACSEC_DIRECTION_INGRESS);
+                auto status = deleteMACsecSA(port_sci_an, SAI_MACSEC_DIRECTION_INGRESS);
+                if (status == task_success && swss::fvsGetValue(sa_attr, "sak", true))
+                {
+                    // Retain replacement initialization for the later active=true SET.
+                    return task_need_retry;
+                }
+                return status;
             }
             else
             {
