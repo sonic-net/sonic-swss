@@ -31,6 +31,7 @@ swss_cc_binary(
         "fpmsyncd.cpp",
         "fpmlink.cpp",
         "routesync.cpp",
+        "protectionstate.cpp",
         "routesendcoalescer.cpp",
         "macsync.cpp",
         "//warmrestart:warmRestartHelper.cpp",
@@ -42,5 +43,6 @@ swss_cc_binary(
         "//lib:production_headers",
         "//warmrestart:production_headers",
         "@swss_debian//libjemalloc-dev:libjemalloc",
+        "@swss_debian//libyaml-cpp-dev:libyaml-cpp",
     ],
 )
