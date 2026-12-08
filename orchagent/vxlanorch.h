@@ -528,6 +528,8 @@ class EvpnRemoteVnip2mpOrch : public Orch2
 public:
     EvpnRemoteVnip2mpOrch(DBConnector *db, const std::string& tableName) : Orch2(db, tableName, request_) { }
 
+    bool removeFloodMembers(sai_vlan_id_t vlanId, uint32_t vni,
+                            const swss::IpAddress& srcIp);
 
 private:
     virtual bool addOperation(const Request& request);
