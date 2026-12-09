@@ -142,14 +142,14 @@ private:
     bool hasFdbProtectionIntent(const std::string &ifname);
     void updateFdbProtectionIntent(const std::string &ifname);
     void consumeBinding(Consumer &consumer);
-    void syncPort(const std::string &ifname);
+    void syncPort(const std::string &ifname, const sai_port_oper_status_t *operStatus = nullptr);
     // Reconcile one CONFIG policy, APP binding and bridge-port incarnation.
     // This may reserve Group holds, GET/SET the bridge-port SAI attributes,
     // publish STATE_DB, and schedule bounded retries. A confirmed old group
     // remains attached during an unready replacement SET. Withdrawal or a
     // changed bridge OID first clears SAI and confirms it by readback, then
     // releases holds; false SAI results leave ownership and retry state intact.
-    void syncAttachment(const std::string &ifname);
+    void syncAttachment(const std::string &ifname, const sai_port_oper_status_t *operStatus = nullptr);
     void onGroupChange(const L2NhgUpdate &event);
     std::string pendingDependencies(const std::string &ifname) const;
     // Clear and read back the old SAI association before releasing any group

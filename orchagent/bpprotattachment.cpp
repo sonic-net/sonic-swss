@@ -537,7 +537,7 @@ bool BpProtOrch::groupToKeepDuringReplacement(const std::string &ifname, const A
 // An unready replacement may keep the confirmed old path. Other dependency
 // loss clears and reads back SAI before dropping any possibly written NHG hold.
 // Failed SAI work remains owned and is resumed by the bounded retry timer.
-void BpProtOrch::syncAttachment(const std::string &ifname)
+void BpProtOrch::syncAttachment(const std::string &ifname, const sai_port_oper_status_t *operStatus)
 {
     auto policy = m_entries.find(ifname);
     auto found = m_attachments.find(ifname);
@@ -558,6 +558,11 @@ void BpProtOrch::syncAttachment(const std::string &ifname)
     Port port;
     sai_object_id_t group = SAI_NULL_OBJECT_ID;
     const bool portKnown = m_ports->getPort(ifname, port) && port.m_type == Port::LAG;
+    if (portKnown && operStatus)
+    {
+        // PortsOrch publishes the new aggregate status before updating its cache.
+        port.m_oper_status = *operStatus;
+    }
     const bool portReady = !attachment.removing && portKnown && port.m_bridge_port_id;
     const bool groupReady = binding != m_bindings.end() && m_groups->getNhgOid(binding->second, group);
     // Policy timing starts with known aggregate state, even before objects/SAI resolve.

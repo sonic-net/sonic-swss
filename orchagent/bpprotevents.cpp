@@ -46,7 +46,7 @@ void BpProtOrch::detachObservers()
     m_observersAttached = false;
 }
 
-void BpProtOrch::syncPort(const std::string &ifname)
+void BpProtOrch::syncPort(const std::string &ifname, const sai_port_oper_status_t *operStatus)
 {
     if (m_entries.count(ifname))
     {
@@ -57,7 +57,7 @@ void BpProtOrch::syncPort(const std::string &ifname)
         return;
     }
     ReconcileGuard guard{m_reconciling, ifname};
-    syncAttachment(ifname);
+    syncAttachment(ifname, operStatus);
     updateFdbProtectionIntent(ifname);
     scheduleFsmTimer();
 }
@@ -114,7 +114,7 @@ void BpProtOrch::update(SubjectType type, void *context)
     }
     if (type == SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE)
     {
-        auto &event = *static_cast<BridgePortRemovalUpdate *>(context);
+        auto &event = *static_cast<PortUpdate *>(context);
         auto found = m_attachments.find(event.port.m_alias);
         Port current;
         if (found == m_attachments.end() || event.port.m_type != Port::LAG ||
@@ -130,6 +130,7 @@ void BpProtOrch::update(SubjectType type, void *context)
             return;
         }
         auto &attachment = found->second;
+        event.protectionActive = true;
         attachment.removing = true;
         // Remember the removal identity even if the binding has not attached.
         if (!attachment.port)
@@ -222,8 +223,8 @@ void BpProtOrch::update(SubjectType type, void *context)
     {
         const auto &event = *static_cast<PortOperStateUpdate *>(context);
         Port current;
-        if (event.port.m_type != Port::LAG || !m_ports->getPort(event.port.m_alias, current) ||
-            !samePort(current, event.port) || current.m_oper_status != event.operStatus)
+        if (event.port.m_type != Port::LAG || event.port.m_oper_status != event.operStatus ||
+            !m_ports->getPort(event.port.m_alias, current) || !samePort(current, event.port))
         {
             return;
         }
@@ -235,7 +236,7 @@ void BpProtOrch::update(SubjectType type, void *context)
             found->second.cleanupRetryAt = 0;
             found->second.cleanupRetryAttempts = 0;
         }
-        syncPort(event.port.m_alias);
+        syncPort(event.port.m_alias, &event.operStatus);
     }
 }
 
