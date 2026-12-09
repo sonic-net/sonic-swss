@@ -11,7 +11,10 @@ using namespace swss;
 __attribute__((constructor(101))) static void initializePrivateDatabase()
 {
     const char *file = std::getenv("BP_PROTECTION_TEST_DB_CONFIG");
-    if (!file) std::abort();
+    if (!file)
+    {
+        std::abort();
+    }
     SonicDBConfig::reset();
     SonicDBConfig::initialize(file);
 }
@@ -81,8 +84,14 @@ TEST(BpProtConfigDbIntegration, EmptyObjectLifecycle)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) return 2;
-    if (std::string(argv[1]) != std::getenv("BP_PROTECTION_TEST_DB_CONFIG")) return 2;
+    if (argc != 2)
+    {
+        return 2;
+    }
+    if (std::string(argv[1]) != std::getenv("BP_PROTECTION_TEST_DB_CONFIG"))
+    {
+        return 2;
+    }
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();
 }

@@ -33,24 +33,54 @@ struct Rule {
 Rule rule() {
     Rule result;
     const char *path = std::getenv("BPP_DVS_SAI_FAULT_FILE");
-    if (!path) return result;
+    if (!path)
+    {
+        return result;
+    }
     std::ifstream input(path);
     std::map<std::string,std::string> fields;
     std::string line;
     while (std::getline(input,line)) {
         auto split = line.find('=');
-        if (split != std::string::npos) fields[line.substr(0,split)] = line.substr(split+1);
+        if (split != std::string::npos)
+        {
+            fields[line.substr(0,split)] = line.substr(split+1);
+        }
     }
     try {
-        if (fields.count("target")) result.target = std::stoull(fields.at("target"),nullptr,0);
-        if (fields.count("group")) result.group = std::stoull(fields.at("group"),nullptr,0);
-        if (fields.count("member")) result.member = std::stoull(fields.at("member"),nullptr,0);
-        if (fields.count("tunnel")) result.tunnel = std::stoull(fields.at("tunnel"),nullptr,0);
-        if (fields.count("next_hop")) result.nextHop = std::stoull(fields.at("next_hop"),nullptr,0);
+        if (fields.count("target"))
+        {
+            result.target = std::stoull(fields.at("target"),nullptr,0);
+        }
+        if (fields.count("group"))
+        {
+            result.group = std::stoull(fields.at("group"),nullptr,0);
+        }
+        if (fields.count("member"))
+        {
+            result.member = std::stoull(fields.at("member"),nullptr,0);
+        }
+        if (fields.count("tunnel"))
+        {
+            result.tunnel = std::stoull(fields.at("tunnel"),nullptr,0);
+        }
+        if (fields.count("next_hop"))
+        {
+            result.nextHop = std::stoull(fields.at("next_hop"),nullptr,0);
+        }
         result.fail = fields["fail"]; result.mismatch = fields["mismatch"];
-        if (fields.count("state")) result.state = static_cast<int32_t>(std::stol(fields.at("state")));
-        if (fields["status"] == "unsupported") result.status = SAI_STATUS_NOT_SUPPORTED;
-        else if (fields["status"] == "unimplemented") result.status = SAI_STATUS_NOT_IMPLEMENTED;
+        if (fields.count("state"))
+        {
+            result.state = static_cast<int32_t>(std::stol(fields.at("state")));
+        }
+        if (fields["status"] == "unsupported")
+        {
+            result.status = SAI_STATUS_NOT_SUPPORTED;
+        }
+        else if (fields["status"] == "unimplemented")
+        {
+            result.status = SAI_STATUS_NOT_IMPLEMENTED;
+        }
     } catch (...) { result = {}; }
     return result;
 }
@@ -61,7 +91,10 @@ uint64_t now() {
 void trace(const char *op, sai_object_id_t oid, sai_attr_id_t attr, int64_t value,
            sai_status_t status, int32_t observed=-1, int32_t programmed=-1, const char *mac="") {
     const char *path = std::getenv("BPP_DVS_SAI_TRACE_FILE");
-    if (!path) return;
+    if (!path)
+    {
+        return;
+    }
     std::lock_guard<std::mutex> lock(traceMutex);
     std::ofstream output(path,std::ios::app);
     output << "{\"time_ms\":" << now() << ",\"operation\":\"" << op
@@ -84,7 +117,9 @@ sai_status_t set(sai_object_id_t oid, const sai_attribute_t *attr) {
     auto status = reject ? fault.status : original.set_bridge_port_attribute(oid,attr);
     const bool adminState = attr->id == SAI_BRIDGE_PORT_ATTR_ADMIN_STATE;
     if (target && (admin || group || mode || adminState || isolation))
+    {
         trace("set",oid,attr->id,group || isolation ? static_cast<int64_t>(attr->value.oid) : adminState ? attr->value.booldata : attr->value.s32,status);
+    }
     return status;
 }
 sai_status_t get(sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs) {
@@ -99,27 +134,44 @@ sai_status_t get(sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs) {
             // Report a client-visible attribute mismatch; never seed ASIC_DB.
             if (target && count == 4) {
                 if (fault.mismatch == "group" && attrs[i].id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID)
+                {
                     attrs[i].value.oid = SAI_NULL_OBJECT_ID;
+                }
                 if (fault.mismatch == "mode" && attrs[i].id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE)
+                {
                     attrs[i].value.s32 = SAI_BRIDGE_PORT_PROTECTION_MODE_HARDWARE;
+                }
                 if (fault.mismatch == "admin" && attrs[i].id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE)
+                {
                     attrs[i].value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
+                }
             }
             if (attrs[i].id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE) {
-                if (target && count == 4 && fault.state >= 0) attrs[i].value.s32 = fault.state;
+                if (target && count == 4 && fault.state >= 0)
+                {
+                    attrs[i].value.s32 = fault.state;
+                }
                 observed = attrs[i].value.s32;
             }
             if (attrs[i].id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE)
+            {
                 programmed = attrs[i].value.s32;
+            }
         }
     }
-    if (target) trace("get",oid,0,count,status,observed,programmed);
+    if (target)
+    {
+        trace("get",oid,0,count,status,observed,programmed);
+    }
     return status;
 }
 sai_status_t removeBridge(sai_object_id_t oid) {
     const auto fault = rule();
     auto status = fault.target == oid && fault.rejects("bridge_remove") ? fault.status : original.remove_bridge_port(oid);
-    if (fault.target == oid) trace("bridge_remove",oid,0,0,status);
+    if (fault.target == oid)
+    {
+        trace("bridge_remove",oid,0,0,status);
+    }
     return status;
 }
 sai_status_t createIsolationMember(sai_object_id_t *oid, sai_object_id_t switchId,
@@ -127,16 +179,25 @@ sai_status_t createIsolationMember(sai_object_id_t *oid, sai_object_id_t switchI
     const auto fault = rule();
     sai_object_id_t object = SAI_NULL_OBJECT_ID;
     for (uint32_t i=0;i<count;++i)
-        if (attrs[i].id == SAI_ISOLATION_GROUP_MEMBER_ATTR_ISOLATION_OBJECT) object = attrs[i].value.oid;
+        if (attrs[i].id == SAI_ISOLATION_GROUP_MEMBER_ATTR_ISOLATION_OBJECT)
+        {
+            object = attrs[i].value.oid;
+        }
     const bool target = fault.target && fault.target == object;
     const auto status = target && fault.rejects("isolation_member") ? fault.status :
         originalIsolation.create_isolation_group_member(oid,switchId,count,attrs);
-    if (target) trace("isolation_member_create",object,0,0,status);
+    if (target)
+    {
+        trace("isolation_member_create",object,0,0,status);
+    }
     return status;
 }
 sai_status_t removeGroup(sai_object_id_t oid) {
     auto status = originalGroup.remove_next_hop_group(oid);
-    if (rule().group == oid) trace("group_remove",oid,0,0,status);
+    if (rule().group == oid)
+    {
+        trace("group_remove",oid,0,0,status);
+    }
     return status;
 }
 sai_status_t createGroupMember(sai_object_id_t *oid, sai_object_id_t switchId,
@@ -144,13 +205,19 @@ sai_status_t createGroupMember(sai_object_id_t *oid, sai_object_id_t switchId,
     const auto fault = rule();
     sai_object_id_t nextHop = SAI_NULL_OBJECT_ID;
     for (uint32_t i=0;i<count;++i)
-        if (attrs[i].id == SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID) nextHop = attrs[i].value.oid;
+        if (attrs[i].id == SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID)
+        {
+            nextHop = attrs[i].value.oid;
+        }
     const bool target = fault.nextHop && fault.nextHop == nextHop;
     const auto status = target && fault.rejects("member_create") ? fault.status :
         originalGroup.create_next_hop_group_member(oid,switchId,count,attrs);
-    if (fault.nextHop) trace("member_create",status == SAI_STATUS_SUCCESS ? *oid : 0,
-                             SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID,
-                             static_cast<int64_t>(nextHop),status);
+    if (fault.nextHop)
+    {
+        trace("member_create", status == SAI_STATUS_SUCCESS ? *oid : 0,
+              SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID,
+              static_cast<int64_t>(nextHop), status);
+    }
     return status;
 }
 sai_status_t removeGroupMember(sai_object_id_t oid) {
@@ -162,8 +229,11 @@ sai_status_t removeGroupMember(sai_object_id_t oid) {
         (fault.group && lookup == SAI_STATUS_SUCCESS && owner.value.oid == fault.group);
     const auto status = fault.member == oid && fault.rejects("member_remove") ? fault.status :
         originalGroup.remove_next_hop_group_member(oid);
-    if (target) trace("member_remove",oid,owner.id,
-        lookup == SAI_STATUS_SUCCESS ? static_cast<int64_t>(owner.value.oid) : 0,status);
+    if (target)
+    {
+        trace("member_remove", oid, owner.id,
+              lookup == SAI_STATUS_SUCCESS ? static_cast<int64_t>(owner.value.oid) : 0, status);
+    }
     return status;
 }
 sai_status_t setTunnel(sai_object_id_t oid, const sai_attribute_t *attr) {
@@ -182,18 +252,30 @@ sai_status_t setTunnel(sai_object_id_t oid, const sai_attribute_t *attr) {
 sai_status_t flushFdb(sai_object_id_t oid, uint32_t count, const sai_attribute_t *attrs) {
     sai_object_id_t port=0, vlan=0;
     for (uint32_t i=0;i<count;++i) {
-        if (attrs[i].id==SAI_FDB_FLUSH_ATTR_BRIDGE_PORT_ID) port=attrs[i].value.oid;
-        if (attrs[i].id==SAI_FDB_FLUSH_ATTR_BV_ID) vlan=attrs[i].value.oid;
+        if (attrs[i].id==SAI_FDB_FLUSH_ATTR_BRIDGE_PORT_ID)
+        {
+            port=attrs[i].value.oid;
+        }
+        if (attrs[i].id==SAI_FDB_FLUSH_ATTR_BV_ID)
+        {
+            vlan=attrs[i].value.oid;
+        }
     }
     const auto status=originalFdb.flush_fdb_entries(oid,count,attrs);
-    if (port && rule().target==port) trace("fdb_flush",port,SAI_FDB_FLUSH_ATTR_BV_ID,static_cast<int64_t>(vlan),status);
+    if (port && rule().target==port)
+    {
+        trace("fdb_flush",port,SAI_FDB_FLUSH_ATTR_BV_ID,static_cast<int64_t>(vlan),status);
+    }
     return status;
 }
 sai_status_t getSwitch(sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs) {
     auto status = originalSwitch.get_switch_attribute(oid,count,attrs);
     if (status == SAI_STATUS_SUCCESS) {
         for (uint32_t i=0;i<count;++i) {
-            if (attrs[i].id != SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC) continue;
+            if (attrs[i].id != SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC)
+            {
+                continue;
+            }
             auto &m = attrs[i].value.mac; char mac[18];
             std::snprintf(mac,sizeof(mac),"%02x:%02x:%02x:%02x:%02x:%02x",static_cast<unsigned>(m[0]),
                 static_cast<unsigned>(m[1]),static_cast<unsigned>(m[2]),static_cast<unsigned>(m[3]),
@@ -208,7 +290,10 @@ sai_status_t getSwitch(sai_object_id_t oid, uint32_t count, sai_attribute_t *att
 extern "C" sai_status_t sai_api_query(sai_api_t api, void **methods) {
     using Query = sai_status_t (*)(sai_api_t,void **);
     static auto query = reinterpret_cast<Query>(dlsym(RTLD_NEXT,"sai_api_query"));
-    if (!query) return SAI_STATUS_FAILURE;
+    if (!query)
+    {
+        return SAI_STATUS_FAILURE;
+    }
     auto status = query(api,methods);
     if (status == SAI_STATUS_SUCCESS && api == SAI_API_BRIDGE) {
         std::lock_guard<std::mutex> lock(apiMutex);

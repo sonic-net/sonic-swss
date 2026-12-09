@@ -3758,7 +3758,10 @@ static struct nlmsghdr *capturedKernelPin(bool add, unsigned char protocol=11,
     ndm->ndm_state=state;ndm->ndm_flags=flags;ndm->ndm_ifindex=ifindex;
     int len=static_cast<int>(p->nlmsg_len-NLMSG_LENGTH(sizeof(*ndm)));
     for(auto *a=NDA_RTA(ndm);RTA_OK(a,len);a=RTA_NEXT(a,len))
-        if(a->rta_type==NDA_PROTOCOL) memcpy(RTA_DATA(a),&protocol,sizeof(protocol));
+        if(a->rta_type==NDA_PROTOCOL)
+        {
+            memcpy(RTA_DATA(a),&protocol,sizeof(protocol));
+        }
     return p;
 }
 static void configureKernelOwnerFixture(FdbSyncdEvpnMhTest &f)
@@ -3931,13 +3934,30 @@ TEST_F(FdbSyncdEvpnMhTest,L3KernelOwnerOldReleaseCannotDeleteReplacementAppOwner
         getFdbTable().del(key);
         getFdbTable().set(key,{{"ifname","PortChannel32"},{"vni","0"},{"type","dynamic"},
           {"kernel_l3vni_sync",reason==0?"false":"true"}});
-        if(reason==0){p=capturedKernelPin(false,11,NUD_REACHABLE);m_mockFdbSync.onMsgRaw(p);free(p);}
-        else if(reason==1){auto *l=rtnl_link_alloc();rtnl_link_set_ifindex(l,301);m_mockFdbSync.onMsg(RTM_DELLINK,reinterpret_cast<nl_object *>(l));rtnl_link_put(l);}
-        else m_mockFdbSync.releaseKernelL3Pin(key);
+        if (reason == 0)
+        {
+            p = capturedKernelPin(false, 11, NUD_REACHABLE);
+            m_mockFdbSync.onMsgRaw(p);
+            free(p);
+        }
+        else if (reason == 1)
+        {
+            auto *l = rtnl_link_alloc();
+            rtnl_link_set_ifindex(l, 301);
+            m_mockFdbSync.onMsg(RTM_DELLINK, reinterpret_cast<nl_object *>(l));
+            rtnl_link_put(l);
+        }
+        else
+        {
+            m_mockFdbSync.releaseKernelL3Pin(key);
+        }
         std::vector<FieldValueTuple> fields;ASSERT_TRUE(getFdbTable().get(key,fields));
         EXPECT_EQ(fvsGetValue(fields,"ifname",true).get(),"PortChannel32");
         EXPECT_TRUE(m_mockFdbSync.m_kernelL3Pins.empty());
-        if(reason==1)configureKernelOwnerFixture(*this);
+        if(reason==1)
+        {
+            configureKernelOwnerFixture(*this);
+        }
     }
 }
 TEST_F(FdbSyncdEvpnMhTest,L3KernelOwnerPartialLinkPreservesKindAndTracksMasterPresence)
@@ -4022,46 +4042,145 @@ TEST_P(KernelPinInputTest, IneligibleInputCannotClaimAnAppRow)
     rtattr *attributes[NDA_MAX + 1] = {};
     int length = static_cast<int>(message->nlmsg_len - NLMSG_LENGTH(sizeof(*neighbor)));
     for (auto *attribute = NDA_RTA(neighbor); RTA_OK(attribute, length); attribute = RTA_NEXT(attribute, length))
-        if (attribute->rta_type <= NDA_MAX) attributes[attribute->rta_type] = attribute;
+        if (attribute->rta_type <= NDA_MAX)
+        {
+            attributes[attribute->rta_type] = attribute;
+        }
     struct { rtattr attribute; uint32_t value; } extra{};
     extra.attribute.rta_len = RTA_LENGTH(sizeof(extra.value));
-    if (scenario == "family") neighbor->ndm_family = AF_INET;
-    else if (scenario == "missing_mac") attributes[NDA_LLADDR] = nullptr;
-    else if (scenario == "short_mac") attributes[NDA_LLADDR]->rta_len = RTA_LENGTH(5);
-    else if (scenario == "missing_vlan") attributes[NDA_VLAN] = nullptr;
-    else if (scenario == "short_vlan") attributes[NDA_VLAN]->rta_len = RTA_LENGTH(1);
-    else if (scenario == "missing_protocol") attributes[NDA_PROTOCOL] = nullptr;
-    else if (scenario == "short_protocol") attributes[NDA_PROTOCOL]->rta_len = RTA_LENGTH(0);
-    else if (scenario == "foreign_protocol") *static_cast<uint8_t *>(RTA_DATA(attributes[NDA_PROTOCOL])) = 4;
-    else if (scenario == "zero_mac") memset(RTA_DATA(attributes[NDA_LLADDR]), 0, 6);
-    else if (scenario == "multicast_mac") *static_cast<uint8_t *>(RTA_DATA(attributes[NDA_LLADDR])) = 1;
+    if (scenario == "family")
+    {
+        neighbor->ndm_family = AF_INET;
+    }
+    else if (scenario == "missing_mac")
+    {
+        attributes[NDA_LLADDR] = nullptr;
+    }
+    else if (scenario == "short_mac")
+    {
+        attributes[NDA_LLADDR]->rta_len = RTA_LENGTH(5);
+    }
+    else if (scenario == "missing_vlan")
+    {
+        attributes[NDA_VLAN] = nullptr;
+    }
+    else if (scenario == "short_vlan")
+    {
+        attributes[NDA_VLAN]->rta_len = RTA_LENGTH(1);
+    }
+    else if (scenario == "missing_protocol")
+    {
+        attributes[NDA_PROTOCOL] = nullptr;
+    }
+    else if (scenario == "short_protocol")
+    {
+        attributes[NDA_PROTOCOL]->rta_len = RTA_LENGTH(0);
+    }
+    else if (scenario == "foreign_protocol")
+    {
+        *static_cast<uint8_t *>(RTA_DATA(attributes[NDA_PROTOCOL])) = 4;
+    }
+    else if (scenario == "zero_mac")
+    {
+        memset(RTA_DATA(attributes[NDA_LLADDR]), 0, 6);
+    }
+    else if (scenario == "multicast_mac")
+    {
+        *static_cast<uint8_t *>(RTA_DATA(attributes[NDA_LLADDR])) = 1;
+    }
     else if (scenario == "zero_vlan" || scenario == "high_vlan")
     {
         uint16_t vlan = scenario == "zero_vlan" ? 0 : 4095;
         memcpy(RTA_DATA(attributes[NDA_VLAN]), &vlan, sizeof(vlan));
     }
-    else if (scenario == "short_master") attributes[NDA_MASTER]->rta_len = RTA_LENGTH(3);
-    else if (scenario == "missing_master") attributes[NDA_MASTER] = nullptr;
-    else if (scenario == "unknown_port") m_mockFdbSync.m_kernelL3Links.erase(301);
-    else if (scenario == "unknown_bridge") m_mockFdbSync.m_kernelL3Links.erase(229);
-    else if (scenario == "non_lag") m_mockFdbSync.m_kernelL3Links.at(301).kind = "dummy";
-    else if (scenario == "wrong_master") m_mockFdbSync.m_kernelL3Links.at(301).master = 230;
-    else if (scenario == "non_bridge") m_mockFdbSync.m_kernelL3Links.at(229).kind = "dummy";
-    else if (scenario == "missing_portchannel") Table(m_configDb.get(), "PORTCHANNEL").del("PortChannel31");
-    else if (scenario == "missing_vlan_config") Table(m_configDb.get(), "VLAN").del("Vlan3101");
-    else if (scenario == "missing_member") Table(m_configDb.get(), "VLAN_MEMBER").del("Vlan3101|PortChannel31");
-    else if (scenario == "remote_vtep") attributes[NDA_DST] = &extra.attribute;
-    else if (scenario == "nexthop_group") attributes[NDA_NH_ID] = &extra.attribute;
-    else if (scenario == "cached_mclag") m_mockFdbSync.m_mclag_remote_fdb_mac[key] = {"PortChannel31", FDB_TYPE_STATIC};
-    else if (scenario == "state_mclag") Table(m_stateDb.get(), STATE_MCLAG_REMOTE_FDB_TABLE_NAME).set(key, {{"port", "PortChannel31"}});
-    else if (scenario == "fpm_mode") m_mockFdbSync.setMacSyncMode("fpm");
-    else if (scenario == "local_learn") Table(m_stateDb.get(), STATE_FDB_TABLE_NAME).set(key, {{"port", "PortChannel31"}, {"type", "dynamic"}});
-    else if (scenario == "peer_permanent") neighbor->ndm_state = NUD_NOARP | NUD_PERMANENT;
-    else if (scenario == "peer_incomplete") neighbor->ndm_state = NUD_NOARP | NUD_INCOMPLETE;
-    else if (scenario == "peer_failed") neighbor->ndm_state = NUD_NOARP | NUD_FAILED;
-    else if (scenario == "local_permanent") neighbor->ndm_state = NUD_PERMANENT;
-    else if (scenario == "local_incomplete") neighbor->ndm_state = NUD_INCOMPLETE;
-    else if (scenario == "local_failed") neighbor->ndm_state = NUD_FAILED;
+    else if (scenario == "short_master")
+    {
+        attributes[NDA_MASTER]->rta_len = RTA_LENGTH(3);
+    }
+    else if (scenario == "missing_master")
+    {
+        attributes[NDA_MASTER] = nullptr;
+    }
+    else if (scenario == "unknown_port")
+    {
+        m_mockFdbSync.m_kernelL3Links.erase(301);
+    }
+    else if (scenario == "unknown_bridge")
+    {
+        m_mockFdbSync.m_kernelL3Links.erase(229);
+    }
+    else if (scenario == "non_lag")
+    {
+        m_mockFdbSync.m_kernelL3Links.at(301).kind = "dummy";
+    }
+    else if (scenario == "wrong_master")
+    {
+        m_mockFdbSync.m_kernelL3Links.at(301).master = 230;
+    }
+    else if (scenario == "non_bridge")
+    {
+        m_mockFdbSync.m_kernelL3Links.at(229).kind = "dummy";
+    }
+    else if (scenario == "missing_portchannel")
+    {
+        Table(m_configDb.get(), "PORTCHANNEL").del("PortChannel31");
+    }
+    else if (scenario == "missing_vlan_config")
+    {
+        Table(m_configDb.get(), "VLAN").del("Vlan3101");
+    }
+    else if (scenario == "missing_member")
+    {
+        Table(m_configDb.get(), "VLAN_MEMBER").del("Vlan3101|PortChannel31");
+    }
+    else if (scenario == "remote_vtep")
+    {
+        attributes[NDA_DST] = &extra.attribute;
+    }
+    else if (scenario == "nexthop_group")
+    {
+        attributes[NDA_NH_ID] = &extra.attribute;
+    }
+    else if (scenario == "cached_mclag")
+    {
+        m_mockFdbSync.m_mclag_remote_fdb_mac[key] = {"PortChannel31", FDB_TYPE_STATIC};
+    }
+    else if (scenario == "state_mclag")
+    {
+        Table(m_stateDb.get(), STATE_MCLAG_REMOTE_FDB_TABLE_NAME).set(key, {{"port", "PortChannel31"}});
+    }
+    else if (scenario == "fpm_mode")
+    {
+        m_mockFdbSync.setMacSyncMode("fpm");
+    }
+    else if (scenario == "local_learn")
+    {
+        Table(m_stateDb.get(), STATE_FDB_TABLE_NAME).set(key, {{"port", "PortChannel31"}, {"type", "dynamic"}});
+    }
+    else if (scenario == "peer_permanent")
+    {
+        neighbor->ndm_state = NUD_NOARP | NUD_PERMANENT;
+    }
+    else if (scenario == "peer_incomplete")
+    {
+        neighbor->ndm_state = NUD_NOARP | NUD_INCOMPLETE;
+    }
+    else if (scenario == "peer_failed")
+    {
+        neighbor->ndm_state = NUD_NOARP | NUD_FAILED;
+    }
+    else if (scenario == "local_permanent")
+    {
+        neighbor->ndm_state = NUD_PERMANENT;
+    }
+    else if (scenario == "local_incomplete")
+    {
+        neighbor->ndm_state = NUD_INCOMPLETE;
+    }
+    else if (scenario == "local_failed")
+    {
+        neighbor->ndm_state = NUD_FAILED;
+    }
     else FAIL() << scenario;
     // This boundary test supplies an already parsed attribute table, including
     // malformed attributes that libnl may reject before onMsgNbr is reached.
@@ -4094,19 +4213,58 @@ TEST_P(KernelPinLeaseTest, InvalidDurableLeaseCannotAuthorizeLocalReplay)
     auto &app = getFdbTable();
     app.set(key, {{"ifname", "PortChannel31"}, {"vni", "0"}, {"type", "static"},
                   {"kernel_l3vni_sync", "true"}});
-    if (scenario == "missing_owner") app.hdel(key, "kernel_l3vni_sync");
-    else if (scenario == "foreign_owner") app.hset(key, "kernel_l3vni_sync", "false");
-    else if (scenario == "missing_port") app.hdel(key, "ifname");
-    else if (scenario == "different_port") app.hset(key, "ifname", "PortChannel32");
-    else if (scenario == "missing_vni") app.hdel(key, "vni");
-    else if (scenario == "different_vni") app.hset(key, "vni", "1");
-    else if (scenario == "missing_type") app.hdel(key, "type");
-    else if (scenario == "invalid_type") app.hset(key, "type", "other");
-    else if (scenario == "remote_vtep") app.hset(key, "remote_vtep", "192.0.2.1");
-    else if (scenario == "nexthop_group") app.hset(key, "nexthop_group", "536870913");
-    else if (scenario == "state_other_port") Table(m_stateDb.get(), STATE_FDB_TABLE_NAME).set(key, {{"port", "PortChannel32"}, {"type", "dynamic"}});
-    else if (scenario == "state_no_type") Table(m_stateDb.get(), STATE_FDB_TABLE_NAME).set(key, {{"port", "PortChannel31"}});
-    else if (scenario == "state_static") Table(m_stateDb.get(), STATE_FDB_TABLE_NAME).set(key, {{"port", "PortChannel31"}, {"type", "static"}});
+    if (scenario == "missing_owner")
+    {
+        app.hdel(key, "kernel_l3vni_sync");
+    }
+    else if (scenario == "foreign_owner")
+    {
+        app.hset(key, "kernel_l3vni_sync", "false");
+    }
+    else if (scenario == "missing_port")
+    {
+        app.hdel(key, "ifname");
+    }
+    else if (scenario == "different_port")
+    {
+        app.hset(key, "ifname", "PortChannel32");
+    }
+    else if (scenario == "missing_vni")
+    {
+        app.hdel(key, "vni");
+    }
+    else if (scenario == "different_vni")
+    {
+        app.hset(key, "vni", "1");
+    }
+    else if (scenario == "missing_type")
+    {
+        app.hdel(key, "type");
+    }
+    else if (scenario == "invalid_type")
+    {
+        app.hset(key, "type", "other");
+    }
+    else if (scenario == "remote_vtep")
+    {
+        app.hset(key, "remote_vtep", "192.0.2.1");
+    }
+    else if (scenario == "nexthop_group")
+    {
+        app.hset(key, "nexthop_group", "536870913");
+    }
+    else if (scenario == "state_other_port")
+    {
+        Table(m_stateDb.get(), STATE_FDB_TABLE_NAME).set(key, {{"port", "PortChannel32"}, {"type", "dynamic"}});
+    }
+    else if (scenario == "state_no_type")
+    {
+        Table(m_stateDb.get(), STATE_FDB_TABLE_NAME).set(key, {{"port", "PortChannel31"}});
+    }
+    else if (scenario == "state_static")
+    {
+        Table(m_stateDb.get(), STATE_FDB_TABLE_NAME).set(key, {{"port", "PortChannel31"}, {"type", "static"}});
+    }
     else FAIL() << scenario;
     std::vector<FieldValueTuple> before, after;
     ASSERT_TRUE(app.get(key, before));

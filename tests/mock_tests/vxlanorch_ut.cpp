@@ -2050,11 +2050,20 @@ protected:
         {
             sourcePort.m_fdb_count = 0; gPortsOrch->setPort(name, sourcePort);
         }
-        if (vlanMaps->isTunnelMapExists("SharedSip:L2")) removeMap(true);
-        if (vrfMaps->isVrfMapExists("SharedSip:VrfShared")) removeMap(false);
+        if (vlanMaps->isTunnelMapExists("SharedSip:L2"))
+        {
+            removeMap(true);
+        }
+        if (vrfMaps->isVrfMapExists("SharedSip:VrfShared"))
+        {
+            removeMap(false);
+        }
         uint8_t maps = 0; TUNNELMAP_SET_VLAN(maps); TUNNELMAP_SET_VRF(maps);
         source->deletePendingSIPTunnel();
-        if (source->isActive()) { EXPECT_TRUE(source->deleteTunnelHw(maps, TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP)); }
+        if (source->isActive())
+        {
+            EXPECT_TRUE(source->deleteTunnelHw(maps, TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP));
+        }
         VRFRequest vrf; vrf.parse({"VrfShared", DEL_COMMAND, {}}); EXPECT_TRUE(gVrfOrch->delOperation(vrf));
         gPortsOrch->m_portList.erase("Vlan1000"); EXPECT_EQ(sai_vlan_api->remove_vlan(vlanOid), SAI_STATUS_SUCCESS);
         gStpOrch = previousStp; stp.reset();

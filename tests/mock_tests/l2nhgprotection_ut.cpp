@@ -56,34 +56,62 @@ sai_status_t createTunnel(sai_object_id_t *oid, sai_object_id_t, uint32_t count,
 {
     bool p2p = false;
     for (uint32_t i=0; i<count; ++i)
-        if (attrs[i].id == SAI_TUNNEL_ATTR_PEER_MODE) p2p = attrs[i].value.s32 == SAI_TUNNEL_PEER_MODE_P2P;
+        if (attrs[i].id == SAI_TUNNEL_ATTR_PEER_MODE)
+        {
+            p2p = attrs[i].value.s32 == SAI_TUNNEL_PEER_MODE_P2P;
+        }
     EXPECT_TRUE(p2p);
-    if (fail("tunnel-create")) return faultStatus;
+    if (fail("tunnel-create"))
+    {
+        return faultStatus;
+    }
     *oid = ++sequence; tunnels.insert(*oid); return SAI_STATUS_SUCCESS;
 }
 sai_status_t removeTunnel(sai_object_id_t oid)
 {
     if (fail("tunnel-remove"))
     {
-        if (faultStatus == SAI_STATUS_ITEM_NOT_FOUND) { tunnels.erase(oid); rmacs.erase(oid); }
+        if (faultStatus == SAI_STATUS_ITEM_NOT_FOUND)
+        {
+            tunnels.erase(oid);
+            rmacs.erase(oid);
+        }
         return faultStatus;
     }
-    for (auto nh : nhTunnels) if (nh.second == oid) return SAI_STATUS_OBJECT_IN_USE;
+    for (auto nh : nhTunnels)
+    {
+        if (nh.second == oid)
+        {
+            return SAI_STATUS_OBJECT_IN_USE;
+        }
+    }
     tunnels.erase(oid); rmacs.erase(oid); return SAI_STATUS_SUCCESS;
 }
 sai_status_t setRmac(sai_object_id_t oid, const sai_attribute_t *attr)
 {
     EXPECT_EQ(attr->id, SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC);
     rmacWrites.emplace_back(oid, MacAddress(attr->value.mac));
-    if (rmacSetHook) { auto hook=std::move(rmacSetHook); hook(); }
-    if (fail("rmac-set") || failedRmacTunnels.count(oid)) return faultStatus;
+    if (rmacSetHook)
+    {
+        auto hook = std::move(rmacSetHook);
+        hook();
+    }
+    if (fail("rmac-set") || failedRmacTunnels.count(oid))
+    {
+        return faultStatus;
+    }
     rmacs[oid] = MacAddress(attr->value.mac); return SAI_STATUS_SUCCESS;
 }
 sai_status_t getSwitch(sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs)
 {
     if (count != 1 || attrs->id != SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC)
+    {
         return originalGetSwitch(oid, count, attrs);
-    if (fail("default-get")) return SAI_STATUS_FAILURE;
+    }
+    if (fail("default-get"))
+    {
+        return SAI_STATUS_FAILURE;
+    }
     MacAddress mac("02:00:00:00:00:aa"); mac.getMac(attrs->value.mac); return SAI_STATUS_SUCCESS;
 }
 sai_status_t createHop(sai_object_id_t *oid, sai_object_id_t, uint32_t count, const sai_attribute_t *attrs)
@@ -94,42 +122,76 @@ sai_status_t createHop(sai_object_id_t *oid, sai_object_id_t, uint32_t count, co
     EXPECT_EQ(attrs[1].id, SAI_NEXT_HOP_ATTR_IP);
     EXPECT_EQ(attrs[2].id, SAI_NEXT_HOP_ATTR_TUNNEL_ID);
     EXPECT_TRUE(tunnels.count(attrs[2].value.oid));
-    if (fail("nh-create")) return faultStatus;
+    if (fail("nh-create"))
+    {
+        return faultStatus;
+    }
     *oid = ++sequence; nhTunnels[*oid] = attrs[2].value.oid; return SAI_STATUS_SUCCESS;
 }
 sai_status_t removeHop(sai_object_id_t oid)
 {
-    if (fail("nh-remove")) return SAI_STATUS_FAILURE;
-    for (auto gm : gmHops) if (gm.second == oid) return SAI_STATUS_OBJECT_IN_USE;
+    if (fail("nh-remove"))
+    {
+        return SAI_STATUS_FAILURE;
+    }
+    for (auto gm : gmHops)
+    {
+        if (gm.second == oid)
+        {
+            return SAI_STATUS_OBJECT_IN_USE;
+        }
+    }
     nhTunnels.erase(oid); return SAI_STATUS_SUCCESS;
 }
 sai_status_t createGroup(sai_object_id_t *oid, sai_object_id_t, uint32_t count, const sai_attribute_t *attrs)
 {
     EXPECT_EQ(count, 1u); EXPECT_EQ(attrs->id, SAI_NEXT_HOP_GROUP_ATTR_TYPE);
     EXPECT_EQ(attrs->value.s32, SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT);
-    if (fail("group-create")) return faultStatus;
+    if (fail("group-create"))
+    {
+        return faultStatus;
+    }
     *oid = ++sequence; groups.insert(*oid); return SAI_STATUS_SUCCESS;
 }
 sai_status_t removeGroup(sai_object_id_t oid)
 {
-    if (fail("group-remove")) return faultStatus;
-    for (auto gm : gmGroups) if (gm.second == oid) return SAI_STATUS_OBJECT_IN_USE;
+    if (fail("group-remove"))
+    {
+        return faultStatus;
+    }
+    for (auto gm : gmGroups)
+    {
+        if (gm.second == oid)
+        {
+            return SAI_STATUS_OBJECT_IN_USE;
+        }
+    }
     groups.erase(oid); return SAI_STATUS_SUCCESS;
 }
 sai_status_t createGroupMember(sai_object_id_t *oid, sai_object_id_t, uint32_t count, const sai_attribute_t *attrs)
 {
     EXPECT_EQ(count, 2u); EXPECT_TRUE(groups.count(attrs[0].value.oid));
     EXPECT_TRUE(nhTunnels.count(attrs[1].value.oid));
-    if (memberCreateHook) { auto hook=std::move(memberCreateHook); hook(); }
+    if (memberCreateHook)
+    {
+        auto hook = std::move(memberCreateHook);
+        hook();
+    }
     memberCreateAttempts.push_back(attrs[1].value.oid);
-    if (fail("member-create") || failedMemberCreateHops.count(attrs[1].value.oid)) return SAI_STATUS_FAILURE;
+    if (fail("member-create") || failedMemberCreateHops.count(attrs[1].value.oid))
+    {
+        return SAI_STATUS_FAILURE;
+    }
     *oid = ++sequence; gmGroups[*oid] = attrs[0].value.oid; gmHops[*oid] = attrs[1].value.oid;
     return SAI_STATUS_SUCCESS;
 }
 sai_status_t removeGroupMember(sai_object_id_t oid)
 {
     memberRemovalAttempts.push_back(oid);
-    if (fail("member-remove") || failedGroupMembers.count(oid)) return faultStatus;
+    if (fail("member-remove") || failedGroupMembers.count(oid))
+    {
+        return faultStatus;
+    }
     gmGroups.erase(oid); gmHops.erase(oid); return SAI_STATUS_SUCCESS;
 }
 }
@@ -200,7 +262,10 @@ protected:
         {
             sai_attribute_t attr{}; attr.id = SAI_TUNNEL_MAP_ATTR_TYPE;
             const auto status = savedTunnel.get_tunnel_map_attribute(oid, 1, &attr);
-            if (status == SAI_STATUS_ITEM_NOT_FOUND) continue;
+            if (status == SAI_STATUS_ITEM_NOT_FOUND)
+            {
+                continue;
+            }
             EXPECT_EQ(status, SAI_STATUS_SUCCESS);
             EXPECT_EQ(savedTunnel.remove_tunnel_map(oid), SAI_STATUS_SUCCESS);
         }
@@ -376,7 +441,14 @@ TEST_F(L2ProtectionTest, InvalidRowsPreserveAcceptedObjectsAndOpaqueUint32Ids)
     member("1073741825","10.0.0.2","01:00:00:00:00:01"); member("1073741825","10.0.0.2","","unknown");
     for (const string list : {"0","1073741825,1073741825","x",",1073741825","1073741825,","1073741825,,1073741826"}) group("2147483649",list);
     string tooMany;
-    for (unsigned i=1;i<=4097;++i) { if (i>1) tooMany+=","; tooMany+=std::to_string(i); }
+    for (unsigned i = 1; i <= 4097; ++i)
+    {
+        if (i > 1)
+        {
+            tooMany += ",";
+        }
+        tooMany += std::to_string(i);
+    }
     group("2147483649",tooMany);
     group("1073741825","1073741825"); member("2147483649");
     builder->updateProtectionRow({"2147483649",SET_COMMAND,{{"unexpected","invalid"}}});
@@ -644,7 +716,10 @@ public:
         ASSERT_EQ(type,SUBJECT_TYPE_L2_NHG_CHANGE);
         const auto &event=*static_cast<L2NhgUpdate*>(context);
         events.push_back(event);
-        if (action) action(event);
+        if (action)
+        {
+            action(event);
+        }
     }
 private:
     L2NhgOrch &orch;
@@ -816,9 +891,19 @@ TEST_F(L2ProtectionRefTest, FailedClearRetainsPinsUntilBothObserversConfirmDetac
     L2NhgReference a,b; ASSERT_TRUE(builder->reserveNhg(2147483649u,a)); ASSERT_TRUE(builder->reserveNhg(2147483649u,b));
     ASSERT_TRUE(builder->commitNhgRef(a)); ASSERT_TRUE(builder->commitNhgRef(b));
     const auto oid = a.oid;
-    first.action=[&](const L2NhgUpdate &event) { if (event.change==L2NhgChange::WITHDRAWING) builder->unrefNhg(a); };
+    first.action = [&](const L2NhgUpdate &event) {
+        if (event.change == L2NhgChange::WITHDRAWING)
+        {
+            builder->unrefNhg(a);
+        }
+    };
     bool clearFailed=true;
-    second.action=[&](const L2NhgUpdate &event) { if (event.change==L2NhgChange::WITHDRAWING && !clearFailed) builder->unrefNhg(b); };
+    second.action = [&](const L2NhgUpdate &event) {
+        if (event.change == L2NhgChange::WITHDRAWING && !clearFailed)
+        {
+            builder->unrefNhg(b);
+        }
+    };
     builder->deleteProtectionRow("2147483649"); builder->deleteProtectionRow("1073741825"); step(); step();
     EXPECT_TRUE(groups.count(oid)); EXPECT_EQ(gmHops.size(),1u); EXPECT_EQ(nhTunnels.size(),1u);
     EXPECT_EQ(calls["member-remove"],0u); EXPECT_EQ(first.events.size(),2u); EXPECT_EQ(second.events.size(),2u);
@@ -1114,7 +1199,10 @@ TEST_F(L2ProtectionRefTest, ReadyCallbackCanResolveAndPinAnotherUnchangedGroup)
     member("1073741825"); group("2147483650","1073741825"); step();
     ProtectionListener listener(*builder);
     listener.action=[&](const L2NhgUpdate &event) {
-        if (event.change!=L2NhgChange::READY) return;
+        if (event.change!=L2NhgChange::READY)
+        {
+            return;
+        }
         sai_object_id_t oid; EXPECT_TRUE(builder->getNhgOid(2147483650u,oid));
         L2NhgReference held; EXPECT_TRUE(builder->reserveNhg(2147483650u,held));
         EXPECT_TRUE(builder->commitNhgRef(held)); builder->unrefNhg(held);
@@ -1173,30 +1261,54 @@ sai_status_t bridgeSet(sai_object_id_t oid, const sai_attribute_t *attr)
     {
         return SAI_STATUS_INVALID_PARAMETER;
     }
-    if (bridgeFault==stage) return bridgeStatus;
+    if (bridgeFault==stage)
+    {
+        return bridgeStatus;
+    }
     bridgeValues[oid][attr->id]=*attr;
-    if (writeHook) { auto hook=std::move(writeHook); hook(); }
+    if (writeHook)
+    {
+        auto hook = std::move(writeHook);
+        hook();
+    }
     return SAI_STATUS_SUCCESS;
 }
 sai_status_t bridgeGet(sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs)
 {
     ++bridgeReads;
-    if (bridgeFault==(count==2 ? "clear-get" : "get")) return bridgeStatus;
+    if (bridgeFault==(count==2 ? "clear-get" : "get"))
+    {
+        return bridgeStatus;
+    }
     for (uint32_t i=0;i<count;++i)
     {
         auto id=attrs[i].id;
-        if (id==SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE)
+        if (id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE)
+        {
             attrs[i].value.s32=!bridgeValues[oid][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid ?
                 SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE :
                 bridgeValues[oid][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE].value.s32==
                 SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY ? SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY : SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION;
-        else attrs[i]=bridgeValues[oid][id];
+        }
+        else
+        {
+            attrs[i] = bridgeValues[oid][id];
+        }
         attrs[i].id=id;
         if (count == 4 && id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE && bridgeDelayedState >= 0)
+        {
             attrs[i].value.s32 = bridgeDelayedState;
-        if (id==bridgeMismatch) attrs[i].value.u32=42;
+        }
+        if (id==bridgeMismatch)
+        {
+            attrs[i].value.u32=42;
+        }
     }
-    if (readHook) { auto hook=std::move(readHook); hook(); }
+    if (readHook)
+    {
+        auto hook = std::move(readHook);
+        hook();
+    }
     return SAI_STATUS_SUCCESS;
 }
 }
@@ -1246,7 +1358,11 @@ protected:
     void apply(const string &tableName,const string &op,const vector<FieldValueTuple>&fields={})
     {
         Table table(tableName==CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME ? m_config_db.get() : m_app_db.get(),tableName);
-        table.del("PortChannel0"); if (op==SET_COMMAND) table.set("PortChannel0",fields);
+        table.del("PortChannel0");
+        if (op == SET_COMMAND)
+        {
+            table.set("PortChannel0", fields);
+        }
         auto consumer=dynamic_cast<Consumer*>(protection->getConsumerBase(tableName));
         consumer->addToSync(KeyOpFieldsValuesTuple{"PortChannel0",op,fields});
         // A notification drives exactly one attempt, independently of periodic retry.
@@ -1264,7 +1380,10 @@ protected:
     BpProtOrch::Attachment &runtime() { return protection->m_attachments.at("PortChannel0"); }
     string desired()
     {
-        if (!runtime().inputsKnown) return "UNKNOWN";
+        if (!runtime().inputsKnown)
+        {
+            return "UNKNOWN";
+        }
         return runtime().selected == SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY ? "PRIMARY" : "PROTECTION";
     }
     string wtrStatus() { return runtime().wtrRunning ? "WAIT_TO_RESTORE" : "IDLE"; }
@@ -1403,7 +1522,15 @@ TEST_F(BpProtectionAttachmentTest, ClearSetReadAndMismatchKeepPinAndConfigDeleti
 {
     for (const string stage : {"clear","clear-get","bridgeMismatch"})
     {
-        attached(); if(stage=="bridgeMismatch") bridgeMismatch=SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID; else bridgeFault=stage;
+        attached();
+        if (stage == "bridgeMismatch")
+        {
+            bridgeMismatch = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+        }
+        else
+        {
+            bridgeFault = stage;
+        }
         config(DEL_COMMAND); EXPECT_EQ(refs(),1u); EXPECT_EQ(state().at("reconciliation_state"),"INCONSISTENT");
         bridgeFault.clear(); bridgeMismatch=0; retry(); EXPECT_EQ(refs(),0u); EXPECT_TRUE(state().empty());
     }
@@ -1510,7 +1637,10 @@ TEST_F(BpProtectionAttachmentTest, InitialReadbackFromDepartedBridgeCannotCertif
         apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
         Port old; ASSERT_TRUE(gPortsOrch->getPort("PortChannel0", old));
         config(); readHook = [&, old, change] {
-            if (change == 0) gPortsOrch->m_portList.erase(old.m_alias);
+            if (change == 0)
+            {
+                gPortsOrch->m_portList.erase(old.m_alias);
+            }
             else
             {
                 Port replacement = old;
@@ -1529,7 +1659,10 @@ TEST_F(BpProtectionAttachmentTest, CachedObservationRejectsDepartedBridgeIdentit
     const auto observedAt = state().at("last_resync_ts");
     for (unsigned change = 0; change < 2; ++change)
     {
-        if (change == 0) gPortsOrch->m_portList.erase(old.m_alias);
+        if (change == 0)
+        {
+            gPortsOrch->m_portList.erase(old.m_alias);
+        }
         else
         {
             Port replacement = old;
@@ -1568,7 +1701,14 @@ TEST_F(BpProtectionAttachmentTest, TwoBridgePortsKeepWithdrawingGroupUntilBothCo
     auto row=[&](const string &tableName,const string &op,const vector<FieldValueTuple> &fields)
     {
         Table table(tableName==CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME ? m_config_db.get() : m_app_db.get(),tableName);
-        if(op==DEL_COMMAND) table.del("PortChannel1"); else table.set("PortChannel1",fields);
+        if (op == DEL_COMMAND)
+        {
+            table.del("PortChannel1");
+        }
+        else
+        {
+            table.set("PortChannel1", fields);
+        }
         auto consumer=dynamic_cast<Consumer*>(protection->getConsumerBase(tableName));
         consumer->addToSync(KeyOpFieldsValuesTuple{"PortChannel1",op,fields}); protection->doTask(*consumer);
     };
@@ -1623,7 +1763,10 @@ sai_status_t observerBridgeRemove(sai_object_id_t oid)
     ++bridgeRemoves;
     // The attribute is owned by the bridge port; SAI may remove the object
     // even if the preceding best-effort clear did not succeed.
-    if (bridgeFault == "remove") return SAI_STATUS_OBJECT_IN_USE;
+    if (bridgeFault == "remove")
+    {
+        return SAI_STATUS_OBJECT_IN_USE;
+    }
     bridgeValues.erase(oid);
     return SAI_STATUS_SUCCESS;
 }
@@ -1632,14 +1775,23 @@ sai_status_t observerFlush(sai_object_id_t, uint32_t count, const sai_attribute_
     ++bridgeFlushes;
     sai_object_id_t vlan = SAI_NULL_OBJECT_ID;
     for (uint32_t i = 0; i < count; ++i)
-        if (attrs[i].id == SAI_FDB_FLUSH_ATTR_BV_ID) vlan = attrs[i].value.oid;
+        if (attrs[i].id == SAI_FDB_FLUSH_ATTR_BV_ID)
+        {
+            vlan = attrs[i].value.oid;
+        }
     bridgeFlushedVlans.push_back(vlan);
     return observerFlushStatus;
 }
 struct PortListener : Observer
 {
     std::function<void(SubjectType,void *)> action;
-    void update(SubjectType type, void *context) override { if (action) action(type, context); }
+    void update(SubjectType type, void *context) override
+    {
+        if (action)
+        {
+            action(type, context);
+        }
+    }
 };
 struct ObserverVlanRemoveGuard
 {
@@ -1725,10 +1877,15 @@ protected:
             vlan.m_members.insert("PortChannel0");
             gPortsOrch->m_portVlanMember["PortChannel0"][1000] = {0x9000, SAI_VLAN_TAGGING_MODE_TAGGED};
         }
-        if (parent) gPortsOrch->setPort(vlan.m_alias, vlan);
+        if (parent)
+        {
+            gPortsOrch->setPort(vlan.m_alias, vlan);
+        }
         gPortsOrch->m_bridge_port_ref_count["PortChannel0"] = unsigned(member) + unsigned(otherMember);
         if (otherMember)
+        {
             gPortsOrch->m_portVlanMember["PortChannel0"][2000] = {0x9001, SAI_VLAN_TAGGING_MODE_TAGGED};
+        }
         auto consumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_MEMBER_TABLE_NAME));
         EXPECT_NE(consumer, nullptr);
         consumer->addToSync(KeyOpFieldsValuesTuple{"Vlan1000:PortChannel0", DEL_COMMAND, {}});
@@ -2107,13 +2264,19 @@ sai_status_t observerNativeGroupCreate(sai_object_id_t *oid, sai_object_id_t sid
     uint32_t count, const sai_attribute_t *attributes)
 {
     auto status = nativeGroupCreate(oid, sid, count, attributes);
-    if (status == SAI_STATUS_SUCCESS) groups.insert(*oid);
+    if (status == SAI_STATUS_SUCCESS)
+    {
+        groups.insert(*oid);
+    }
     return status;
 }
 sai_status_t observerNativeGroupRemove(sai_object_id_t oid)
 {
     auto status = nativeGroupRemove(oid);
-    if (status == SAI_STATUS_SUCCESS) groups.erase(oid);
+    if (status == SAI_STATUS_SUCCESS)
+    {
+        groups.erase(oid);
+    }
     return status;
 }
 }
@@ -2299,7 +2462,10 @@ TEST_F(BpProtectionObserverTest, ReentrantPreRemoveCannotRetireProtectedBridgeTw
     bool nested = false, nestedResult = true;
     PortListener listener;
     listener.action = [&](SubjectType type, void *) {
-        if (type != SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE || nested) return;
+        if (type != SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE || nested)
+        {
+            return;
+        }
         nested = true;
         Port same = port();
         nestedResult = gPortsOrch->removeBridgePort(same);
@@ -2416,7 +2582,15 @@ TEST_F(BpProtectionFsmTest, DelayedPathPollsAtBackoffWithoutRepeatingEitherAdmin
     for (bool backup : {true, false})
     {
         bridgeDelayedState = backup ? SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY : SAI_BRIDGE_PORT_PROTECTION_STATE_PROTECTION;
-        if (backup) link(false); else { link(true); policy("PRIMARY", false); }
+        if (backup)
+        {
+            link(false);
+        }
+        else
+        {
+            link(true);
+            policy("PRIMARY", false);
+        }
         const auto writes = bridgeWrites.size(); auto reads = bridgeReads;
         for (uint64_t delay : {100u, 200u, 400u})
         {
@@ -2435,8 +2609,14 @@ TEST_F(BpProtectionFsmTest, ReadFirstCorrectsOnlyTheMismatchedWritableAttribute)
     {
         start("AUTO", false); bridgeFault = "get"; link(false); bridgeFault.clear();
         auto &value = bridgeValues[port().m_bridge_port_id][attr];
-        if (attr == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID) value.value.oid = 0;
-        else if (attr == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE) value.value.s32 = SAI_BRIDGE_PORT_PROTECTION_MODE_HARDWARE;
+        if (attr == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID)
+        {
+            value.value.oid = 0;
+        }
+        else if (attr == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_MODE)
+        {
+            value.value.s32 = SAI_BRIDGE_PORT_PROTECTION_MODE_HARDWARE;
+        }
         else value.value.s32 = SAI_BRIDGE_PORT_PROTECTION_ADMIN_MODE_PRIMARY;
         const auto writes = bridgeWrites.size(); const auto reads = bridgeReads;
         tick(100); path("PROTECTION"); EXPECT_EQ(bridgeReads, reads+2);
@@ -2543,7 +2723,14 @@ TEST_F(BpProtectionFsmTest, FailedInterfaceYieldsToIndependentInterfaceTasks)
     gPortsOrch->setPort(other.m_alias, other);
     auto row = [&](const string &table, const string &op, const vector<FieldValueTuple> &fields) {
         Table db(table == CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME ? m_config_db.get() : m_app_db.get(), table);
-        if (op == DEL_COMMAND) db.del(other.m_alias); else db.set(other.m_alias, fields);
+        if (op == DEL_COMMAND)
+        {
+            db.del(other.m_alias);
+        }
+        else
+        {
+            db.set(other.m_alias, fields);
+        }
         auto consumer = dynamic_cast<Consumer *>(protection->getConsumerBase(table));
         consumer->addToSync(KeyOpFieldsValuesTuple{other.m_alias, op, fields}); protection->doTask(*consumer);
     };
@@ -2565,7 +2752,14 @@ TEST_F(BpProtectionFsmTest, StaggeredWtrDeadlinesAreIndependentWhenAnotherPortFl
     gPortsOrch->setPort(other.m_alias, other);
     auto row = [&](const string &table, const string &op, const vector<FieldValueTuple> &fields) {
         Table db(table == CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME ? m_config_db.get() : m_app_db.get(), table);
-        if (op == DEL_COMMAND) db.del(other.m_alias); else db.set(other.m_alias, fields);
+        if (op == DEL_COMMAND)
+        {
+            db.del(other.m_alias);
+        }
+        else
+        {
+            db.set(other.m_alias, fields);
+        }
         auto consumer = dynamic_cast<Consumer *>(protection->getConsumerBase(table));
         consumer->addToSync(KeyOpFieldsValuesTuple{other.m_alias, op, fields});
         protection->doTask(*consumer);
@@ -2802,7 +2996,14 @@ TEST_F(BpProtectionFsmTest, TerminalFailureOnOneInterfaceDoesNotStopIndependentT
     gPortsOrch->setPort(other.m_alias, other);
     auto row = [&](const string &table, const string &op, const vector<FieldValueTuple> &fields) {
         Table db(table == CFG_BRIDGE_PORT_PROTECTION_TABLE_NAME ? m_config_db.get() : m_app_db.get(), table);
-        if (op == DEL_COMMAND) db.del(other.m_alias); else db.set(other.m_alias, fields);
+        if (op == DEL_COMMAND)
+        {
+            db.del(other.m_alias);
+        }
+        else
+        {
+            db.set(other.m_alias, fields);
+        }
         auto consumer = dynamic_cast<Consumer *>(protection->getConsumerBase(table));
         consumer->addToSync(KeyOpFieldsValuesTuple{other.m_alias, op, fields}); protection->doTask(*consumer);
     };
@@ -2834,7 +3035,10 @@ TEST_F(BpProtectionFsmTest, WtrStartsOnUpDespiteRejectedWriteFailedReadOrDelayed
         tick(49); EXPECT_EQ(desired(), "PROTECTION"); EXPECT_EQ(runtime().wtrDeadline, due);
         tick(1); EXPECT_EQ(desired(), "PRIMARY"); EXPECT_EQ(wtrStatus(), "IDLE");
         EXPECT_TRUE(runtime().wtrCompleted); EXPECT_EQ(refs(), 1u);
-        if (fault == "get") { EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT"); }
+        if (fault == "get")
+        {
+            EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+        }
         bridgeFault.clear(); bridgeDelayedState = -1; tick(100); path("PRIMARY");
         config(DEL_COMMAND); apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND); po();
     }
@@ -2988,7 +3192,10 @@ TEST_F(BpProtectionFsmTest, InitialDownAutoRecoveryHonorsRevertiveAndWtrBoundary
             link(true); tick(10000); path("PROTECTION");
             EXPECT_EQ(wtrStatus(), "IDLE");
         }
-        else if (wtr == 0) path("PRIMARY");
+        else if (wtr == 0)
+        {
+            path("PRIMARY");
+        }
         else
         {
             EXPECT_EQ(wtrStatus(), "WAIT_TO_RESTORE");
@@ -3051,21 +3258,48 @@ TEST_F(BpProtectionFsmTest, DownProvisioningWaitsOnlyForMissingObjects)
         step(); step(); ASSERT_TRUE(groups.empty());
         po(SAI_PORT_OPER_STATUS_DOWN, last == "bridge" ? 0 : 0xabc);
         auto writes = bridgeWrites.size();
-        if (last != "config") policy();
-        if (last != "binding") bind();
-        if (last != "member") member("1073741825");
-        if (last != "group") group("2147483649", "1073741825");
+        if (last != "config")
+        {
+            policy();
+        }
+        if (last != "binding")
+        {
+            bind();
+        }
+        if (last != "member")
+        {
+            member("1073741825");
+        }
+        if (last != "group")
+        {
+            group("2147483649", "1073741825");
+        }
         step(); EXPECT_EQ(bridgeWrites.size(), writes);
-        if (last == "config") EXPECT_TRUE(state().empty());
+        if (last == "config")
+        {
+            EXPECT_TRUE(state().empty());
+        }
         else
         {
             EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
             EXPECT_EQ(state().count("protection_state"), 0u);
         }
-        if (last == "config") policy();
-        else if (last == "binding") bind();
-        else if (last == "member") member("1073741825");
-        else if (last == "group") group("2147483649", "1073741825");
+        if (last == "config")
+        {
+            policy();
+        }
+        else if (last == "binding")
+        {
+            bind();
+        }
+        else if (last == "member")
+        {
+            member("1073741825");
+        }
+        else if (last == "group")
+        {
+            group("2147483649", "1073741825");
+        }
         else { po(SAI_PORT_OPER_STATUS_DOWN); addEvent(port()); }
         step(); path("PROTECTION"); EXPECT_EQ(port().m_oper_status, SAI_PORT_OPER_STATUS_DOWN);
         EXPECT_EQ(wtrStatus(), "IDLE");
@@ -3087,7 +3321,10 @@ TEST_F(BpProtectionFsmTest, InitialDownAttachFailuresRetryWithoutPortUp)
         link(false); bridgeFault = failure; start();
         EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
         EXPECT_EQ(refs(), 1u);
-        if (failure == "group" || failure == "get") { EXPECT_EQ(state().count("protection_state"), 0u); }
+        if (failure == "group" || failure == "get")
+        {
+            EXPECT_EQ(state().count("protection_state"), 0u);
+        }
         EXPECT_EQ(desired(), "PROTECTION");
         bridgeFault.clear(); tick(100); path("PROTECTION");
         EXPECT_EQ(port().m_oper_status, SAI_PORT_OPER_STATUS_DOWN);
@@ -3157,7 +3394,12 @@ TEST_F(BpProtectionFsmTest, PrimaryRecoveryHonorsZeroAndMaximumWtr)
     for (const uint32_t wtr : {uint32_t(0), UINT32_MAX})
     {
         start("PRIMARY", false, wtr); link(false); path("PROTECTION"); link(true);
-        if (wtr) { tick(uint64_t(wtr)-1); path("PROTECTION"); tick(1); }
+        if (wtr)
+        {
+            tick(uint64_t(wtr)-1);
+            path("PROTECTION");
+            tick(1);
+        }
         path("PRIMARY"); EXPECT_EQ(wtrStatus(), "IDLE");
         config(DEL_COMMAND);
     }
@@ -3693,18 +3935,29 @@ sai_status_t nativeFaultSet(sai_object_id_t oid, const sai_attribute_t *attr)
 {
     ++nativeWriteCalls;
     if (nativeRejectAdmin && attr->id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_ADMIN_MODE)
+    {
         return nativeFailureStatus;
+    }
     return nativeFsmSet(oid, attr);
 }
 sai_status_t nativeFaultGet(sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs)
 {
     ++nativeReadCalls;
-    if (nativeRejectRead) return nativeFailureStatus;
+    if (nativeRejectRead)
+    {
+        return nativeFailureStatus;
+    }
     auto status = nativeFsmGet(oid, count, attrs);
     if (status == SAI_STATUS_SUCCESS && nativeReportedState >= 0)
+    {
         for (uint32_t i = 0; i < count; ++i)
+        {
             if (attrs[i].id == SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_STATE)
+            {
                 attrs[i].value.s32 = nativeReportedState;
+            }
+        }
+    }
     return status;
 }
 }
@@ -3969,11 +4222,26 @@ TEST_F(L2ProtectionRefTest, PendingRmacWithdrawalAndIdentityChangesKeepLifecycle
         install(); L2NhgReference held; ASSERT_TRUE(builder->reserveNhg(2147483649u,held)); ASSERT_TRUE(builder->commitNhgRef(held));
         const auto hop=nhTunnels.begin()->first, tunnel=*tunnels.begin();
         member("1073741825","10.0.0.2","02:00:00:00:00:22"); fault="rmac-set"; step(); const auto writes=calls["rmac-set"];
-        if (change=="delete") builder->deleteProtectionRow("1073741825");
-        if (change=="missing") member("1073741825","10.0.0.2","");
-        if (change=="l2") member("1073741825","10.0.0.2","","l2");
-        if (change=="vtep") member("1073741825","10.0.0.3","02:00:00:00:00:22");
-        if (change=="source") source->active_=false;
+        if (change=="delete")
+        {
+            builder->deleteProtectionRow("1073741825");
+        }
+        if (change=="missing")
+        {
+            member("1073741825","10.0.0.2","");
+        }
+        if (change=="l2")
+        {
+            member("1073741825","10.0.0.2","","l2");
+        }
+        if (change=="vtep")
+        {
+            member("1073741825","10.0.0.3","02:00:00:00:00:22");
+        }
+        if (change=="source")
+        {
+            source->active_=false;
+        }
         step(); EXPECT_EQ(calls["rmac-set"],writes); EXPECT_TRUE(nhTunnels.count(hop)); EXPECT_TRUE(tunnels.count(tunnel));
         EXPECT_FALSE(builder->hasActiveL2Nhg("2147483649"));
         fault.clear(); source->active_=true; builder->unrefNhg(held);
@@ -4114,7 +4382,10 @@ namespace {
 struct ProtectionFdbListener : Observer {
     vector<FdbFlushUpdate> events;
     void update(SubjectType type, void *context) override {
-        if (type==SUBJECT_TYPE_FDB_FLUSH_CHANGE) events.push_back(*static_cast<FdbFlushUpdate*>(context));
+        if (type==SUBJECT_TYPE_FDB_FLUSH_CHANGE)
+        {
+            events.push_back(*static_cast<FdbFlushUpdate*>(context));
+        }
     }
 };
 vector<map<sai_attr_id_t,sai_object_id_t>> protectionFdbCalls;
@@ -4155,8 +4426,17 @@ protected:
         gFdbOrch->detach(&listener);
         apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND); gBpProtOrch=previousProtection;
         for (const auto &n:neighbors) gNeighOrch->eraseNeighbor(n);
-        for (auto it=gFdbOrch->m_entries.begin();it!=gFdbOrch->m_entries.end();)
-            if (it->first.port_name=="PortChannel0" || it->first.port_name=="PortChannel1") it=gFdbOrch->m_entries.erase(it); else ++it;
+        for (auto it = gFdbOrch->m_entries.begin(); it != gFdbOrch->m_entries.end();)
+        {
+            if (it->first.port_name == "PortChannel0" || it->first.port_name == "PortChannel1")
+            {
+                it = gFdbOrch->m_entries.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
         BpProtectionFsmTest::PreTearDown();
     }
     BpProtectionStatus status() { return protection->fdbProtectionStatus("PortChannel0"); }
@@ -4175,7 +4455,13 @@ protected:
     void expectPreserved() {
         EXPECT_TRUE(protectionFdbCalls.empty()); EXPECT_TRUE(listener.events.empty());
         EXPECT_EQ(testing_db::getProducerSetCount(APP_NEIGH_RESOLVE_TABLE_NAME),0u);
-        for (const auto &entry:gFdbOrch->m_entries) if (entry.first.port_name=="PortChannel0") { EXPECT_FALSE(entry.second.is_flush_pending); }
+        for (const auto &entry : gFdbOrch->m_entries)
+        {
+            if (entry.first.port_name == "PortChannel0")
+            {
+                EXPECT_FALSE(entry.second.is_flush_pending);
+            }
+        }
         for (const auto &n:neighbors) EXPECT_TRUE(gNeighOrch->m_syncdNeighbors.at(n).hw_configured);
     }
     void expectNormal(unsigned calls=1) {
@@ -4374,13 +4660,32 @@ TEST_F(BpProtectionFdbTest, TerminalSaiFailureAndUnavailableBackupCannotLoseFdb)
 TEST_F(BpProtectionFdbTest, BothWithdrawalOrdersFlushOnlyOnConfirmedNoneAndOnlyOnce)
 {
     for (const bool configFirst:{true,false}) {
-        if (configFirst) { start("AUTO",false); down(); }
-        else { po(); start("AUTO",false); down(); }
+        if (configFirst)
+        {
+            start("AUTO", false);
+            down();
+        }
+        else
+        {
+            po();
+            start("AUTO", false);
+            down();
+        }
         expectPreserved();
-        if (configFirst) config(DEL_COMMAND); else apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND);
-        if (configFirst) { EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal(); }
-        else { EXPECT_EQ(status(),BpProtectionStatus::PENDING); expectPreserved(); }
-        if (configFirst) apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND); else config(DEL_COMMAND);
+        if (configFirst)
+        {
+            config(DEL_COMMAND);
+            EXPECT_EQ(status(), BpProtectionStatus::NONE);
+            expectNormal();
+            apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
+        }
+        else
+        {
+            apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
+            EXPECT_EQ(status(), BpProtectionStatus::PENDING);
+            expectPreserved();
+            config(DEL_COMMAND);
+        }
         EXPECT_EQ(status(),BpProtectionStatus::NONE); expectNormal();
         config(DEL_COMMAND); apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND); protection->doTask(); expectNormal();
         protectionFdbCalls.clear(); listener.events.clear(); testing_db::resetOperationCounters();
@@ -4493,7 +4798,13 @@ TEST_F(BpProtectionFdbTest, DirectVlanTeardownAndExplicitFlushAreNotSuppressed)
 TEST_F(BpProtectionFdbTest, FailedNormalFlushRetainsExistingSaiAndNotificationPolicy)
 {
     protectionFdbStatus=SAI_STATUS_FAILURE; down(); expectNormal();
-    for (const auto &entry:gFdbOrch->m_entries) if (entry.first.port_name=="PortChannel0") { EXPECT_FALSE(entry.second.is_flush_pending); }
+    for (const auto &entry : gFdbOrch->m_entries)
+    {
+        if (entry.first.port_name == "PortChannel0")
+        {
+            EXPECT_FALSE(entry.second.is_flush_pending);
+        }
+    }
 }
 TEST_F(BpProtectionFdbTest, PredicateRejectsStaleAttachmentIdentityAndUnreadyGroup)
 {
@@ -4525,7 +4836,13 @@ TEST_F(BpProtectionFdbTest, DeferredFlushUsesFreshPopulatedLagSnapshotAndCurrent
     current.m_members={"Ethernet0","Ethernet4"}; current.m_child_ports={"PortChannel0.1000"};
     current.m_media_type="platform-reported-media";
     gPortsOrch->setPort(current.m_alias,current);
-    for (auto &entry:gFdbOrch->m_entries) if (entry.first.port_name==current.m_alias) entry.second.bridge_port_id=current.m_bridge_port_id;
+    for (auto &entry : gFdbOrch->m_entries)
+    {
+        if (entry.first.port_name == current.m_alias)
+        {
+            entry.second.bridge_port_id = current.m_bridge_port_id;
+        }
+    }
     config(DEL_COMMAND); expectNormal();
     EXPECT_EQ(port().m_members,current.m_members); EXPECT_EQ(port().m_child_ports,current.m_child_ports);
     EXPECT_EQ(port().m_media_type,current.m_media_type);
@@ -4596,7 +4913,10 @@ TEST_F(BpProtectionFsmTest, CleanupFailuresBackOffWithoutReleasingReferences)
     {
         SCOPED_TRACE(stage);
         start("AUTO", false);
-        if (stage == "mismatch") bridgeMismatch = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+        if (stage == "mismatch")
+        {
+            bridgeMismatch = SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID;
+        }
         else bridgeFault = stage;
         config(DEL_COMMAND);
         ASSERT_EQ(refs(), 1u);

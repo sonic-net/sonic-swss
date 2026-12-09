@@ -6389,7 +6389,10 @@ static const std::string kernelSyncKey="Vlan40:02:31:00:00:00:01";
 static std::vector<int32_t> kernelSyncTypeUpdates;
 static sai_status_t kernelSyncSetAttribute(const sai_fdb_entry_t *,const sai_attribute_t *a)
 {
-    if(a->id==SAI_FDB_ENTRY_ATTR_TYPE)kernelSyncTypeUpdates.push_back(a->value.s32);
+    if(a->id==SAI_FDB_ENTRY_ATTR_TYPE)
+    {
+        kernelSyncTypeUpdates.push_back(a->value.s32);
+    }
     return SAI_STATUS_SUCCESS;
 }
 struct ScopedKernelSyncSetCapture {
@@ -6427,13 +6430,30 @@ static void kernelSyncApp(const std::string &op,const std::string &type,
                           const std::string &port=kernelSyncPort,bool includeStage=false)
 {
     std::vector<FieldValueTuple> fields;
-    if(op=="SET") {
+    if (op == "SET")
+    {
         fields={{"ifname",port},{"vni","0"},{"type",type}};
-        if(!owner.empty()) { if(includeStage)fields.emplace_back("l3vni_neigh_sync",owner);
-            if(provenance)fields.emplace_back("kernel_l3vni_sync","true"); }
+        if (!owner.empty())
+        {
+            if (includeStage)
+            {
+                fields.emplace_back("l3vni_neigh_sync", owner);
+            }
+            if (provenance)
+            {
+                fields.emplace_back("kernel_l3vni_sync", "true");
+            }
+        }
     }
     DBConnector app("APPL_DB",0); Table table(&app,APP_VXLAN_FDB_TABLE_NAME);
-    if(op=="SET")table.set(kernelSyncKey,fields);else table.del(kernelSyncKey);
+    if (op == "SET")
+    {
+        table.set(kernelSyncKey, fields);
+    }
+    else
+    {
+        table.del(kernelSyncKey);
+    }
     std::deque<KeyOpFieldsValuesTuple> rows{{kernelSyncKey,op,fields}};
     auto *consumer=dynamic_cast<Consumer *>(gFdbOrch->getExecutor(APP_VXLAN_FDB_TABLE_NAME));
     consumer->addToSync(rows);static_cast<Orch *>(gFdbOrch)->doTask();
@@ -6452,8 +6472,14 @@ TEST_F(VxlanFdbOrchTest, L3PeerPinExplicitLocalHandoffSurvivesLateRemoteDelete)
     EXPECT_EQ(i->second.type,"static");
     bool staticType=false,localPort=false;
     for(uint32_t n=0;n<count;++n) {
-      if(attrs[n].id==SAI_FDB_ENTRY_ATTR_TYPE)staticType=attrs[n].value.s32==SAI_FDB_ENTRY_TYPE_STATIC;
-      if(attrs[n].id==SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID)localPort=attrs[n].value.oid==m_portsOrch->m_portList[kernelSyncPort].m_bridge_port_id;
+      if(attrs[n].id==SAI_FDB_ENTRY_ATTR_TYPE)
+      {
+          staticType=attrs[n].value.s32==SAI_FDB_ENTRY_TYPE_STATIC;
+      }
+      if(attrs[n].id==SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID)
+      {
+          localPort=attrs[n].value.oid==m_portsOrch->m_portList[kernelSyncPort].m_bridge_port_id;
+      }
       EXPECT_NE(attrs[n].id,SAI_FDB_ENTRY_ATTR_ENDPOINT_IP);
     }
     EXPECT_TRUE(staticType);EXPECT_TRUE(localPort);
@@ -6553,7 +6579,10 @@ TEST_F(VxlanFdbOrchTest, L3PeerPinDurableLocalReplayWithoutCacheRetainsLocalOwne
     EXPECT_EQ(i->second.origin,FDB_ORIGIN_LEARN);
     bool dynamicType=false;
     for(uint32_t n=0;n<count;++n)
-      if(attrs[n].id==SAI_FDB_ENTRY_ATTR_TYPE)dynamicType=attrs[n].value.s32==SAI_FDB_ENTRY_TYPE_DYNAMIC;
+      if(attrs[n].id==SAI_FDB_ENTRY_ATTR_TYPE)
+      {
+          dynamicType=attrs[n].value.s32==SAI_FDB_ENTRY_TYPE_DYNAMIC;
+      }
     EXPECT_TRUE(dynamicType);
     std::string value;EXPECT_TRUE(gFdbOrch->m_fdbStateTable.hget(kernelSyncKey,"type",value));
     EXPECT_EQ(value,"dynamic");
@@ -6707,14 +6736,39 @@ TEST_F(VxlanFdbOrchTest, L3PeerPinCannotReclaimAnOwnerReplacedAfterPublication)
         gFdbOrch->m_entries.at(entry) = original;
         gFdbOrch->m_kernelL3PeerOwners[entry] = kernelSyncPort;
         auto &cached = gFdbOrch->m_entries.at(entry);
-        if (scenario == "mclag") cached.origin = FDB_ORIGIN_MCLAG_ADVERTIZED;
-        else if (scenario == "provisioned") cached.origin = FDB_ORIGIN_PROVISIONED;
-        else if (scenario == "remote") cached.dest_type = FdbDest::VTEP;
-        else if (scenario == "different_vni") cached.vni = 42;
-        else if (scenario == "missing_lease") gFdbOrch->m_kernelL3PeerOwners.erase(entry);
-        else if (scenario == "different_lease") gFdbOrch->m_kernelL3PeerOwners[entry] = "PortChannel32";
-        else if (scenario == "hardware_local") cached.origin = FDB_ORIGIN_LEARN;
-        else if (scenario == "local_other_bridge") { cached.origin = FDB_ORIGIN_LEARN; cached.bridge_port_id++; }
+        if (scenario == "mclag")
+        {
+            cached.origin = FDB_ORIGIN_MCLAG_ADVERTIZED;
+        }
+        else if (scenario == "provisioned")
+        {
+            cached.origin = FDB_ORIGIN_PROVISIONED;
+        }
+        else if (scenario == "remote")
+        {
+            cached.dest_type = FdbDest::VTEP;
+        }
+        else if (scenario == "different_vni")
+        {
+            cached.vni = 42;
+        }
+        else if (scenario == "missing_lease")
+        {
+            gFdbOrch->m_kernelL3PeerOwners.erase(entry);
+        }
+        else if (scenario == "different_lease")
+        {
+            gFdbOrch->m_kernelL3PeerOwners[entry] = "PortChannel32";
+        }
+        else if (scenario == "hardware_local")
+        {
+            cached.origin = FDB_ORIGIN_LEARN;
+        }
+        else if (scenario == "local_other_bridge")
+        {
+            cached.origin = FDB_ORIGIN_LEARN;
+            cached.bridge_port_id++;
+        }
         const auto before = cached;
         kernelSyncApp("SET", scenario == "local_other_bridge" ? "dynamic" : "static",
                       scenario == "local_other_bridge" ? "local" : "peer");

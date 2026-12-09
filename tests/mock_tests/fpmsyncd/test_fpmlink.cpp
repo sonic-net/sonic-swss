@@ -22,19 +22,25 @@ public:
     void TearDown() override
     {
         if (m_client >= 0)
+        {
             close(m_client);
+        }
     }
 
     int connectClient()
     {
         m_client = socket(AF_INET, SOCK_STREAM, 0);
         if (m_client < 0)
+        {
             return -1;
+        }
 
         // Bound peer reads so a missing close fails instead of hanging the test.
         timeval timeout{1, 0};
         if (setsockopt(m_client, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)) < 0)
+        {
             return -1;
+        }
 
         sockaddr_in address{};
         address.sin_family = AF_INET;

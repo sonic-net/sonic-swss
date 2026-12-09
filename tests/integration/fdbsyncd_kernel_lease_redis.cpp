@@ -121,7 +121,10 @@ TEST_F(KernelLeaseRedisTest, ConfigSubscriberInvalidatesCachedEligibility)
 
 int main(int argc, char **argv)
 {
-    if (argc != 2) return 2;
+    if (argc != 2)
+    {
+        return 2;
+    }
     SonicDBConfig::initialize(argv[1]);
     testing::InitGoogleTest(&argc, argv);
     return RUN_ALL_TESTS();

@@ -84,7 +84,10 @@ NetlinkMessage bppWireGroup(uint32_t id,
     NetlinkMessage bytes(NLMSG_ALIGN(header.nlmsg_len));
     memcpy(bytes.data(), &header, sizeof(header));
     memcpy(bytes.data() + NLMSG_HDRLEN, &body, sizeof(body));
-    if (!members.empty()) memcpy(bytes.data() + NLMSG_HDRLEN + sizeof(body), members.data(), members.size() * sizeof(l2_nhg_member_msg));
+    if (!members.empty())
+    {
+        memcpy(bytes.data() + NLMSG_HDRLEN + sizeof(body), members.data(), members.size() * sizeof(l2_nhg_member_msg));
+    }
     return bytes;
 }
 }
@@ -810,7 +813,10 @@ public:
     bool getIfName(int index, char *name, size_t size) override
     {
         auto it = names.find(index);
-        if (it == names.end()) return false;
+        if (it == names.end())
+        {
+            return false;
+        }
         snprintf(name, size, "%s", it->second.c_str());
         return true;
     }
@@ -867,7 +873,10 @@ protected:
         const char hex[] = "0123456789abcdef";
         for (auto byte : header->l2ng_esi)
         {
-            if (!value.empty()) value += ':';
+            if (!value.empty())
+            {
+                value += ':';
+            }
             value += hex[byte >> 4]; value += hex[byte & 0xf];
         }
         return value;
@@ -876,9 +885,15 @@ protected:
     {
         Table table(&db, "EVPN_ES_BACKUP_NHG_TABLE");
         std::vector<FieldValueTuple> values;
-        if (!table.get(key, values)) return false;
+        if (!table.get(key, values))
+        {
+            return false;
+        }
         const auto id = swss::fvsGetValue(values, "nexthop_group", true);
-        if (!id) return false;
+        if (!id)
+        {
+            return false;
+        }
         Table objects(&db, APP_L2_NEXTHOP_GROUP_TABLE_NAME);
         std::string identity;
         return objects.hget(*id, "esi", identity) &&
@@ -1019,7 +1034,10 @@ TEST_F(FpmBindingTest, MalformedFramesAndWrongDirectTypeHaveNoWrites)
     {
         auto f = frame(); f.header.nlmsg_len = length;
         sync->onEvpnEsBackupNhgMsg(&f.header, 0);
-        if (length <= 25) sync->onMsgRaw(&f.header);
+        if (length <= 25)
+        {
+            sync->onMsgRaw(&f.header);
+        }
     }
     auto f = frame(); sync->onEvpnEsBackupNhgMsg(&f.header, 1);
     sync->onEvpnEsBackupNhgMsg(&f.header, -1);
@@ -1089,7 +1107,10 @@ TEST_F(FpmBindingTest, ProtectionReplayIsIndependentOfRouteWarmReconciliation)
 TEST_F(FpmBindingTest, ActualProducerFramesThroughFpmLink)
 {
     const char *path = getenv("SONIC_FPM_BINDING_FIXTURES");
-    if (!path) GTEST_SKIP() << "Run tests/integration/run_fpm_binding_roundtrip.py for actual producer fixtures";
+    if (!path)
+    {
+        GTEST_SKIP() << "Run tests/integration/run_fpm_binding_roundtrip.py for actual producer fixtures";
+    }
     std::ifstream input(path, std::ios::binary);
     ASSERT_TRUE(input.good());
     FpmLink link(sync.get(), 0);
@@ -1106,7 +1127,10 @@ TEST_F(FpmBindingTest, ActualProducerFramesThroughFpmLink)
         EXPECT_EQ(fpm->version, FPM_PROTO_VERSION);
         EXPECT_EQ(fpm_msg_len(fpm), sizeof(buffer));
         link.processFpmMessage(fpm); pipeline.flush();
-        if ((group >> 28) == 8) EXPECT_TRUE(entry("PortChannel0", std::to_string(group)));
+        if ((group >> 28) == 8)
+        {
+            EXPECT_TRUE(entry("PortChannel0", std::to_string(group)));
+        }
         else EXPECT_TRUE(absent("PortChannel0"));
     }
     EXPECT_EQ(input.peek(), std::ifstream::traits_type::eof());
@@ -1185,13 +1209,34 @@ TEST_F(FpmBindingTest, MemberValidationAndReplacement)
     for (int fault = 0; fault < 7; ++fault)
     {
         frame = good;
-        if (fault == 0) --frame.h.nlmsg_len;
-        if (fault == 1) ++frame.h.nlmsg_len;
-        if (fault == 2) frame.m.l2nm_type = 2;
-        if (fault == 3) frame.m.l2nm_family = 0;
-        if (fault == 4) memset(frame.m.l2nm_router_mac, 0, 6);
-        if (fault == 5) frame.m.l2nm_router_mac[0] = 1;
-        if (fault == 6) frame.m.l2nm_nh_id = 0;
+        if (fault == 0)
+        {
+            --frame.h.nlmsg_len;
+        }
+        if (fault == 1)
+        {
+            ++frame.h.nlmsg_len;
+        }
+        if (fault == 2)
+        {
+            frame.m.l2nm_type = 2;
+        }
+        if (fault == 3)
+        {
+            frame.m.l2nm_family = 0;
+        }
+        if (fault == 4)
+        {
+            memset(frame.m.l2nm_router_mac, 0, 6);
+        }
+        if (fault == 5)
+        {
+            frame.m.l2nm_router_mac[0] = 1;
+        }
+        if (fault == 6)
+        {
+            frame.m.l2nm_nh_id = 0;
+        }
         sendMember(); ASSERT_TRUE(table.get("1073741831", after)); EXPECT_EQ(after, before);
     }
     frame = good; frame.h.nlmsg_type = RTM_FPM_ADD_EVPN_DF; sync->onL2ProtectionMsg(&frame.h);
@@ -1268,21 +1313,51 @@ TEST_F(FpmBindingTest, GroupValidationOwnershipAndRestartCleanup)
     {
         auto bytes = good; auto *header = bytes.header();
         l2_nhg_group_msg group; memcpy(&group, NLMSG_DATA(header), sizeof(group));
-        if (fault == 0) group.l2ng_count = UINT32_MAX;
-        if (fault == 1) header->nlmsg_len = NLMSG_LENGTH(sizeof(group)-1);
-        if (fault == 2) ++header->nlmsg_len;
-        if (fault == 3) group.l2ng_nhg_id = 0;
+        if (fault == 0)
+        {
+            group.l2ng_count = UINT32_MAX;
+        }
+        if (fault == 1)
+        {
+            header->nlmsg_len = NLMSG_LENGTH(sizeof(group)-1);
+        }
+        if (fault == 2)
+        {
+            ++header->nlmsg_len;
+        }
+        if (fault == 3)
+        {
+            group.l2ng_nhg_id = 0;
+        }
         memcpy(NLMSG_DATA(header), &group, sizeof(group));
         if (fault >= 4)
         {
             l2_nhg_member_msg member; const size_t offset = NLMSG_HDRLEN + sizeof(group) + sizeof(member);
             memcpy(&member, bytes.data()+offset, sizeof(member));
-            if (fault == 4) member.l2nm_nh_id = 0;
-            if (fault == 5) member.l2nm_nh_id = 0x40000007u;
-            if (fault == 6) member.l2nm_type = 2;
-            if (fault == 7) member.l2nm_family = 0;
-            if (fault == 8) memset(member.l2nm_router_mac,0,6);
-            if (fault == 9) member.l2nm_nh_id = 0x50000008u;
+            if (fault == 4)
+            {
+                member.l2nm_nh_id = 0;
+            }
+            if (fault == 5)
+            {
+                member.l2nm_nh_id = 0x40000007u;
+            }
+            if (fault == 6)
+            {
+                member.l2nm_type = 2;
+            }
+            if (fault == 7)
+            {
+                member.l2nm_family = 0;
+            }
+            if (fault == 8)
+            {
+                memset(member.l2nm_router_mac,0,6);
+            }
+            if (fault == 9)
+            {
+                member.l2nm_nh_id = 0x50000008u;
+            }
             memcpy(bytes.data()+offset,&member,sizeof(member));
         }
         testing_db::resetOperationCounters(); sendGroup(bytes);
@@ -1305,7 +1380,10 @@ TEST_F(FpmBindingTest, GroupValidationOwnershipAndRestartCleanup)
 TEST_F(FpmBindingTest, ReferenceGroupSerializerThroughFpmLink)
 {
     const char *path = getenv("SONIC_FPM_L2_FIXTURES");
-    if (!path) GTEST_SKIP() << "Run integration/run_fpm_l2_roundtrip.py for reference wire fixtures";
+    if (!path)
+    {
+        GTEST_SKIP() << "Run integration/run_fpm_l2_roundtrip.py for reference wire fixtures";
+    }
     std::ifstream input(path, std::ios::binary); ASSERT_TRUE(input.good());
     FpmLink link(sync.get(), 0);
     Table table(&db, "L2_NEXTHOP_GROUP_TABLE");
@@ -1799,7 +1877,10 @@ static std::string protectionKeyByField(Table &table, const std::string &field,
     for (const auto &key : keys)
     {
         std::string value;
-        if (table.hget(key, field, value) && value == expected) return key;
+        if (table.hget(key, field, value) && value == expected)
+        {
+            return key;
+        }
     }
     return {};
 }
@@ -1923,7 +2004,10 @@ TEST_P(FpmMemberDiagnosticTest, MalformedGroupLogsBothIdsAndSpecificReason)
     std::vector<l2_nhg_member_msg> members{member};
     if (GetParam() >= 6)
     {
-        if (GetParam() == 7) members[0].l2nm_nh_id++;
+        if (GetParam() == 7)
+        {
+            members[0].l2nm_nh_id++;
+        }
         members.push_back(member);
     }
     auto group = bppWireGroup(0x80000005u, members);

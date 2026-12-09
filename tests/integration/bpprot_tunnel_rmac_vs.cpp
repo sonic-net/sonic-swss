@@ -8,8 +8,14 @@ extern "C" {
 
 static const char *profile(sai_switch_profile_id_t, const char *key)
 {
-    if (!strcmp(key, "SAI_VS_SWITCH_TYPE")) return "SAI_VS_SWITCH_TYPE_BCM56850";
-    if (!strcmp(key, "SAI_VS_HOSTIF_USE_TAP_DEVICE")) return "false";
+    if (!strcmp(key, "SAI_VS_SWITCH_TYPE"))
+    {
+        return "SAI_VS_SWITCH_TYPE_BCM56850";
+    }
+    if (!strcmp(key, "SAI_VS_HOSTIF_USE_TAP_DEVICE"))
+    {
+        return "false";
+    }
     return nullptr;
 }
 static int next(sai_switch_profile_id_t, const char **, const char **) { return -1; }

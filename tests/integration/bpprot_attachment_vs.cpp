@@ -8,8 +8,14 @@ extern "C" {
 
 static const char *profile(sai_switch_profile_id_t, const char *key)
 {
-    if (!strcmp(key, "SAI_VS_SWITCH_TYPE")) return "SAI_VS_SWITCH_TYPE_BCM56850";
-    if (!strcmp(key, "SAI_VS_HOSTIF_USE_TAP_DEVICE")) return "false";
+    if (!strcmp(key, "SAI_VS_SWITCH_TYPE"))
+    {
+        return "SAI_VS_SWITCH_TYPE_BCM56850";
+    }
+    if (!strcmp(key, "SAI_VS_HOSTIF_USE_TAP_DEVICE"))
+    {
+        return "false";
+    }
     return nullptr;
 }
 static int next(sai_switch_profile_id_t, const char **, const char **) { return -1; }
@@ -87,7 +93,10 @@ int main()
         const auto *meta=sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_BRIDGE_PORT,protection[i].id);
         assert(meta && meta->iscreateandset);
         assert(bridge->set_bridge_port_attribute(bpId,&protection[i])==SAI_STATUS_SUCCESS);
-        if (i<2) assert(bridge->get_bridge_port_attribute(bpId,4,initial)==SAI_STATUS_FAILURE);
+        if (i<2)
+        {
+            assert(bridge->get_bridge_port_attribute(bpId,4,initial)==SAI_STATUS_FAILURE);
+        }
     }
     assert(bridge->get_bridge_port_attribute(bpId,4,protection)==SAI_STATUS_SUCCESS);
     assert(protection[0].value.oid==gid1 && protection[1].value.s32==SAI_BRIDGE_PORT_PROTECTION_MODE_SOFTWARE);

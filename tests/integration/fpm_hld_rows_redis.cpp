@@ -32,7 +32,10 @@ void group(RouteSync &sync, RedisPipeline &pipeline, uint32_t id, uint32_t nh = 
     header->nlmsg_type=RTM_FPM_ADD_L2_NEXTHOP_GROUP;
     header->nlmsg_len=NLMSG_LENGTH(sizeof(body)+(nh ? sizeof(entry) : 0));
     memcpy(NLMSG_DATA(header),&body,sizeof(body));
-    if (nh) memcpy(bytes+NLMSG_HDRLEN+sizeof(body),&entry,sizeof(entry));
+    if (nh)
+    {
+        memcpy(bytes+NLMSG_HDRLEN+sizeof(body),&entry,sizeof(entry));
+    }
     sync.onMsgRaw(header); pipeline.flush();
 }
 std::map<std::string,std::string> read(Table &table, const std::string &key)

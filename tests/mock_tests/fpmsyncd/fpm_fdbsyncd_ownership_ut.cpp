@@ -24,7 +24,10 @@ public:
     using RouteSync::RouteSync;
     bool getIfName(int index, char *name, size_t size) override
     {
-        if (index != 40) return false;
+        if (index != 40)
+        {
+            return false;
+        }
         snprintf(name, size, "%s", "PortChannel0");
         return true;
     }
@@ -46,7 +49,10 @@ struct KernelFrame
         auto offset = NLMSG_ALIGN(h->nlmsg_len);
         auto *attr = static_cast<rtattr *>(static_cast<void *>(reinterpret_cast<unsigned char *>(storage.data()) + offset));
         attr->rta_type = type; attr->rta_len = static_cast<uint16_t>(RTA_LENGTH(size));
-        if (size) memcpy(RTA_DATA(attr), value, size);
+        if (size)
+        {
+            memcpy(RTA_DATA(attr), value, size);
+        }
         h->nlmsg_len = offset + RTA_ALIGN(attr->rta_len);
     }
 };
@@ -158,7 +164,9 @@ protected:
                 objects.hget(key, "remote_vtep", address) && address == "10.0.0.3")
                 publishedMember = key;
             if (objects.hget(key, "esi", esi) && esi == "00:00:00:00:00:00:00:00:00:00")
+            {
                 publishedGroup = key;
+            }
         }
         ASSERT_FALSE(publishedMember.empty()); ASSERT_FALSE(publishedGroup.empty());
         std::vector<FieldValueTuple> row;
