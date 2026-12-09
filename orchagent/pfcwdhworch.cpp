@@ -43,16 +43,6 @@ PfcWdHwOrch::PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
 
     SWSS_LOG_NOTICE("Initializing hardware-based PFC watchdog");
 
-    // STATE_DB outlives orchagent, so every row here describes the previous
-    // run's programming. Nothing is programmed yet; a row this run never rewrites
-    // would go on reporting a watchdog that no longer exists.
-    vector<string> stalePorts;
-    m_pfcWdHwStateTable->getKeys(stalePorts);
-    for (const auto &portAlias : stalePorts)
-    {
-        m_pfcWdHwStateTable->del(portAlias);
-    }
-
     // COUNTERS_DB survives a warm restart, and a port whose watchdog config went
     // away meanwhile is never stopped; configured ports are listed again as
     // their watchdog starts.
