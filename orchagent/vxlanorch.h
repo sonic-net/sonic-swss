@@ -223,7 +223,10 @@ public:
     bool hasProtectionTunnelUsers() const
     {
         for (const auto &user : tnl_users_)
-            if (user.second.protection_refcnt) return true;
+            if (user.second.protection_refcnt)
+            {
+                return true;
+            }
         return false;
     }
     bool hasProtectionRmacUsers() const { return !protection_rmac_users_.empty(); }

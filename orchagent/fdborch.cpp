@@ -1219,7 +1219,9 @@ void FdbOrch::doTask(Consumer& consumer)
                     kernelL3Provenance = fvValue(i);
                 }
                 if (fvField(i) == "remote_vtep" || fvField(i) == "nexthop_group")
+                {
                     hasRemoteDestination = true;
+                }
                 if (fvField(i) == "port")
                 {
                     port = fvValue(i);
@@ -1392,7 +1394,9 @@ void FdbOrch::doTask(Consumer& consumer)
                  * kernel/STATE identity. A plain local event cannot mint it. */
                 kernelL3LocalHandoff = local;
                 if (local)
+                {
                     entryOrigin = FDB_ORIGIN_LEARN;
+                }
             }
 
             FdbData fdbData;
@@ -1411,9 +1415,13 @@ void FdbOrch::doTask(Consumer& consumer)
             if (addFdbEntry(entry, port, fdbData, kernelL3LocalHandoff))
             {
                 if (kernelL3Field && type == "static")
+                {
                     m_kernelL3PeerOwners[entry] = port;
+                }
                 else if (origin == FDB_ORIGIN_VXLAN_ADVERTIZED)
+                {
                     m_kernelL3PeerOwners.erase(entry);
+                }
                 if (origin == FDB_ORIGIN_MCLAG_ADVERTIZED)
                 {
                     string key = "Vlan" + to_string(vlan.m_vlan_info.vlan_id) + ":" + entry.mac.to_string();
@@ -1446,7 +1454,9 @@ void FdbOrch::doTask(Consumer& consumer)
             if (removeFdbEntry(entry, origin))
             {
                 if (origin == FDB_ORIGIN_VXLAN_ADVERTIZED)
+                {
                     m_kernelL3PeerOwners.erase(entry);
+                }
                 if (origin == FDB_ORIGIN_MCLAG_ADVERTIZED)
                 {
                     string key = "Vlan" + to_string(vlan.m_vlan_info.vlan_id) + ":" + entry.mac.to_string();
@@ -1672,7 +1682,10 @@ void FdbOrch::handleNotification(NotificationConsumer& consumer, const KeyOpFiel
 void FdbOrch::flushFDBEntries(sai_object_id_t bridge_port_oid,
                               sai_object_id_t vlan_oid, sai_status_t *flushStatus)
 {
-    if (flushStatus) *flushStatus = SAI_STATUS_INVALID_PARAMETER;
+    if (flushStatus)
+    {
+        *flushStatus = SAI_STATUS_INVALID_PARAMETER;
+    }
     vector<sai_attribute_t>    attrs;
     sai_attribute_t            attr;
     sai_status_t               rv = SAI_STATUS_SUCCESS;
@@ -1714,7 +1727,10 @@ void FdbOrch::flushFDBEntries(sai_object_id_t bridge_port_oid,
     SWSS_LOG_INFO("Flushing FDB bridge_port_oid: 0x%" PRIx64 ", and bvid_oid:0x%" PRIx64 ".", bridge_port_oid, vlan_oid);
 
     rv = sai_fdb_api->flush_fdb_entries(gSwitchId, (uint32_t)attrs.size(), attrs.data());
-    if (flushStatus) *flushStatus = rv;
+    if (flushStatus)
+    {
+        *flushStatus = rv;
+    }
     if (SAI_STATUS_SUCCESS != rv)
     {
         SWSS_LOG_ERROR("Flushing FDB failed. rv:%d", rv);
@@ -1962,7 +1978,10 @@ void FdbOrch::updatePortOperState(const PortOperStateUpdate& update)
             return;
         }
 
-        if (gBpProtOrch) gBpProtOrch->onFdbFlushDispatch(p.m_alias);
+        if (gBpProtOrch)
+        {
+            gBpProtOrch->onFdbFlushDispatch(p.m_alias);
+        }
 
         if (p.m_bridge_port_id != SAI_NULL_OBJECT_ID)
         {
@@ -1992,8 +2011,14 @@ void FdbOrch::updatePortOperState(const PortOperStateUpdate& update)
 void FdbOrch::flushProtectedPortOnWithdraw(const std::string &ifname)
 {
     PortOperStateUpdate update;
-    if (!m_portsOrch->getPort(ifname, update.port)) return;
-    if (update.port.m_oper_status != SAI_PORT_OPER_STATUS_DOWN) return;
+    if (!m_portsOrch->getPort(ifname, update.port))
+    {
+        return;
+    }
+    if (update.port.m_oper_status != SAI_PORT_OPER_STATUS_DOWN)
+    {
+        return;
+    }
     // Use current oper/bridge identity and recheck MLAG/protection at dispatch.
     // Preserve the existing normal-flush SAI and observer behavior.
     update.operStatus = SAI_PORT_OPER_STATUS_DOWN;

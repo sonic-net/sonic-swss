@@ -28,7 +28,10 @@ const string protectionTypeField = "type";
 
 bool hasProtectionGroupIdentity(const string &key, const map<string, string> &fields)
 {
-    if (!fields.count("esi")) return false;
+    if (!fields.count("esi"))
+    {
+        return false;
+    }
     try
     {
         size_t length = 0;
@@ -910,7 +913,9 @@ void L2NhgOrch::doL2NhgTask(Consumer &consumer)
         else if (op == DEL_COMMAND)
         {
             if (m_protectionMembers.count(key) || m_protectionGroups.count(key))
+            {
                 status = deleteProtectionRow(key);
+            }
             else status = deleteL2Nhg(key, consumer);
         }
         else
@@ -970,7 +975,10 @@ unsigned long L2NhgOrch::getL2NhgCount()
         }
     }
     for (const auto &group : m_protectionGroups)
-        if (group.second.oid != SAI_NULL_OBJECT_ID) ++count;
+        if (group.second.oid != SAI_NULL_OBJECT_ID)
+        {
+            ++count;
+        }
     return count;
 }
 
@@ -983,7 +991,10 @@ unsigned long L2NhgOrch::getL2NhVtepRefCount(const std::string &nhg_id)
 bool L2NhgOrch::hasActiveL2Nhg(const std::string &nhg_id)
 {
     auto typed = m_protectionGroups.find(nhg_id);
-    if (typed != m_protectionGroups.end()) return typed->second.ready && !typed->second.deleted;
+    if (typed != m_protectionGroups.end())
+    {
+        return typed->second.ready && !typed->second.deleted;
+    }
     return (m_nhg_nh.find(nhg_id) != m_nhg_nh.end() && m_nhg_nh[nhg_id].is_active);
 }
 

@@ -456,8 +456,14 @@ remove_tunnel(sai_object_id_t tunnel_id)
         if (status != SAI_STATUS_SUCCESS)
         {
             task_process_status handle_status = handleSaiRemoveStatus(SAI_API_TUNNEL, status);
-            if (handle_status != task_success) SWSS_LOG_ERROR("Can't remove a tunnel object");
-            if (status != SAI_STATUS_ITEM_NOT_FOUND) return false;
+            if (handle_status != task_success)
+            {
+                SWSS_LOG_ERROR("Can't remove a tunnel object");
+            }
+            if (status != SAI_STATUS_ITEM_NOT_FOUND)
+            {
+                return false;
+            }
         }
     }
     else
@@ -908,7 +914,9 @@ bool VxlanTunnel::setProtectionRmac(uint32_t owner, const MacAddress &mac)
         return false;
     const auto *bytes = mac.getMac();
     if (!mac || (bytes[0] & 1))
+    {
         return false;
+    }
     for (const auto &user : protection_rmac_users_)
     {
         if (user.first != owner && user.second != mac)
@@ -942,7 +950,10 @@ bool VxlanTunnel::updateProtectionRmac(const std::set<uint32_t> &owners, const M
         src_creation_ != TNL_CREATION_SRC_EVPN || dst_ip_.isZero() ||
         !mac || (mac.getMac()[0] & 1)) return false;
     for (const auto owner : owners)
-        if (!protection_rmac_users_.count(owner)) return false;
+        if (!protection_rmac_users_.count(owner))
+        {
+            return false;
+        }
     if (protection_rmac_users_.begin()->second != mac)
     {
         sai_attribute_t attr{};
@@ -965,16 +976,25 @@ bool VxlanTunnel::updateProtectionRmac(const std::set<uint32_t> &owners, const M
 bool VxlanTunnel::releaseProtectionRmac(uint32_t owner)
 {
     auto user = protection_rmac_users_.find(owner);
-    if (user == protection_rmac_users_.end()) return true;
+    if (user == protection_rmac_users_.end())
+    {
+        return true;
+    }
     if (protection_rmac_users_.size() == 1)
     {
         sai_attribute_t attr{};
         attr.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC;
         auto status = sai_switch_api->get_switch_attribute(gSwitchId, 1, &attr);
-        if (status != SAI_STATUS_SUCCESS) return false;
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            return false;
+        }
         attr.id = SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC;
         status = sai_tunnel_api->set_tunnel_attribute(ids_.tunnel_id, &attr);
-        if (status != SAI_STATUS_SUCCESS) return false;
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            return false;
+        }
     }
     protection_rmac_users_.erase(user);
     return true;
@@ -983,7 +1003,10 @@ bool VxlanTunnel::releaseProtectionRmac(uint32_t owner)
 bool VxlanTunnel::deleteTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src, 
                                                                   bool with_term)
 {
-    if (!protection_rmac_users_.empty()) return false;
+    if (!protection_rmac_users_.empty())
+    {
+        return false;
+    }
     bool success = true;
     try
     {
@@ -1120,7 +1143,10 @@ void VxlanTunnel::deletePendingSIPTunnel()
         auto name = tunnel_orch->getTunnelPortName(getSrcIP().to_string(), true);
         if (gPortsOrch->getPort(name, port))
         {
-            if (!gPortsOrch->removeBridgePort(port)) return;
+            if (!gPortsOrch->removeBridgePort(port))
+            {
+                return;
+            }
             gPortsOrch->removeTunnel(port);
         }
     }
@@ -1347,7 +1373,10 @@ bool VxlanTunnel::createDynamicDIPTunnel(const std::string dip, tunnel_user_t us
         tunnel_orch->getTunnelNameFromDIP(dip, tunnel_name);
         // The global DIP name may still belong to another source VTEP.
         // Its existing users must complete withdrawal before we can reuse it.
-        if (tunnel_orch->isTunnelExists(tunnel_name)) return false;
+        if (tunnel_orch->isTunnelExists(tunnel_name))
+        {
+            return false;
+        }
         auto dipaddr = IpAddress(dip);
         dip_tunnel = (new VxlanTunnel(tunnel_name, src_ip_, dipaddr, TNL_CREATION_SRC_EVPN));
         tunnel_orch->addTunnel(tunnel_name,dip_tunnel);
@@ -1417,7 +1446,9 @@ bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t us
             SWSS_LOG_NOTICE("DIP = %s Not deleting tunnel from HW as tunnelPort is not yet deleted. fdbcount = %d",
                            dip.c_str(),tunnelPort.m_fdb_count);
             if (cleanupMode == DipCleanupMode::DeferHardwareCleanup)
+            {
                 tunnel_orch->deferDIPTunnelCleanup(tunnel_name_, dip);
+            }
             return true;
         }
  
@@ -1564,22 +1595,36 @@ void VxlanTunnelOrch::doTask(SelectableTimer &timer)
     for (const auto &key : pending)
     {
         m_pendingDIPCleanup.erase(key);
-        if (!isTunnelExists(key.first)) continue;
+        if (!isTunnelExists(key.first))
+        {
+            continue;
+        }
         auto source = getVxlanTunnel(key.first);
         // A new owner supersedes deferred deletion. Its later withdrawal
         // will perform cleanup; never decrement its reference on this retry.
-        if (source->getRemoteEndPointRefCnt(key.second) != 0) continue;
+        if (source->getRemoteEndPointRefCnt(key.second) != 0)
+        {
+            continue;
+        }
         source->cleanupDynamicDIPTunnel(key.second);
-        if (!isTunnelExists(key.first)) continue;
+        if (!isTunnelExists(key.first))
+        {
+            continue;
+        }
         source = getVxlanTunnel(key.first);
         if (source->getRemoteEndPointRefCnt(key.second) == 0)
+        {
             m_pendingDIPCleanup.insert(key);
+        }
         source->deletePendingSIPTunnel();
     }
 
     if (!m_isTunnelCounterMapGenerated)
     {
-        if (m_pendingDIPCleanup.empty()) m_FlexCounterUpdTimer->stop();
+        if (m_pendingDIPCleanup.empty())
+        {
+            m_FlexCounterUpdTimer->stop();
+        }
         return;
     }
 
@@ -1615,7 +1660,10 @@ void VxlanTunnelOrch::doTask(SelectableTimer &timer)
 void VxlanTunnelOrch::deferDIPTunnelCleanup(const string &source, const string &dip)
 {
     // Do not postpone an outstanding cleanup on every new withdrawal.
-    if (m_pendingDIPCleanup.empty()) m_FlexCounterUpdTimer->start();
+    if (m_pendingDIPCleanup.empty())
+    {
+        m_FlexCounterUpdTimer->start();
+    }
     m_pendingDIPCleanup.emplace(source, dip);
 }
 void VxlanTunnelOrch::addTunnelToFlexCounter(sai_object_id_t oid, const string &name)
