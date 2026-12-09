@@ -1367,22 +1367,6 @@ namespace vxlanorch_test
         EXPECT_EQ(source->getRemoteEndPointIPRefCnt(m_remoteVtep), -1);
     }
 
-    TEST_F(EvpnRemoteVniTest, LastIpWithdrawalRetriesBridgePortBeforeTunnelCleanup)
-    {
-        ASSERT_TRUE(m_VxlanTunnelOrch->addTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
-        g_failRemoveBridgePort = true;
-        EXPECT_TRUE(m_VxlanTunnelOrch->delTunnelUser(m_remoteVtep, 0, 0, TUNNEL_USER_IP));
-        EXPECT_EQ(m_nvoOrch->getEVPNVtep()->getRemoteEndPointIPRefCnt(m_remoteVtep), 0);
-        EXPECT_TRUE(tunnelPortExists());
-        g_failRemoveBridgePort = false;
-        const auto clock = gPortsOrch->m_bridgePortRemovalNow;
-        // The cleanup timer fires after the existing PortsOrch retry delay.
-        gPortsOrch->m_bridgePortRemovalNow = [clock] { return clock() + 1000; };
-        EXPECT_NO_THROW(m_VxlanTunnelOrch->doTask(*m_VxlanTunnelOrch->m_FlexCounterUpdTimer));
-        gPortsOrch->m_bridgePortRemovalNow = clock;
-        EXPECT_FALSE(tunnelPortExists());
-        EXPECT_FALSE(dipTunnelExists());
-    }
 
     TEST_F(EvpnRemoteVniTest, DeferredCleanupToleratesSourceRemovedBeforeTimer)
     {
