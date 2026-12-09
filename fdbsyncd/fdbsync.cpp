@@ -135,7 +135,9 @@ FdbSync::FdbSync(RedisPipeline *pipelineAppDB, DBConnector *stateDb, DBConnector
     {
         vector<FieldValueTuple> fields;
         if (m_cfgVxlanMapRead.get(key, fields))
+        {
             processCfgVxlanMapEntry({key, SET_COMMAND, fields});
+        }
     }
     string subtype;
     Table deviceMetadata(config_db, CFG_DEVICE_METADATA_TABLE_NAME);
@@ -231,7 +233,9 @@ void FdbSync::setMacSyncMode(const string& mode)
 void FdbSync::applyPendingMacSyncMode()
 {
     if (!m_AppRestartAssist || !m_AppRestartAssist->isWarmStartInProgress())
+    {
         m_kernelL3WarmBaseline.clear();
+    }
     if (!m_macSyncModePending)
     {
         return;
@@ -894,12 +898,20 @@ void FdbSync::processStateFdbEntry(
         if (pin->second.stage == KernelL3Stage::Peer &&
             (!currentLocal || currentPort == pin->second.port))
         {
-            if (info.op_type == FDB_OPER_ADD) macUpdateCache(&info);
-            else m_fdb_mac.erase(pinKey);
+            if (info.op_type == FDB_OPER_ADD)
+            {
+                macUpdateCache(&info);
+            }
+            else
+            {
+                m_fdb_mac.erase(pinKey);
+            }
             return;
         }
         if (currentLocal && currentPort != pin->second.port)
+        {
             releaseKernelL3Pin(pinKey); // Genuine hardware-local move wins.
+        }
     }
 
     bool exists = remote ?
@@ -1684,7 +1696,10 @@ void FdbSync::macDelVxlan(string key)
 {
     // A remote/VXLAN DEL is not withdrawal of a local pure-L3 peer lease.
     // That path validates its original ifindex/master before releasing it.
-    if (m_kernelL3Pins.count(key)) return;
+    if (m_kernelL3Pins.count(key))
+    {
+        return;
+    }
     if (m_mac.find(key) != m_mac.end())
     {
         if (m_mac[key].nhtype == FdbDest::VTEP)
@@ -1726,13 +1741,21 @@ void FdbSync::processCfgVxlanMapEntry(const KeyOpFieldsValuesTuple &entry)
     {
         auto count = m_l2VniVlans.find(old->second);
         if (count != m_l2VniVlans.end() && --count->second == 0)
+        {
             m_l2VniVlans.erase(count);
+        }
         m_l2VniMaps.erase(old);
     }
-    if (kfvOp(entry) != SET_COMMAND) return;
+    if (kfvOp(entry) != SET_COMMAND)
+    {
+        return;
+    }
     for (const auto &field : kfvFieldsValues(entry))
     {
-        if (fvField(field) != "vlan" || fvValue(field).empty()) continue;
+        if (fvField(field) != "vlan" || fvValue(field).empty())
+        {
+            continue;
+        }
         const auto &vlan = fvValue(field);
         m_l2VniMaps[key] = vlan;
         ++m_l2VniVlans[vlan];
@@ -1742,7 +1765,9 @@ void FdbSync::processCfgVxlanMapEntry(const KeyOpFieldsValuesTuple &entry)
             const string pinKey = pin->first;
             ++pin;
             if (pinKey.compare(0, vlan.size() + 1, vlan + ":") == 0)
+            {
                 releaseKernelL3Pin(pinKey);
+            }
         }
         break;
     }
@@ -1762,7 +1787,10 @@ bool FdbSync::validKernelL3Port(int ifindex, int master, const string &vlan)
         (port->second.kind != "team" && port->second.kind != "bond") ||
         port->second.master != master || bridge->second.kind != "bridge")
         return false;
-    if (m_l2VniVlans.count(vlan)) return false;
+    if (m_l2VniVlans.count(vlan))
+    {
+        return false;
+    }
     vector<FieldValueTuple> fields;
     return m_cfgPortChannelRead.get(port->second.name, fields) &&
         m_cfgVlanRead.get(vlan, fields) &&
@@ -1803,7 +1831,9 @@ void FdbSync::publishKernelL3Pin(const string &key, const KernelL3Pin &pin)
     if (m_AppRestartAssist && m_AppRestartAssist->isWarmStartInProgress())
     {
         if (!m_kernelL3WarmBaseline.count(key))
+        {
             m_fdbTableRead.get(key, m_kernelL3WarmBaseline[key]);
+        }
         m_AppRestartAssist->insertToMap(APP_VXLAN_FDB_TABLE_NAME, key, fields, false);
     }
     else
@@ -1813,7 +1843,10 @@ void FdbSync::publishKernelL3Pin(const string &key, const KernelL3Pin &pin)
 void FdbSync::releaseKernelL3Pin(const string &key)
 {
     auto pin = m_kernelL3Pins.find(key);
-    if (pin == m_kernelL3Pins.end()) return;
+    if (pin == m_kernelL3Pins.end())
+    {
+        return;
+    }
     if (!m_fpmMacSync)
     {
         m_appPipeline->flush();
@@ -1843,12 +1876,16 @@ void FdbSync::releaseKernelL3Pin(const string &key)
                 unchanged = before == now;
             }
             if (owned || unchanged || !exists)
+            {
                 // Also cancel our queued SET, even when it is not in APP yet.
                 m_AppRestartAssist->insertToMap(APP_VXLAN_FDB_TABLE_NAME, key, {}, true);
+            }
             else
+            {
                 // Do not let our earlier queued SET resurrect over a replacement.
                 // Preserve exactly the replacement already present in APP.
                 m_AppRestartAssist->insertToMap(APP_VXLAN_FDB_TABLE_NAME, key, current, false);
+            }
         }
         else
         {
@@ -1862,7 +1899,9 @@ void FdbSync::releaseKernelL3Pin(const string &key)
             {
                 m_fdbTable.del(key);
                 if (!owned && exists && !restoreKernelL3Owner(key, pin->second))
+                {
                     m_fdbTable.set(key, current);
+                }
             }
         }
     }
@@ -1879,7 +1918,10 @@ bool FdbSync::handleKernelL3Pin(struct nlmsghdr *h, struct rtattr **tb)
     const auto *nm = static_cast<const struct ndmsg *>(NLMSG_DATA(h));
     // The VXLAN cache is populated only by actual VXLAN link messages.
     // Its Zebra routes (including DELs) must retain the existing dispatch.
-    if (m_intf_info.count(nm->ndm_ifindex)) return false;
+    if (m_intf_info.count(nm->ndm_ifindex))
+    {
+        return false;
+    }
     if (nm->ndm_family != AF_BRIDGE ||
         !tb[NDA_LLADDR] || RTA_PAYLOAD(tb[NDA_LLADDR]) != 6 ||
         !tb[NDA_VLAN] || RTA_PAYLOAD(tb[NDA_VLAN]) != 2 ||
@@ -1887,16 +1929,25 @@ bool FdbSync::handleKernelL3Pin(struct nlmsghdr *h, struct rtattr **tb)
         *static_cast<const uint8_t *>(RTA_DATA(tb[NDA_PROTOCOL])) != RTPROT_ZEBRA)
         return false;
     const auto *mac = static_cast<const uint8_t *>(RTA_DATA(tb[NDA_LLADDR]));
-    if ((mac[0] & 1) || !(mac[0]|mac[1]|mac[2]|mac[3]|mac[4]|mac[5])) return false;
+    if ((mac[0] & 1) || !(mac[0]|mac[1]|mac[2]|mac[3]|mac[4]|mac[5]))
+    {
+        return false;
+    }
     uint16_t vid;
     memcpy(&vid, RTA_DATA(tb[NDA_VLAN]), sizeof(vid));
-    if (!vid || vid > 4094) return false;
+    if (!vid || vid > 4094)
+    {
+        return false;
+    }
     string vlan = "Vlan" + to_string(vid), key = vlan + ":" + MacAddress(mac).to_string();
     auto owner = m_kernelL3Pins.find(key);
     int master = 0;
     if (tb[NDA_MASTER])
     {
-        if (RTA_PAYLOAD(tb[NDA_MASTER]) != 4) return true;
+        if (RTA_PAYLOAD(tb[NDA_MASTER]) != 4)
+        {
+            return true;
+        }
         memcpy(&master, RTA_DATA(tb[NDA_MASTER]), sizeof(master));
     }
     if (h->nlmsg_type == RTM_DELNEIGH)
@@ -1911,7 +1962,10 @@ bool FdbSync::handleKernelL3Pin(struct nlmsghdr *h, struct rtattr **tb)
         tb[NDA_DST] || tb[NDA_NH_ID] || m_mclag_remote_fdb_mac.count(key))
         return true;
     vector<FieldValueTuple> mclag;
-    if (m_mclagStateRead.get(key, mclag) || m_fpmMacSync) return true;
+    if (m_mclagStateRead.get(key, mclag) || m_fpmMacSync)
+    {
+        return true;
+    }
     // FRR's pure-L3 peer-sync MAC is a Zebra NOARP pin on the local bond.
     // When local learning replaces the remote neighbor, FRR unpins that MAC
     // with a plain dynamic ADD. Keep the same producer lease across this
@@ -1920,7 +1974,10 @@ bool FdbSync::handleKernelL3Pin(struct nlmsghdr *h, struct rtattr **tb)
                     (nm->ndm_state & NUD_NOARP) ? KernelL3Stage::Peer : KernelL3Stage::Local};
     if (pin.stage == KernelL3Stage::Peer)
     {
-        if (nm->ndm_state & (NUD_PERMANENT | NUD_INCOMPLETE | NUD_FAILED)) return true;
+        if (nm->ndm_state & (NUD_PERMANENT | NUD_INCOMPLETE | NUD_FAILED))
+        {
+            return true;
+        }
         string statePort, stateType;
         if (m_fdbStateTableRead.hget(key, "port", statePort) &&
             m_fdbStateTableRead.hget(key, "type", stateType) && stateType == "dynamic")
@@ -1931,16 +1988,27 @@ bool FdbSync::handleKernelL3Pin(struct nlmsghdr *h, struct rtattr **tb)
     }
     else
     {
-        if (nm->ndm_state & (NUD_PERMANENT | NUD_INCOMPLETE | NUD_FAILED)) return true;
+        if (nm->ndm_state & (NUD_PERMANENT | NUD_INCOMPLETE | NUD_FAILED))
+        {
+            return true;
+        }
         if (owner != m_kernelL3Pins.end())
         {
             if (owner->second.ifindex != pin.ifindex || owner->second.master != pin.master)
+            {
                 return true;
+            }
         }
-        else if (!restoreKernelL3Owner(key, pin)) return true;
+        else if (!restoreKernelL3Owner(key, pin))
+        {
+            return true;
+        }
     }
     m_kernelL3Pins[key] = pin;
-    if (!m_fpmMacSync) publishKernelL3Pin(key, pin);
+    if (!m_fpmMacSync)
+    {
+        publishKernelL3Pin(key, pin);
+    }
     return true;
 }
 
@@ -1982,7 +2050,9 @@ void FdbSync::onMsgNbr(int nlmsg_type, struct nl_object *obj, struct nlmsghdr *h
     }
 
     if (handleKernelL3Pin(h, tb))
+    {
         return;
+    }
 
     int state = rtnl_neigh_get_state(neigh);
     if ((nlmsg_type == RTM_DELNEIGH) || (state == NUD_INCOMPLETE) ||
@@ -2192,14 +2262,22 @@ void FdbSync::onMsgLink(int nlmsg_type, struct nl_object *obj)
     {
         KernelL3Link current = previous == m_kernelL3Links.end() ?
             KernelL3Link{"", "", 0} : previous->second;
-        if (ifname) current.name = ifname;
-        if (kind) current.kind = kind;
+        if (ifname)
+        {
+            current.name = ifname;
+        }
+        if (kind)
+        {
+            current.kind = kind;
+        }
         // get_master()==0 alone cannot distinguish an omitted attribute from
         // an explicit detach. The public libnl attribute list preserves that.
         char attributes[1024] = {};
         const string present = "," + string(nl_object_attr_list(obj, attributes, sizeof(attributes))) + ",";
         if (present.find(",master,") != string::npos)
+        {
             current.master = rtnl_link_get_master(link);
+        }
         if (previous != m_kernelL3Links.end() &&
             (previous->second.name != current.name || previous->second.kind != current.kind ||
              previous->second.master != current.master))
