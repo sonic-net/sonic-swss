@@ -40,20 +40,40 @@ bool protectionMemberFields(const l2_nhg_member_msg &msg, vector<FieldValueTuple
     // Dedicated protection IDs stay disjoint from kernel L2 objects. A valid
     // L2 protection Member is accepted but remains inert in L2NhgOrch.
     auto reject = [&](const char *why) { reason = why; return false; };
-    if (!protectionIdType(msg.l2nm_nh_id, FPM_NHG_TYPE_L3_BPP_NH)) return reject("invalid Member ID type");
+    if (!protectionIdType(msg.l2nm_nh_id, FPM_NHG_TYPE_L3_BPP_NH))
+    {
+        return reject("invalid Member ID type");
+    }
     if (msg.l2nm_type != L2_NHG_MEMBER_TYPE_L2 && msg.l2nm_type != L2_NHG_MEMBER_TYPE_L3)
+    {
         return reject("unsupported Member type");
-    if (msg.l2nm_family != AF_INET && msg.l2nm_family != AF_INET6) return reject("unsupported address family");
+    }
+    if (msg.l2nm_family != AF_INET && msg.l2nm_family != AF_INET6)
+    {
+        return reject("unsupported address family");
+    }
     const auto *vtep = reinterpret_cast<const uint8_t *>(&msg.l2nm_remote_vtep);
     const auto addressSize = msg.l2nm_family == AF_INET ? sizeof(in_addr) : sizeof(in6_addr);
-    if (all_of(vtep, vtep + addressSize, [](uint8_t byte) { return byte == 0; })) return reject("unspecified VTEP");
+    if (all_of(vtep, vtep + addressSize, [](uint8_t byte) { return byte == 0; }))
+    {
+        return reject("unspecified VTEP");
+    }
     const bool missingMac = all_of(begin(msg.l2nm_router_mac), end(msg.l2nm_router_mac),
                                   [](uint8_t b) { return b == 0; });
     const bool routed = msg.l2nm_type == L2_NHG_MEMBER_TYPE_L3;
-    if (routed && missingMac) return reject("missing L3 router MAC");
-    if (routed && (msg.l2nm_router_mac[0] & 1)) return reject("multicast L3 router MAC");
+    if (routed && missingMac)
+    {
+        return reject("missing L3 router MAC");
+    }
+    if (routed && (msg.l2nm_router_mac[0] & 1))
+    {
+        return reject("multicast L3 router MAC");
+    }
     char address[INET6_ADDRSTRLEN];
-    if (!inet_ntop(msg.l2nm_family, &msg.l2nm_remote_vtep, address, sizeof(address))) return reject("invalid VTEP encoding");
+    if (!inet_ntop(msg.l2nm_family, &msg.l2nm_remote_vtep, address, sizeof(address)))
+    {
+        return reject("invalid VTEP encoding");
+    }
     // Deferred L2 rows have no routed MAC requirement.
     fields = {{"remote_vtep", address}, {"type", routed ? "l3" : "l2"},
               {"router_mac", routed ? MacAddress(msg.l2nm_router_mac).to_string() : ""},
@@ -2599,7 +2619,10 @@ void RouteSync::onEvpnEsBackupNhgMsg(struct nlmsghdr *h, int len)
     }
     else
     {
-        if (!deleting) m_fpmProtection->rejectReplay();
+        if (!deleting)
+        {
+            m_fpmProtection->rejectReplay();
+        }
         SWSS_LOG_WARN("Rejecting unresolved FPM backup binding ifindex=%d type=%u; replay required",
                       binding.ebnm_ifindex, h->nlmsg_type);
         return;
@@ -2636,7 +2659,10 @@ void RouteSync::onEvpnEsBackupNhgMsg(struct nlmsghdr *h, int len)
     {
         m_evpnBackupNhgInterfaces.erase(owner->second);
     }
-    if (!m_fpmProtection->binding(key, binding.ebnm_backup_nhg_id, false)) return;
+    if (!m_fpmProtection->binding(key, binding.ebnm_backup_nhg_id, false))
+    {
+        return;
+    }
     m_evpnBackupNhgInterfaces[binding.ebnm_ifindex] = key;
     m_evpnBackupNhgIndexes[key] = binding.ebnm_ifindex;
     SWSS_LOG_NOTICE("FPM backup binding SET interface=%s nhg=%u", key.c_str(),
@@ -2736,7 +2762,10 @@ void RouteSync::onL2ProtectionMsg(struct nlmsghdr *h)
     string esi;
     for (size_t i = 0; i < sizeof(header.l2ng_esi); ++i)
     {
-        if (i) esi += ':';
+        if (i)
+        {
+            esi += ':';
+        }
         esi += hex[header.l2ng_esi[i] >> 4];
         esi += hex[header.l2ng_esi[i] & 0xf];
     }

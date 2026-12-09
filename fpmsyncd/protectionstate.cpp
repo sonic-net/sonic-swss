@@ -24,18 +24,26 @@ const char *bindingTable = APP_BP_PROTECTION_BINDING_TABLE_NAME;
 string field(const Fields &fields, const string &name)
 {
     for (const auto &item : fields)
-        if (fvField(item) == name) return fvValue(item);
+        if (fvField(item) == name)
+        {
+            return fvValue(item);
+        }
     return {};
 }
 
 bool number(const string &text, uint32_t &value)
 {
     if (text.empty() || any_of(text.begin(), text.end(), [](char c) { return c < '0' || c > '9'; }))
+    {
         return false;
+    }
     try
     {
         const auto parsed = stoull(text);
-        if (parsed > numeric_limits<uint32_t>::max()) return false;
+        if (parsed > numeric_limits<uint32_t>::max())
+        {
+            return false;
+        }
         value = static_cast<uint32_t>(parsed);
         return true;
     }
@@ -54,15 +62,24 @@ Fields canonical(Fields fields)
 string memberIdentity(const Fields &fields)
 {
     for (const auto &item : fields)
-        if (fvField(item) == "nexthop_group") return {};
+        if (fvField(item) == "nexthop_group")
+        {
+            return {};
+        }
     const auto type = field(fields, "type");
     const auto family = field(fields, "family");
-    if (type != "l2" && type != "l3") return {};
+    if (type != "l2" && type != "l3")
+    {
+        return {};
+    }
     try
     {
         const IpAddress ip(field(fields, "remote_vtep"));
         const string expected = ip.isV4() ? "AF_INET" : "AF_INET6";
-        if (ip.isZero() || (!family.empty() && family != expected)) return {};
+        if (ip.isZero() || (!family.empty() && family != expected))
+        {
+            return {};
+        }
         return type + "|" + expected + "|" + ip.to_string();
     }
     catch (const exception &) { return {}; }
@@ -74,20 +91,36 @@ bool groupShape(const Fields &fields)
     for (const auto &item : fields)
     {
         if (fvField(item) == "type" || fvField(item) == "remote_vtep" || fvField(item) == "router_mac")
+        {
             return false;
-        if (fvField(item) == "nexthop_group") members = true;
+        }
+        if (fvField(item) == "nexthop_group")
+        {
+            members = true;
+        }
     }
     return members;
 }
 
 bool validEsi(const string &esi)
 {
-    if (esi.size() != 29) return false;
+    if (esi.size() != 29)
+    {
+        return false;
+    }
     for (size_t i = 0; i < esi.size(); ++i)
     {
-        if (i % 3 == 2) { if (esi[i] != ':') return false; }
+        if (i % 3 == 2)
+        {
+            if (esi[i] != ':')
+            {
+                return false;
+            }
+        }
         else if (!((esi[i] >= '0' && esi[i] <= '9') || (esi[i] >= 'a' && esi[i] <= 'f')))
+        {
             return false;
+        }
     }
     return true;
 }
@@ -125,14 +158,25 @@ void FpmProtectionState::load()
     for (const auto &key : keys)
     {
         uint32_t id = 0;
-        if (!number(key, id) || (!memberId(id) && !groupId(id))) continue;
+        if (!number(key, id) || (!memberId(id) && !groupId(id)))
+        {
+            continue;
+        }
         Fields fields;
-        if (!readRow(key, fields)) continue;
+        if (!readRow(key, fields))
+        {
+            continue;
+        }
         if (memberId(id) && !memberIdentity(fields).empty() && !groupShape(fields))
+        {
             m_committed.rows[id] = canonical(fields);
+        }
         else if (groupId(id) && groupShape(fields))
         {
-            if (validEsi(field(fields, "esi"))) m_committed.rows[id] = canonical(fields);
+            if (validEsi(field(fields, "esi")))
+            {
+                m_committed.rows[id] = canonical(fields);
+            }
         }
     }
     keys.clear();
@@ -168,12 +212,18 @@ void FpmProtectionState::beginReplay()
 
 void FpmProtectionState::rejectReplay()
 {
-    if (m_replaying) m_invalidReplay = true;
+    if (m_replaying)
+    {
+        m_invalidReplay = true;
+    }
 }
 
 void FpmProtectionState::discardReplay()
 {
-    if (!m_replaying) return;
+    if (!m_replaying)
+    {
+        return;
+    }
     m_replaying = false;
     m_invalidReplay = false;
     load();
@@ -182,7 +232,10 @@ void FpmProtectionState::discardReplay()
 
 bool FpmProtectionState::add(uint32_t wireGroup, const string &esi, const Members &members, bool hasGroup)
 {
-    if (!m_healthy || (m_replaying && m_invalidReplay)) return false;
+    if (!m_healthy || (m_replaying && m_invalidReplay))
+    {
+        return false;
+    }
     map<uint32_t, Fields> rows;
     set<uint32_t> groupMembers;
     try
@@ -190,21 +243,31 @@ bool FpmProtectionState::add(uint32_t wireGroup, const string &esi, const Member
         for (const auto &member : members)
         {
             if (!memberId(member.first) || memberIdentity(member.second).empty())
+            {
                 throw invalid_argument("invalid Member ID or fields");
+            }
             const auto fields = canonical(member.second);
             auto duplicate = rows.find(member.first);
             if (duplicate != rows.end() && duplicate->second != fields)
+            {
                 throw invalid_argument("conflicting duplicate Member ID");
+            }
             rows[member.first] = fields;
             groupMembers.insert(member.first);
         }
         if (hasGroup)
         {
-            if (!groupId(wireGroup) || !validEsi(esi)) throw invalid_argument("invalid Group ID or ESI");
+            if (!groupId(wireGroup) || !validEsi(esi))
+            {
+                throw invalid_argument("invalid Group ID or ESI");
+            }
             string list;
             for (const auto member : groupMembers)
             {
-                if (!list.empty()) list += ',';
+                if (!list.empty())
+                {
+                    list += ',';
+                }
                 list += to_string(member);
             }
             rows[wireGroup] = canonical({{"nexthop_group", list}, {"esi", esi}});
@@ -227,8 +290,14 @@ bool FpmProtectionState::add(uint32_t wireGroup, const string &esi, const Member
 
 bool FpmProtectionState::member(uint32_t wireId, const Fields &fields, bool deleting)
 {
-    if (!deleting) return add(0, {}, {{wireId, fields}}, false);
-    if (!memberId(wireId)) return false;
+    if (!deleting)
+    {
+        return add(0, {}, {{wireId, fields}}, false);
+    }
+    if (!memberId(wireId))
+    {
+        return false;
+    }
     m_work.rows.erase(wireId);
     m_dirtyRows.insert(wireId);
     return m_replaying || publish(false);
@@ -236,8 +305,14 @@ bool FpmProtectionState::member(uint32_t wireId, const Fields &fields, bool dele
 
 bool FpmProtectionState::group(uint32_t wireId, const string &esi, const Members &members, bool deleting)
 {
-    if (!deleting) return add(wireId, esi, members, true);
-    if (!groupId(wireId)) return false;
+    if (!deleting)
+    {
+        return add(wireId, esi, members, true);
+    }
+    if (!groupId(wireId))
+    {
+        return false;
+    }
     m_work.rows.erase(wireId);
     m_dirtyRows.insert(wireId);
     return m_replaying || publish(false);
@@ -262,7 +337,10 @@ void FpmProtectionState::resolveBindings()
 
 bool FpmProtectionState::binding(const string &name, uint32_t wireGroup, bool deleting)
 {
-    if (!m_healthy || (m_replaying && m_invalidReplay)) return false;
+    if (!m_healthy || (m_replaying && m_invalidReplay))
+    {
+        return false;
+    }
     if (deleting)
     {
         m_unresolvedBindings.erase(name);
@@ -287,7 +365,10 @@ bool FpmProtectionState::binding(const string &name, uint32_t wireGroup, bool de
 
 bool FpmProtectionState::sameIdentity(uint32_t id, const Fields &a, const Fields &b)
 {
-    if (groupId(id)) return groupShape(a) && validEsi(field(a, "esi")) && field(a, "esi") == field(b, "esi");
+    if (groupId(id))
+    {
+        return groupShape(a) && validEsi(field(a, "esi")) && field(a, "esi") == field(b, "esi");
+    }
     const auto identity = memberIdentity(a);
     return !groupShape(a) && !identity.empty() && identity == memberIdentity(b);
 }
@@ -320,7 +401,10 @@ void FpmProtectionState::eraseRows(const vector<uint32_t> &ids)
 
 bool FpmProtectionState::publish(bool completeSnapshot)
 {
-    if (!m_healthy) return false;
+    if (!m_healthy)
+    {
+        return false;
+    }
     if (completeSnapshot)
     {
         for (const auto &row : m_committed.rows) m_dirtyRows.insert(row.first);
@@ -334,9 +418,15 @@ bool FpmProtectionState::publish(bool completeSnapshot)
     for (const auto id : m_dirtyRows)
     {
         const auto row = m_work.rows.find(id);
-        if (row == m_work.rows.end()) continue;
+        if (row == m_work.rows.end())
+        {
+            continue;
+        }
         const auto old = m_committed.rows.find(id);
-        if (old != m_committed.rows.end() && old->second == row->second) continue;
+        if (old != m_committed.rows.end() && old->second == row->second)
+        {
+            continue;
+        }
         Fields current;
         if (readRow(to_string(id), current) && !sameIdentity(id, current, row->second))
         {
@@ -349,20 +439,34 @@ bool FpmProtectionState::publish(bool completeSnapshot)
     for (const bool group : {false, true})
         for (const auto id : m_dirtyRows)
         {
-            if (groupId(id) != group) continue;
+            if (groupId(id) != group)
+            {
+                continue;
+            }
             const auto row = m_work.rows.find(id);
-            if (row == m_work.rows.end()) continue;
+            if (row == m_work.rows.end())
+            {
+                continue;
+            }
             const auto old = m_committed.rows.find(id);
-            if (old != m_committed.rows.end() && old->second == row->second) continue;
+            if (old != m_committed.rows.end() && old->second == row->second)
+            {
+                continue;
+            }
             m_writer.set(to_string(id), row->second);
         }
     for (const auto &name : m_dirtyBindings)
     {
         const auto binding = m_work.bindings.find(name);
-        if (binding == m_work.bindings.end()) continue;
+        if (binding == m_work.bindings.end())
+        {
+            continue;
+        }
         const auto old = m_committed.bindings.find(name);
         if (old == m_committed.bindings.end() || old->second != binding->second)
+        {
             m_bindingWriter.set(name, {{"nexthop_group", to_string(binding->second)}});
+        }
     }
     m_pipeline->flush();
     vector<string> deletedBindings;
@@ -383,19 +487,27 @@ bool FpmProtectionState::publish(bool completeSnapshot)
         vector<uint32_t> deleted;
         for (const auto id : m_dirtyRows)
             if (groupId(id) == group && !m_work.rows.count(id) && m_committed.rows.count(id))
+            {
                 deleted.push_back(id);
+            }
         eraseRows(deleted);
     }
     for (const auto id : m_dirtyRows)
     {
         const auto row = m_work.rows.find(id);
-        if (row != m_work.rows.end()) m_committed.rows[id] = row->second;
+        if (row != m_work.rows.end())
+        {
+            m_committed.rows[id] = row->second;
+        }
         else m_committed.rows.erase(id);
     }
     for (const auto &name : m_dirtyBindings)
     {
         const auto binding = m_work.bindings.find(name);
-        if (binding != m_work.bindings.end()) m_committed.bindings[name] = binding->second;
+        if (binding != m_work.bindings.end())
+        {
+            m_committed.bindings[name] = binding->second;
+        }
         else m_committed.bindings.erase(name);
     }
     m_dirtyRows.clear();
@@ -405,7 +517,10 @@ bool FpmProtectionState::publish(bool completeSnapshot)
 
 bool FpmProtectionState::completeReplay()
 {
-    if (!m_replaying) return true; // Duplicate marker is harmless.
+    if (!m_replaying)
+    {
+        return true; // Duplicate marker is harmless.
+    }
     // Unknown Group references stay parked across the marker. A later
     // incremental Group can resolve them without a new FPM connection.
     if (m_invalidReplay || !m_healthy || !publish(true))
