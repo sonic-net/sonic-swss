@@ -19,6 +19,7 @@
 extern sai_samplepacket_api_t *sai_samplepacket_api;
 extern sai_port_api_t *sai_port_api;
 extern sai_mirror_api_t *sai_mirror_api;
+extern sai_acl_api_t *sai_acl_api;
 
 namespace mirrororch_test
 {
@@ -1144,6 +1145,101 @@ INSTANTIATE_TEST_SUITE_P(WithdrawalPhases, SharedExportRecoveryTest, ::testing::
         ASSERT_EQ(gMirrorOrch->m_syncdMirrors.count("recovered_session"), 1u);
 
         eraseCreatedSession("recovered_session");
+    }
+
+    class MirrorAclRangeTest : public MirrorOrchTest
+    {
+        void ApplyInitialConfigs() override
+        {
+            Table port_table = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+            auto ports = ut_helper::getInitialSaiPorts();
+            for (const auto &it : ports)
+            {
+                port_table.set(it.first, it.second);
+            }
+            port_table.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+            port_table.set("PortInitDone", { {} });
+
+            gPortsOrch->addExistingData(&port_table);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+        }
+    };
+
+    // A mirror ACL rule with an L4 port range must not keep ACL range references
+    // across mirror session down/up events once the rule is deleted.
+    TEST_F(MirrorAclRangeTest, MirrorRuleSessionFlapReleasesAclRange)
+    {
+        ASSERT_NE(gMirrorOrch, nullptr);
+        ASSERT_NE(gAclOrch, nullptr);
+        const string session = "range_flap_session";
+        const string table = "RANGE_FLAP_MIRROR";
+        const string rule = "r1";
+
+        // SPAN session to Ethernet4: MirrorOrch activates it when it is created
+        auto mirrorConsumer = dynamic_cast<Consumer *>(gMirrorOrch->getExecutor(CFG_MIRROR_SESSION_TABLE_NAME));
+        ASSERT_NE(mirrorConsumer, nullptr);
+        mirrorConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { session, SET_COMMAND,
+            { { "type", "SPAN" }, { "dst_port", "Ethernet4" } } } }));
+        static_cast<Orch *>(gMirrorOrch)->doTask(*mirrorConsumer);
+        bool state = false;
+        ASSERT_TRUE(gMirrorOrch->getSessionStatus(session, state));
+        ASSERT_TRUE(state);
+
+        auto tableConsumer = dynamic_cast<Consumer *>(gAclOrch->getExecutor(CFG_ACL_TABLE_TABLE_NAME));
+        auto ruleConsumer = dynamic_cast<Consumer *>(gAclOrch->getExecutor(CFG_ACL_RULE_TABLE_NAME));
+        ASSERT_NE(tableConsumer, nullptr);
+        ASSERT_NE(ruleConsumer, nullptr);
+        tableConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { table, SET_COMMAND,
+            { { ACL_TABLE_TYPE, TABLE_TYPE_MIRROR }, { ACL_TABLE_STAGE, STAGE_INGRESS },
+              { ACL_TABLE_PORTS, "Ethernet0" } } } }));
+        static_cast<Orch *>(gAclOrch)->doTask(*tableConsumer);
+        ASSERT_NE(gAclOrch->getTableById(table), SAI_NULL_OBJECT_ID);
+
+        ruleConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { table + "|" + rule, SET_COMMAND,
+            { { RULE_PRIORITY, "10" }, { MATCH_L4_SRC_PORT_RANGE, "100-200" }, { ACTION_MIRROR_ACTION, session } } } }));
+        static_cast<Orch *>(gAclOrch)->doTask(*ruleConsumer);
+        ASSERT_NE(gAclOrch->getAclRule(table, rule), nullptr);
+        ASSERT_NE(gAclOrch->getAclRule(table, rule)->getOid(), SAI_NULL_OBJECT_ID);
+
+        // Mirror session goes inactive, then active again, as MirrorOrch notifies its observers
+        MirrorSessionUpdate down = { session, false };
+        gAclOrch->update(SUBJECT_TYPE_MIRROR_SESSION_CHANGE, &down);
+        ASSERT_EQ(gAclOrch->getAclRule(table, rule)->getOid(), SAI_NULL_OBJECT_ID);
+        MirrorSessionUpdate up = { session, true };
+        gAclOrch->update(SUBJECT_TYPE_MIRROR_SESSION_CHANGE, &up);
+        sai_object_id_t ruleOid = gAclOrch->getAclRule(table, rule)->getOid();
+        ASSERT_NE(ruleOid, SAI_NULL_OBJECT_ID);
+
+        // The range object the re-created rule uses
+        sai_object_id_t rangeList[2] = { SAI_NULL_OBJECT_ID, SAI_NULL_OBJECT_ID };
+        sai_attribute_t attr;
+        attr.id = SAI_ACL_ENTRY_ATTR_FIELD_ACL_RANGE_TYPE;
+        attr.value.aclfield.data.objlist.count = 2;
+        attr.value.aclfield.data.objlist.list = rangeList;
+        ASSERT_EQ(sai_acl_api->get_acl_entry_attribute(ruleOid, 1, &attr), SAI_STATUS_SUCCESS);
+        ASSERT_EQ(attr.value.aclfield.data.objlist.count, 1u);
+        const sai_object_id_t rangeOid = rangeList[0];
+        ASSERT_NE(rangeOid, SAI_NULL_OBJECT_ID);
+
+        ruleConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { table + "|" + rule, DEL_COMMAND, {} } }));
+        static_cast<Orch *>(gAclOrch)->doTask(*ruleConsumer);
+        ASSERT_EQ(gAclOrch->getAclRule(table, rule), nullptr);
+
+        // The ACL range object is removed from SAI together with its only rule
+        sai_attribute_t rattr;
+        rattr.id = SAI_ACL_RANGE_ATTR_TYPE;
+        EXPECT_NE(sai_acl_api->get_acl_range_attribute(rangeOid, 1, &rattr), SAI_STATUS_SUCCESS);
+
+        // AclRange keeps a static table: drop any reference left behind so later tests start clean
+        for (int i = 0; i < 8 && AclRange::remove(SAI_ACL_RANGE_TYPE_L4_SRC_PORT_RANGE, 100, 200); i++)
+        {
+        }
+        tableConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { table, DEL_COMMAND, {} } }));
+        static_cast<Orch *>(gAclOrch)->doTask(*tableConsumer);
+        EXPECT_EQ(gAclOrch->getTableById(table), SAI_NULL_OBJECT_ID);
+        mirrorConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { session, DEL_COMMAND, {} } }));
+        static_cast<Orch *>(gMirrorOrch)->doTask(*mirrorConsumer);
+        EXPECT_FALSE(gMirrorOrch->sessionExists(session));
     }
 
 }
