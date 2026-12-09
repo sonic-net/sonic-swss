@@ -1211,32 +1211,42 @@ namespace fdborch_vxlan_ut
 
     L2NhgMemberSaiScope *L2NhgMemberSaiScope::current = nullptr;
 
+    static VxlanTunnel *setUpL2NhgTunnels(VxlanFdbOrchTest &fixture, const string &vtepA, const string &vtepB)
+    {
+        setUpPortsForL2Nhg(fixture.m_portsOrch.get(), fixture.m_app_db.get());
+        const string sourceTunnel = "vtep1";
+
+        Table tunnelTable(fixture.m_app_db.get(), APP_VXLAN_TUNNEL_TABLE_NAME);
+        tunnelTable.set(sourceTunnel, {{ "src_ip", "192.0.2.1" }});
+        fixture.m_vxlanTunnelOrch->addExistingData(&tunnelTable);
+        static_cast<Orch *>(fixture.m_vxlanTunnelOrch)->doTask();
+        Table nvoTable(fixture.m_app_db.get(), APP_VXLAN_EVPN_NVO_TABLE_NAME);
+        nvoTable.set("nvo1", {{ "source_vtep", sourceTunnel }});
+        fixture.m_EvpnNvoOrch->addExistingData(&nvoTable);
+        static_cast<Orch *>(fixture.m_EvpnNvoOrch)->doTask();
+        auto *sourceVtep = fixture.m_EvpnNvoOrch->getEVPNVtep();
+        if (!sourceVtep)
+        {
+            return nullptr;
+        }
+
+        fixture.m_portsOrch->addTunnel(fixture.m_vxlanTunnelOrch->getTunnelPortName(vtepA), 0x2a0000000001, false);
+        fixture.m_portsOrch->addTunnel(fixture.m_vxlanTunnelOrch->getTunnelPortName(vtepB), 0x2a0000000002, false);
+        // Keep the mock tunnels available when the group releases its references.
+        sourceVtep->updateRemoteEndPointIpRef(vtepA, true);
+        sourceVtep->updateRemoteEndPointIpRef(vtepB, true);
+        return sourceVtep;
+    }
+
     TEST_F(VxlanFdbOrchTest, L2NhgSharesSaiMembersByTunnel)
     {
-        setUpPortsForL2Nhg(m_portsOrch.get(), m_app_db.get());
-        const string sourceTunnel = "vtep1";
         const string vtepA = "192.0.2.2";
         const string vtepB = "192.0.2.3";
         const string firstHop = "10";
         const string secondHop = "11";
         const string group = "100";
-
-        Table tunnelTable(m_app_db.get(), APP_VXLAN_TUNNEL_TABLE_NAME);
-        tunnelTable.set(sourceTunnel, {{ "src_ip", "192.0.2.1" }});
-        m_vxlanTunnelOrch->addExistingData(&tunnelTable);
-        static_cast<Orch *>(m_vxlanTunnelOrch)->doTask();
-        Table nvoTable(m_app_db.get(), APP_VXLAN_EVPN_NVO_TABLE_NAME);
-        nvoTable.set("nvo1", {{ "source_vtep", sourceTunnel }});
-        m_EvpnNvoOrch->addExistingData(&nvoTable);
-        static_cast<Orch *>(m_EvpnNvoOrch)->doTask();
-        auto *sourceVtep = m_EvpnNvoOrch->getEVPNVtep();
+        auto *sourceVtep = setUpL2NhgTunnels(*this, vtepA, vtepB);
         ASSERT_NE(sourceVtep, nullptr);
-
-        m_portsOrch->addTunnel(m_vxlanTunnelOrch->getTunnelPortName(vtepA), 0x2a0000000001, false);
-        m_portsOrch->addTunnel(m_vxlanTunnelOrch->getTunnelPortName(vtepB), 0x2a0000000002, false);
-        // Keep the mock tunnel ports available for moves in both directions.
-        sourceVtep->updateRemoteEndPointIpRef(vtepA, true);
-        sourceVtep->updateRemoteEndPointIpRef(vtepB, true);
 
         L2NhgMemberSaiScope sai;
         const auto groupOid = gL2NhgOrch->createSaiNextHopGroup();
@@ -1261,8 +1271,20 @@ namespace fdborch_vxlan_ut
         ASSERT_EQ(sai.nextHops.size(), 2u);
         ASSERT_EQ(sai.members.size(), 2u);
 
+        // The move must keep its old tunnel reference until SAI removes the old next hop.
+        sai.failNextHopRemove = true;
         update(secondHop, vtepA);
+        EXPECT_EQ(consumer->m_toSync.size(), 1u);
+        EXPECT_EQ(sai.nextHops.size(), 2u);
+        EXPECT_EQ(sai.members.size(), 1u);
+        EXPECT_EQ(sourceVtep->getRemoteEndPointIPRefCnt(vtepA), 2);
+        EXPECT_EQ(sourceVtep->getRemoteEndPointIPRefCnt(vtepB), 2);
+
+        const auto removalsBeforeMoveRetry = sai.memberRemovals;
+        sai.failNextHopRemove = false;
+        drain();
         ASSERT_TRUE(consumer->m_toSync.empty());
+        EXPECT_EQ(sai.memberRemovals, removalsBeforeMoveRetry);
         EXPECT_EQ(gL2NhgOrch->getNumL2NhgNextHops(group), 2u);
         EXPECT_EQ(sai.nextHops.size(), 1u);
         EXPECT_EQ(sai.members.size(), 1u);
@@ -1316,6 +1338,71 @@ namespace fdborch_vxlan_ut
         drain();
         EXPECT_TRUE(consumer->m_toSync.empty());
         EXPECT_FALSE(gL2NhgOrch->hasActiveL2Nhg(group));
+    }
+
+    TEST_F(VxlanFdbOrchTest, L2NhgGroupUpdateRetriesStaleMemberRemoval)
+    {
+        const string vtepA = "192.0.2.2";
+        const string vtepB = "192.0.2.3";
+        const string firstHop = "10";
+        const string secondHop = "11";
+        const string group = "100";
+        auto *sourceVtep = setUpL2NhgTunnels(*this, vtepA, vtepB);
+        ASSERT_NE(sourceVtep, nullptr);
+
+        L2NhgMemberSaiScope sai;
+        const auto groupOid = gL2NhgOrch->createSaiNextHopGroup();
+        ASSERT_NE(groupOid, SAI_NULL_OBJECT_ID);
+        gL2NhgOrch->m_nhg_nh[group].oid = groupOid;
+        m_portsOrch->addL2NexthopGroup(gL2NhgOrch->getNextHopGroupPortName(group), groupOid);
+
+        auto *consumer = dynamic_cast<Consumer *>(gL2NhgOrch->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        auto drain = [] { static_cast<Orch *>(gL2NhgOrch)->doTask(); };
+        consumer->addToSync({{ firstHop, SET_COMMAND, {{ "remote_vtep", vtepA }} },
+                             { secondHop, SET_COMMAND, {{ "remote_vtep", vtepB }} }});
+        drain();
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        consumer->addToSync({{ group, SET_COMMAND, {{ "nexthop_group", firstHop + "," + secondHop }} }});
+        drain();
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        ASSERT_EQ(sai.nextHops.size(), 2u);
+        ASSERT_EQ(sai.members.size(), 2u);
+
+        Port tunnel;
+        ASSERT_TRUE(m_vxlanTunnelOrch->getTunnelPort(vtepB, tunnel, false));
+        ASSERT_TRUE(m_portsOrch->removeTunnel(tunnel));
+        consumer->addToSync({{ group, SET_COMMAND, {{ "nexthop_group", firstHop }} }});
+        drain();
+        EXPECT_EQ(consumer->m_toSync.size(), 1u);
+        EXPECT_EQ(sai.memberRemovals, 0u);
+        EXPECT_EQ(sourceVtep->getRemoteEndPointIPRefCnt(vtepB), 2);
+
+        ASSERT_TRUE(m_portsOrch->addTunnel(tunnel.m_alias, tunnel.m_tunnel_id, false));
+        sai.failNextHopRemove = true;
+        drain();
+        EXPECT_EQ(consumer->m_toSync.size(), 1u);
+        EXPECT_EQ(gL2NhgOrch->getNumL2NhgNextHops(group), 2u);
+        EXPECT_EQ(sai.nextHops.size(), 2u);
+        EXPECT_EQ(sai.members.size(), 1u);
+        EXPECT_EQ(sourceVtep->getRemoteEndPointIPRefCnt(vtepB), 2);
+
+        sai.failNextHopRemove = false;
+        drain();
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        EXPECT_EQ(gL2NhgOrch->getNumL2NhgNextHops(group), 1u);
+        EXPECT_EQ(sai.memberRemovals, 1u);
+        EXPECT_EQ(sai.nextHops.size(), 1u);
+        EXPECT_EQ(sai.members.size(), 1u);
+        EXPECT_EQ(sourceVtep->getRemoteEndPointIPRefCnt(vtepB), 1);
+
+        consumer->addToSync({{ group, DEL_COMMAND, {} }});
+        drain();
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        EXPECT_FALSE(gL2NhgOrch->hasActiveL2Nhg(group));
+        EXPECT_TRUE(sai.nextHops.empty());
+        EXPECT_TRUE(sai.members.empty());
+        EXPECT_EQ(sourceVtep->getRemoteEndPointIPRefCnt(vtepA), 1);
     }
 
     /*
