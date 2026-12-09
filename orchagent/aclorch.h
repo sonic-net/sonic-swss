@@ -28,8 +28,12 @@
 #define MATCH_OUT_PORTS         "OUT_PORTS"
 #define MATCH_SRC_IP            "SRC_IP"
 #define MATCH_DST_IP            "DST_IP"
+#define MATCH_SRC_IP_MASK       "SRC_IP_MASK"
+#define MATCH_DST_IP_MASK       "DST_IP_MASK"
 #define MATCH_SRC_IPV6          "SRC_IPV6"
 #define MATCH_DST_IPV6          "DST_IPV6"
+#define MATCH_SRC_IPV6_MASK     "SRC_IPV6_MASK"
+#define MATCH_DST_IPV6_MASK     "DST_IPV6_MASK"
 #define MATCH_L4_SRC_PORT       "L4_SRC_PORT"
 #define MATCH_L4_DST_PORT       "L4_DST_PORT"
 #define MATCH_ETHER_TYPE        "ETHER_TYPE"
@@ -54,6 +58,7 @@
 #define MATCH_INNER_SRC_MAC     "INNER_SRC_MAC"
 #define MATCH_INNER_DST_MAC     "INNER_DST_MAC"
 #define MATCH_INNER_SRC_IP      "INNER_SRC_IP"
+#define MATCH_INNER_SRC_IPV6    "INNER_SRC_IPV6"
 #define MATCH_BTH_OPCODE        "BTH_OPCODE"
 #define MATCH_AETH_SYNDROME     "AETH_SYNDROME"
 #define MATCH_TUNNEL_TERM       "TUNNEL_TERM"
@@ -78,7 +83,9 @@
 #define ACTION_COUNTER                      "COUNTER"
 #define ACTION_META_DATA                    "META_DATA_ACTION"
 #define ACTION_DSCP                         "DSCP_ACTION"
+#define ACTION_TC                           "TC_ACTION"
 #define ACTION_INNER_SRC_MAC_REWRITE_ACTION "INNER_SRC_MAC_REWRITE_ACTION"
+#define ACTION_POLICER_ACTION               "POLICER_ACTION"
 
 #define PACKET_ACTION_FORWARD      "FORWARD"
 #define PACKET_ACTION_DROP         "DROP"
@@ -107,6 +114,7 @@
 #define IP_TYPE_ARP_REPLY       "ARP_REPLY"
 
 #define MLNX_MAX_RANGES_COUNT   16
+#define CLNX_MAX_RANGES_COUNT   16
 #define INGRESS_TABLE_DROP      "IngressTableDrop"
 #define EGRESS_TABLE_DROP       "EgressTableDrop"
 #define RULE_OPER_ADD           0
@@ -330,6 +338,8 @@ public:
     virtual bool enableCounter();
     virtual bool disableCounter();
 
+    sai_status_t getLastSaiStatus() const { return m_lastSaiStatus; }
+
     string getId() const;
     string getTableId() const;
     sai_object_id_t getOid() const;
@@ -337,8 +347,10 @@ public:
     bool hasCounter() const;
     vector<sai_object_id_t> getInPorts() const;
     bool getCreateCounter() const;
+    uint32_t getPriority() const;
 
     const vector<AclRangeConfig>& getRangeConfig() const;
+
     static shared_ptr<AclRule> makeShared(AclOrch *acl,
                                         MirrorOrch *mirror,
                                         DTelOrch *dtel,
@@ -386,9 +398,15 @@ protected:
 
     vector<AclRangeConfig> m_rangeConfig;
     vector<AclRange*> m_ranges;
+    sai_status_t m_lastSaiStatus = SAI_STATUS_SUCCESS;
+
+    std::map<std::string, std::string> m_pendingIpFields;
+    std::map<std::string, std::string> m_pendingIpMasks;
 
 private:
+    friend class AclOrch;
     bool m_createCounter;
+    bool processPendingIpFields();
 };
 
 class AclRulePacket: public AclRule
@@ -401,7 +419,13 @@ public:
     void onUpdate(SubjectType, void *) override;
 
 protected:
+    bool createRule() override;
+    bool removeRule() override;
+
     sai_object_id_t getRedirectObjectId(const string& redirect_param);
+
+    string m_policerName;
+    bool m_policerRefHeld {false};
 };
 
 class AclRuleInnerSrcMacRewrite: public AclRule
@@ -568,6 +592,7 @@ public:
             DTelOrch                *m_dTelOrch = NULL);
     ~AclOrch();
     void update(SubjectType, void *);
+    void onWarmBootEnd() override;
 
     sai_object_id_t getTableById(string table_id);
     const AclTable* getTableByOid(sai_object_id_t oid) const;
@@ -714,6 +739,7 @@ private:
     acl_capabilities_t m_aclCapabilities;
     acl_action_enum_values_capabilities_t m_aclEnumActionCapabilities;
     FlexCounterManager m_flex_counter_manager;
+    bool m_isWarmRestoreStage = false;
 };
 
 #endif /* SWSS_ACLORCH_H */

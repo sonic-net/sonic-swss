@@ -14,10 +14,43 @@ namespace testing_db
     TableDataT gTableData;
     TablesT gTables;
     std::map<int, TablesT> gDB;
+    std::map<std::string, std::size_t> gProducerSetCounts;
+    std::map<std::string, std::size_t> gProducerDelCounts;
+    std::map<std::string, std::size_t> gTableGetCounts;
+    std::map<std::string, std::size_t> gTableGetKeysCounts;
 
     void reset()
     {
         gDB.clear();
+        resetOperationCounters();
+    }
+
+    void resetOperationCounters()
+    {
+        gProducerSetCounts.clear();
+        gProducerDelCounts.clear();
+        gTableGetCounts.clear();
+        gTableGetKeysCounts.clear();
+    }
+
+    std::size_t getProducerSetCount(const std::string &tableName)
+    {
+        return gProducerSetCounts[tableName];
+    }
+
+    std::size_t getProducerDelCount(const std::string &tableName)
+    {
+        return gProducerDelCounts[tableName];
+    }
+
+    std::size_t getTableGetCount(const std::string &tableName)
+    {
+        return gTableGetCounts[tableName];
+    }
+
+    std::size_t getTableGetKeysCount(const std::string &tableName)
+    {
+        return gTableGetKeysCounts[tableName];
     }
 }
 
@@ -68,6 +101,7 @@ namespace swss
 
     bool Table::get(const std::string &key, std::vector<FieldValueTuple> &ovalues)
     {
+        ++testing_db::gTableGetCounts[getTableName()];
         auto table = gDB[m_pipe->getDbId()][getTableName()];
         if (table.find(key) == table.end())
         {
@@ -100,8 +134,18 @@ namespace swss
         }
     }
 
+    void Table::hset(const std::string &key, const std::string &field, const std::string &value,
+                const std::string& op, const std::string& prefix)
+    {
+        FieldValueTuple fvp(field, value);
+        std::vector<FieldValueTuple> attrs = { fvp };
+
+        Table::set(key, attrs, op, prefix);
+    }
+
     void Table::getKeys(std::vector<std::string> &keys)
     {
+        ++testing_db::gTableGetKeysCounts[getTableName()];
         keys.clear();
         auto table = gDB[m_pipe->getDbId()][getTableName()];
         for (const auto &it : table)
@@ -117,12 +161,42 @@ namespace swss
             table->second.erase(key);
         }
     }
+
+    void Table::hdel(const std::string &key, const std::string &field, const std::string &op, const std::string &prefix)
+    {
+        auto &table = gDB[m_pipe->getDbId()][getTableName()];
+        auto key_iter = table.find(key);
+        if (key_iter == table.end())
+        {
+            return;
+        }
+
+        auto &attrs = key_iter->second;
+        std::vector<FieldValueTuple> new_attrs;
+        for (const auto &attr : attrs)
+        {
+            if (attr.first != field)
+            {
+                new_attrs.push_back(attr);
+            }
+        }
+
+        if (new_attrs.empty())
+        {
+            table.erase(key);
+        }
+        else
+        {
+            table[key] = new_attrs;
+        }
+    }
     
     void ProducerStateTable::set(const std::string &key,
                                  const std::vector<FieldValueTuple> &values,
                                  const std::string &op,
                                  const std::string &prefix)
     {
+        ++gProducerSetCounts[getTableName()];
         auto &table = gDB[m_pipe->getDbId()][getTableName()];
         auto iter = table.find(key);
         if (iter == table.end())
@@ -139,8 +213,27 @@ namespace swss
                                  const std::string &op,
                                  const std::string &prefix)
     {
+        ++gProducerDelCounts[getTableName()];
         auto &table = gDB[m_pipe->getDbId()][getTableName()];
         table.erase(key);
+        // The real del() also drops the staged entry ("_" + table); model that.
+        gDB[m_pipe->getDbId()]["_" + getTableName()].erase(key);
+    }
+
+    void ProducerStateTable::set(const std::vector<KeyOpFieldsValuesTuple>& values)
+    {
+        for (const auto& kfv : values)
+        {
+            set(kfvKey(kfv), kfvFieldsValues(kfv));
+        }
+    }
+
+    void ProducerStateTable::del(const std::vector<std::string>& keys)
+    {
+        for (const auto& key : keys)
+        {
+            del(key);
+        }
     }
 
     std::shared_ptr<std::string> DBConnector::hget(const std::string &key, const std::string &field)

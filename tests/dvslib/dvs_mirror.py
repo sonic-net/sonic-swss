@@ -24,6 +24,7 @@ class DVSMirror(object):
 
     def create_erspan_session(self, name, src, dst, gre, dscp, ttl, queue, policer=None, src_ports=None, direction="BOTH"):
         mirror_entry = {
+            "type": "ERSPAN",
             "src_ip": src,
             "dst_ip": dst,
             "gre_type": gre,
@@ -40,6 +41,18 @@ class DVSMirror(object):
             mirror_entry["src_port"] = src_ports
 
         self.config_db.create_entry("MIRROR_SESSION", name, mirror_entry)
+
+
+    def create_sample_binding(self, session, port, direction, sample_rate,
+                              truncate_size=None, admin_state="up"):
+        entry = {"mirror_session": session, "sample_rate": sample_rate,
+                 "admin_state": admin_state}
+        if truncate_size is not None:
+            entry["truncate_size"] = truncate_size
+        self.config_db.create_entry("PORT_MIRROR_SAMPLE", port + "|" + direction, entry)
+
+    def remove_sample_binding(self, port, direction):
+        self.config_db.delete_entry("PORT_MIRROR_SAMPLE", port + "|" + direction)
 
     def remove_mirror_session(self, name):
         self.config_db.delete_entry("MIRROR_SESSION", name)

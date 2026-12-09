@@ -20,6 +20,7 @@ extern "C" {
 #include "sai_serialize.h"
 #include "flex_counter_manager.h"
 #include "converter.h"
+#include "saihelper.h"
 
 /* Global variables */
 extern sai_object_id_t gSwitchId;
@@ -143,22 +144,49 @@ create_tunnel_map(MAP_T map_t)
                                 static_cast<uint32_t>(tunnel_map_attrs.size()),
                                 tunnel_map_attrs.data()
                           );
+    if (status == SAI_STATUS_NOT_SUPPORTED || status == SAI_STATUS_NOT_IMPLEMENTED ||
+        SAI_STATUS_IS_ATTR_NOT_SUPPORTED(status) || SAI_STATUS_IS_ATTR_NOT_IMPLEMENTED(status))
+    {
+        /* A switch may lack some map types (e.g. VLAN maps on an L3 VNI only
+         * device). The tunnel is created with the maps that exist, and an
+         * entry for a missing map is refused in create_tunnel_map_entry(). */
+        SWSS_LOG_WARN("Tunnel map type %s is not supported",
+                      sai_serialize_enum(attr.value.s32, &sai_metadata_enum_sai_tunnel_map_type_t).c_str());
+        return SAI_NULL_OBJECT_ID;
+    }
     if (status != SAI_STATUS_SUCCESS)
     {
-        throw std::runtime_error("Can't create tunnel map object");
+        task_process_status handle_status = handleSaiCreateStatus(SAI_API_TUNNEL, status);
+        if (handle_status != task_success)
+        {
+            SWSS_LOG_ERROR("Can't create tunnel map object");
+            return SAI_NULL_OBJECT_ID;
+        }
     }
 
     return tunnel_map_id;
 }
 
-void
+bool
 remove_tunnel_map(sai_object_id_t tunnel_map_id)
 {
+    if (tunnel_map_id == SAI_NULL_OBJECT_ID)
+    {
+        return true;
+    }
+
     sai_status_t status = sai_tunnel_api->remove_tunnel_map(tunnel_map_id);
     if (status != SAI_STATUS_SUCCESS)
     {
-        throw std::runtime_error("Can't remove a tunnel map object");
+        task_process_status handle_status = handleSaiRemoveStatus(SAI_API_TUNNEL, status);
+        if (handle_status != task_success)
+        {
+            SWSS_LOG_ERROR("Can't remove a tunnel map object");
+            return false;
+        }
     }
+
+    return true;
 }
 
 static sai_object_id_t create_tunnel_map_entry(
@@ -173,6 +201,14 @@ static sai_object_id_t create_tunnel_map_entry(
     sai_attribute_t attr;
     sai_object_id_t tunnel_map_entry_id;
     std::vector<sai_attribute_t> tunnel_map_entry_attrs;
+
+    if (tunnel_map_id == SAI_NULL_OBJECT_ID)
+    {
+        SWSS_LOG_ERROR("Can't create a tunnel map entry for vni %u: no %s tunnel map", vni,
+                       sai_serialize_enum(static_cast<int32_t>(tunnel_map_type(map_t)),
+                                          &sai_metadata_enum_sai_tunnel_map_type_t).c_str());
+        return SAI_NULL_OBJECT_ID;
+    }
 
     attr.id = SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE;
     attr.value.s32 = tunnel_map_type(map_t);
@@ -204,7 +240,12 @@ static sai_object_id_t create_tunnel_map_entry(
 
     if (status != SAI_STATUS_SUCCESS)
     {
-        throw std::runtime_error("Can't create a tunnel map entry object");
+        task_process_status handle_status = handleSaiCreateStatus(SAI_API_TUNNEL, status);
+        if (handle_status != task_success)
+        {
+            SWSS_LOG_ERROR("Can't create a tunnel map entry object");
+            return SAI_NULL_OBJECT_ID;
+        }
     }
 
     return tunnel_map_entry_id;
@@ -221,7 +262,11 @@ void remove_tunnel_map_entry(sai_object_id_t obj_id)
 
     if (status != SAI_STATUS_SUCCESS)
     {
-        throw std::runtime_error("Can't delete a tunnel map entry object");
+        task_process_status handle_status = handleSaiRemoveStatus(SAI_API_TUNNEL, status);
+        if (handle_status != task_success)
+        {
+            SWSS_LOG_ERROR("Can't delete a tunnel map entry object");
+        }
     }
 }
 
@@ -275,6 +320,7 @@ create_tunnel(
     sai_ip_address_t *dst_ip,
     sai_object_id_t underlay_rif,
     bool p2p,
+    VxlanTunnelTTLMode decap_ttl_mode,
     sai_uint8_t encap_ttl=0)
 {
     sai_attribute_t attr;
@@ -319,6 +365,14 @@ create_tunnel(
         }
     }
 
+    /* No decap or encap map is available when the switch supports none of the
+     * map types or every map create failed. Some SAIs reject such a tunnel. */
+    if (num_map == 0 && num_emap == 0)
+    {
+        SWSS_LOG_WARN("No tunnel maps to attach; not creating the tunnel");
+        return SAI_NULL_OBJECT_ID;
+    }
+
     attr.id = SAI_TUNNEL_ATTR_ENCAP_MAPPERS;
     attr.value.objlist.count = num_emap;
     attr.value.objlist.list = emap_list;
@@ -349,6 +403,19 @@ create_tunnel(
         tunnel_attrs.push_back(attr);
     }
 
+    if (decap_ttl_mode == VxlanTunnelTTLMode::PIPE)
+    {
+        attr.id = SAI_TUNNEL_ATTR_DECAP_TTL_MODE;
+        attr.value.s32 = SAI_TUNNEL_TTL_MODE_PIPE_MODEL;
+        tunnel_attrs.push_back(attr);
+    }
+    else if (decap_ttl_mode == VxlanTunnelTTLMode::UNIFORM)
+    {
+        attr.id = SAI_TUNNEL_ATTR_DECAP_TTL_MODE;
+        attr.value.s32 = SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL;
+        tunnel_attrs.push_back(attr);
+    }
+
     if (encap_ttl != 0)
     {
         attr.id = SAI_TUNNEL_ATTR_ENCAP_TTL_MODE;
@@ -369,13 +436,18 @@ create_tunnel(
                           );
     if (status != SAI_STATUS_SUCCESS)
     {
-        throw std::runtime_error("Can't create a tunnel object");
+        task_process_status handle_status = handleSaiCreateStatus(SAI_API_TUNNEL, status);
+        if (handle_status != task_success)
+        {
+            SWSS_LOG_ERROR("Can't create a tunnel object");
+            return SAI_NULL_OBJECT_ID;
+        }
     }
 
     return tunnel_id;
 }
 
-void
+bool
 remove_tunnel(sai_object_id_t tunnel_id)
 {
     if (tunnel_id != SAI_NULL_OBJECT_ID)
@@ -383,13 +455,20 @@ remove_tunnel(sai_object_id_t tunnel_id)
         sai_status_t status = sai_tunnel_api->remove_tunnel(tunnel_id);
         if (status != SAI_STATUS_SUCCESS)
         {
-            throw std::runtime_error("Can't remove a tunnel object");
+            task_process_status handle_status = handleSaiRemoveStatus(SAI_API_TUNNEL, status);
+            if (handle_status != task_success)
+            {
+                SWSS_LOG_ERROR("Can't remove a tunnel object");
+                return false;
+            }
         }
     }
     else
     {
         SWSS_LOG_DEBUG("Tunnel id is NULL.");
     }
+
+    return true;
 }
 
 // Create tunnel termination
@@ -445,13 +524,18 @@ create_tunnel_termination(
                           );
     if (status != SAI_STATUS_SUCCESS)
     {
-        throw std::runtime_error("Can't create a tunnel term table object");
+        task_process_status handle_status = handleSaiCreateStatus(SAI_API_TUNNEL, status);
+        if (handle_status != task_success)
+        {
+            SWSS_LOG_ERROR("Can't create a tunnel term table object");
+            return SAI_NULL_OBJECT_ID;
+        }
     }
 
     return term_table_id;
 }
 
-void
+bool
 remove_tunnel_termination(sai_object_id_t term_table_id)
 {
     if (term_table_id != SAI_NULL_OBJECT_ID)
@@ -459,19 +543,26 @@ remove_tunnel_termination(sai_object_id_t term_table_id)
         sai_status_t status = sai_tunnel_api->remove_tunnel_term_table_entry(term_table_id);
         if (status != SAI_STATUS_SUCCESS)
         {
-            throw std::runtime_error("Can't remove a tunnel term table object");
+            task_process_status handle_status = handleSaiRemoveStatus(SAI_API_TUNNEL, status);
+            if (handle_status != task_success)
+            {
+                SWSS_LOG_ERROR("Can't remove a tunnel term table object");
+                return false;
+            }
         }
     }
     else
     {
         SWSS_LOG_DEBUG("Tunnel term table id is NULL.");
     }
+
+    return true;
 }
 
 //------------------- VxlanTunnel Implementation --------------------------//
 
-VxlanTunnel::VxlanTunnel(string name, IpAddress srcIp, IpAddress dstIp, tunnel_creation_src_t src)
-                :tunnel_name_(name), src_ip_(srcIp), dst_ip_(dstIp), src_creation_(src)
+VxlanTunnel::VxlanTunnel(string name, IpAddress srcIp, IpAddress dstIp, tunnel_creation_src_t src, VxlanTunnelTTLMode decap_ttl_mode)
+                :tunnel_name_(name), src_ip_(srcIp), dst_ip_(dstIp), src_creation_(src), decap_ttl_mode_(decap_ttl_mode)
 {
    VxlanTunnelOrch* tunnel_orch = gDirectory.get<VxlanTunnelOrch*>();
 
@@ -601,12 +692,16 @@ bool VxlanTunnel::removeNextHop(IpAddress& ipAddr, MacAddress macAddress, uint32
 
     if (!nh_tunnels_[key].ref_count)
     {
-        if (sai_next_hop_api->remove_next_hop(nh_tunnels_[key].nh_id) != SAI_STATUS_SUCCESS)
+        sai_status_t status = sai_next_hop_api->remove_next_hop(nh_tunnels_[key].nh_id);
+        if (status != SAI_STATUS_SUCCESS)
         {
-            SWSS_LOG_INFO("delete NH tunnel for ip '%s', mac '%s' vni %d failed",
+            task_process_status handle_status = handleSaiRemoveStatus(SAI_API_NEXT_HOP, status);
+            if (handle_status != task_success)
+            {
+                SWSS_LOG_ERROR("delete NH tunnel for ip '%s', mac '%s' vni %d failed",
                             ipAddr.to_string().c_str(), macAddress.to_string().c_str(), vni);
-            string err_msg = "NH tunnel delete failed for " + ipAddr.to_string();
-            throw std::runtime_error(err_msg);
+                return false;
+            }
         }
 
         nh_tunnels_.erase(key);
@@ -620,60 +715,72 @@ bool VxlanTunnel::removeNextHop(IpAddress& ipAddr, MacAddress macAddress, uint32
 
 bool VxlanTunnel::deleteMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src)
 {
+    bool success = true;
     try
     {
+        auto remove_mapper = [&success](sai_object_id_t& mapper_id) {
+            if (remove_tunnel_map(mapper_id))
+            {
+                mapper_id = SAI_NULL_OBJECT_ID;
+            }
+            else
+            {
+                success = false;
+            }
+        };
+
         if (map_src == TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP)
         {
             if (IS_TUNNELMAP_SET_VLAN(mapper_list))
             {
-                remove_tunnel_map(ids_.tunnel_decap_id[TUNNEL_MAP_T_VLAN]);
-                remove_tunnel_map(ids_.tunnel_encap_id[TUNNEL_MAP_T_VLAN]);
+                remove_mapper(ids_.tunnel_decap_id[TUNNEL_MAP_T_VLAN]);
+                remove_mapper(ids_.tunnel_encap_id[TUNNEL_MAP_T_VLAN]);
             }
     
             if (IS_TUNNELMAP_SET_VRF(mapper_list))
             {
-                remove_tunnel_map(ids_.tunnel_decap_id[TUNNEL_MAP_T_VIRTUAL_ROUTER]);
-                remove_tunnel_map(ids_.tunnel_encap_id[TUNNEL_MAP_T_VIRTUAL_ROUTER]);
+                remove_mapper(ids_.tunnel_decap_id[TUNNEL_MAP_T_VIRTUAL_ROUTER]);
+                remove_mapper(ids_.tunnel_encap_id[TUNNEL_MAP_T_VIRTUAL_ROUTER]);
             }
     
             if (IS_TUNNELMAP_SET_BRIDGE(mapper_list))
             {
-                remove_tunnel_map(ids_.tunnel_decap_id[TUNNEL_MAP_T_BRIDGE]);
-                remove_tunnel_map(ids_.tunnel_encap_id[TUNNEL_MAP_T_BRIDGE]);
+                remove_mapper(ids_.tunnel_decap_id[TUNNEL_MAP_T_BRIDGE]);
+                remove_mapper(ids_.tunnel_encap_id[TUNNEL_MAP_T_BRIDGE]);
             }
         }
         else if (map_src == TUNNEL_MAP_USE_COMMON_DECAP_DEDICATED_ENCAP)
         {
             if (IS_TUNNELMAP_SET_VLAN(mapper_list))
             {
-                remove_tunnel_map(ids_.tunnel_encap_id[TUNNEL_MAP_T_VLAN]);
+                remove_mapper(ids_.tunnel_encap_id[TUNNEL_MAP_T_VLAN]);
             }
     
             if (IS_TUNNELMAP_SET_VRF(mapper_list))
             {
-                remove_tunnel_map(ids_.tunnel_encap_id[TUNNEL_MAP_T_VIRTUAL_ROUTER]);
+                remove_mapper(ids_.tunnel_encap_id[TUNNEL_MAP_T_VIRTUAL_ROUTER]);
             }
     
             if (IS_TUNNELMAP_SET_BRIDGE(mapper_list))
             {
-                remove_tunnel_map(ids_.tunnel_encap_id[TUNNEL_MAP_T_BRIDGE]);
+                remove_mapper(ids_.tunnel_encap_id[TUNNEL_MAP_T_BRIDGE]);
             }
         }
         else if (map_src == TUNNEL_MAP_USE_DECAP_ONLY)
         {
             if (IS_TUNNELMAP_SET_VLAN(mapper_list))
             {
-                remove_tunnel_map(ids_.tunnel_decap_id[TUNNEL_MAP_T_VLAN]);
+                remove_mapper(ids_.tunnel_decap_id[TUNNEL_MAP_T_VLAN]);
             }
     
             if (IS_TUNNELMAP_SET_VRF(mapper_list))
             {
-                remove_tunnel_map(ids_.tunnel_decap_id[TUNNEL_MAP_T_VIRTUAL_ROUTER]);
+                remove_mapper(ids_.tunnel_decap_id[TUNNEL_MAP_T_VIRTUAL_ROUTER]);
             }
     
             if (IS_TUNNELMAP_SET_BRIDGE(mapper_list))
             {
-                remove_tunnel_map(ids_.tunnel_decap_id[TUNNEL_MAP_T_BRIDGE]);
+                remove_mapper(ids_.tunnel_decap_id[TUNNEL_MAP_T_BRIDGE]);
             }
         }
     }
@@ -684,7 +791,7 @@ bool VxlanTunnel::deleteMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src)
         return false;
     }
 
-    return true;
+    return success;
 }
 
 bool VxlanTunnel::createMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src)
@@ -800,18 +907,40 @@ bool VxlanTunnel::createMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src)
 bool VxlanTunnel::deleteTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src, 
                                                                   bool with_term)
 {
+    bool success = true;
     try
     {
         VxlanTunnelOrch* tunnel_orch = gDirectory.get<VxlanTunnelOrch*>();
  
         if (with_term)
         {
-            remove_tunnel_termination(ids_.tunnel_term_id);
+            if (!remove_tunnel_termination(ids_.tunnel_term_id))
+            {
+                success = false;
+            }
+            else
+            {
+                ids_.tunnel_term_id = SAI_NULL_OBJECT_ID;
+            }
         }
-  
-        tunnel_orch->removeTunnelFromFlexCounter(ids_.tunnel_id, tunnel_name_);
-        remove_tunnel(ids_.tunnel_id);
-        deleteMapperHw(mapper_list, map_src);
+
+        if (ids_.tunnel_id != SAI_NULL_OBJECT_ID)
+        {
+            tunnel_orch->removeTunnelFromFlexCounter(ids_.tunnel_id, tunnel_name_);
+            if (!remove_tunnel(ids_.tunnel_id))
+            {
+                success = false;
+            }
+            else
+            {
+                ids_.tunnel_id = SAI_NULL_OBJECT_ID;
+            }
+        }
+
+        if (!deleteMapperHw(mapper_list, map_src))
+        {
+            success = false;
+        }
     }
 
     catch (const std::runtime_error& error)
@@ -820,8 +949,12 @@ bool VxlanTunnel::deleteTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src,
         return false;
     }
 
-    active_ = false;
+    if (!success)
+    {
+        return false;
+    }
 
+    active_ = false;
     return true;
 }
 
@@ -849,17 +982,36 @@ bool VxlanTunnel::createTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src,
             SWSS_LOG_WARN("creation src = %d",src_creation_);
         }
 
-        ids_.tunnel_id = create_tunnel(&ids_, &ips, ip, gUnderlayIfId, p2p, encap_ttl);
+        ids_.tunnel_id = create_tunnel(&ids_, &ips, ip, gUnderlayIfId, p2p, decap_ttl_mode_, encap_ttl);
 
         if (ids_.tunnel_id != SAI_NULL_OBJECT_ID)
         {
             tunnel_orch->addTunnelToFlexCounter(ids_.tunnel_id, tunnel_name_);
+        }
+        else
+        {
+            // Undo changes in createMapperHw if create_tunnel fails.
+            deleteMapperHw(mapper_list, map_src);
+            ids_.tunnel_id = SAI_NULL_OBJECT_ID;
+            ids_.tunnel_term_id = SAI_NULL_OBJECT_ID;
+            active_ = false;
+            return false;
         }
 
         if (with_term)
         {
             ids_.tunnel_term_id = create_tunnel_termination(ids_.tunnel_id, ips, 
                                                             ip, gVirtualRouterId);
+            if (ids_.tunnel_term_id == SAI_NULL_OBJECT_ID)
+            {
+                // Undo changes if create_tunnel_termination fails
+                tunnel_orch->removeTunnelFromFlexCounter(ids_.tunnel_id, tunnel_name_);
+                remove_tunnel(ids_.tunnel_id);
+                deleteMapperHw(mapper_list, map_src);
+                ids_.tunnel_id = SAI_NULL_OBJECT_ID;
+                active_ = false;
+                return false;
+            }
         }
 
         active_ = true;
@@ -877,21 +1029,22 @@ bool VxlanTunnel::createTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src,
 
 void VxlanTunnel::deletePendingSIPTunnel()
 {
-   VxlanTunnelOrch* tunnel_orch = gDirectory.get<VxlanTunnelOrch*>();
-   bool dip_tunnels_used  = tunnel_orch->isDipTunnelsSupported();
+    if (!del_tnl_hw_pending || vlan_vrf_vni_count != 0 || isTunnelReferenced())
+    {
+        return;
+    }
 
-   if ((!dip_tunnels_used || getDipTunnelCnt() == 0) && del_tnl_hw_pending)
-   {
-       uint8_t mapper_list=0;
+    uint8_t mapper_list = 0;
+    TUNNELMAP_SET_VLAN(mapper_list);
+    TUNNELMAP_SET_VRF(mapper_list);
+    if (!deleteTunnelHw(mapper_list, TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP))
+    {
+        SWSS_LOG_WARN("Failed to remove the pending SIP Tunnel HW; deletion remains pending");
+        return;
+    }
 
-       TUNNELMAP_SET_VLAN(mapper_list);
-       TUNNELMAP_SET_VRF(mapper_list);
-       deleteTunnelHw(mapper_list, TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP);
-       del_tnl_hw_pending = false;
-       SWSS_LOG_INFO("Removing SIP Tunnel HW which is pending");
-   }
-
-   return;
+    del_tnl_hw_pending = false;
+    SWSS_LOG_INFO("Removed SIP Tunnel HW which was pending");
 }
 
 int VxlanTunnel::getDipTunnelCnt()
@@ -1063,10 +1216,18 @@ void VxlanTunnel::updateRemoteEndPointIpRef(const std::string remote_vtep, bool 
 
         SWSS_LOG_DEBUG("Decrementing remote end point %s reference to %d", remote_vtep.c_str(),
                        it->second.ip_refcnt);
-        if (it->second.ip_refcnt == 0)
-        {
-             tnl_users_.erase(remote_vtep);
-        }
+        // tnl_users_.erase should be done by the caller after checking
+        // related cleanup dependencies
+    }
+}
+
+void VxlanTunnel::eraseRemoteEndPoint(const std::string remote_vtep)
+{
+    auto it = tnl_users_.find(remote_vtep);
+    if (it != tnl_users_.end())
+    {
+        tnl_users_.erase(it);
+        SWSS_LOG_INFO("Erased remote endpoint %s from tnl_users_", remote_vtep.c_str());
     }
 }
 
@@ -1086,13 +1247,18 @@ bool VxlanTunnel::createDynamicDIPTunnel(const std::string dip, tunnel_user_t us
         dip_tunnel = (new VxlanTunnel(tunnel_name, src_ip_, dipaddr, TNL_CREATION_SRC_EVPN));
         tunnel_orch->addTunnel(tunnel_name,dip_tunnel);
 
+        TUNNELMAP_SET_VLAN(mapper_list);
+        TUNNELMAP_SET_VRF(mapper_list);
+        if (!dip_tunnel->createTunnelHw(mapper_list,TUNNEL_MAP_USE_COMMON_ENCAP_DECAP, false))
+        {
+            SWSS_LOG_ERROR("Failed to create P2P Tunnel remote IP %s", dip.c_str());
+            tunnel_orch->delTunnel(tunnel_name);
+            return false;
+        }
+
         memset(&tnl_refcnts,0,sizeof(tunnel_refcnt_t));
         updateRemoteEndPointRefCnt(true,tnl_refcnts,usr);
         tnl_users_[dip] = tnl_refcnts;
-
-        TUNNELMAP_SET_VLAN(mapper_list);
-        TUNNELMAP_SET_VRF(mapper_list);
-        dip_tunnel->createTunnelHw(mapper_list,TUNNEL_MAP_USE_COMMON_ENCAP_DECAP, false);
         SWSS_LOG_NOTICE("Created P2P Tunnel remote IP %s ", dip.c_str());
     }
     else 
@@ -1166,6 +1332,29 @@ bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t us
     return true;
 }
 
+void VxlanTunnel::cleanupDynamicDIPTunnel(const std::string remote_vtep)
+{
+    Port tunnelPort;
+    string port_tunnel_name;
+    VxlanTunnelOrch* vxlan_orch = gDirectory.get<VxlanTunnelOrch*>();
+    int ref_cnt = this->getRemoteEndPointRefCnt(remote_vtep);
+
+    SWSS_LOG_DEBUG("DIP:%s diprefcnt = %d",
+                  remote_vtep.c_str(), ref_cnt);
+    if (ref_cnt == 0) {
+        port_tunnel_name =
+            vxlan_orch->getTunnelPortName(remote_vtep);
+        if (gPortsOrch->getPort(port_tunnel_name,tunnelPort) &&
+            tunnelPort.m_fdb_count == 0 &&
+            tunnelPort.m_type == Port::TUNNEL) {
+            vxlan_orch->deleteTunnelPort(tunnelPort);
+        } else {
+            this->deleteDynamicDIPTunnel(remote_vtep,
+                                         TUNNEL_USER_IMR, false);
+        }
+    }
+}
+
 //------------------- VxlanTunnelOrch Implementation --------------------------//
 
 VxlanTunnelOrch::VxlanTunnelOrch(DBConnector *statedb, DBConnector *db, const std::string& tableName) :
@@ -1230,6 +1419,12 @@ VxlanTunnelOrch::VxlanTunnelOrch(DBConnector *statedb, DBConnector *db, const st
     auto executorT = new ExecutableTimer(m_FlexCounterUpdTimer, this, "FLEX_COUNTER_UPD_TIMER");
     Orch::addExecutor(executorT);
 
+}
+
+VxlanTunnelOrch::~VxlanTunnelOrch()
+{
+    vxlan_tunnel_table_.clear();
+    vtep_table_.clear();
 }
 
 void VxlanTunnelOrch::doTask(SelectableTimer &timer)
@@ -1352,10 +1547,16 @@ VxlanTunnelOrch::createNextHopTunnel(string tunnelName, IpAddress& ipAddr,
         macptr = &mac;
     }
 
-    if (create_nexthop_tunnel(host_ip, vni, macptr, tunnel_id, &nh_id) != SAI_STATUS_SUCCESS)
+    sai_status_t status = create_nexthop_tunnel(host_ip, vni, macptr, tunnel_id, &nh_id);
+    if (status != SAI_STATUS_SUCCESS)
     {
-        string err_msg = "NH tunnel create failed for " + ipAddr.to_string() + " " + to_string(vni);
-        throw std::runtime_error(err_msg);
+        // handleSaiCreateStatus() maps some statuses (e.g. ITEM_NOT_FOUND) to task_success,
+        // but no next hop exists and sairedis has already released nh_id, so never cache it.
+        handleSaiCreateStatus(SAI_API_NEXT_HOP, status);
+        SWSS_LOG_ERROR("NH vxlan tunnel create failed for %s, ip %s, mac %s, vni %d, rv:%d",
+                    tunnelName.c_str(), ipAddr.to_string().c_str(),
+                    macAddress.to_string().c_str(), vni, status);
+        return SAI_NULL_OBJECT_ID;
     }
 
     //Store the nh tunnel id
@@ -1398,6 +1599,7 @@ bool VxlanTunnelOrch::createVxlanTunnelMap(string tunnelName, tunnel_map_type_t 
     }
 
     auto tunnel_obj = getVxlanTunnel(tunnelName);
+    bool tunnel_created = false;
 
     if (!tunnel_obj->isActive())
     {
@@ -1406,13 +1608,21 @@ bool VxlanTunnelOrch::createVxlanTunnelMap(string tunnelName, tunnel_map_type_t 
             uint8_t mapper_list = 0;
             TUNNELMAP_SET_VLAN(mapper_list);
             TUNNELMAP_SET_VRF(mapper_list);
-            tunnel_obj->createTunnelHw(mapper_list, TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP , true, encap_ttl);
+            tunnel_created = tunnel_obj->createTunnelHw(mapper_list, TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP , true, encap_ttl);
+            if (!tunnel_created)
+            {
+                return false;
+            }
         }
         else if (map == TUNNEL_MAP_T_BRIDGE)
         {
             uint8_t mapper_list = 0;
             TUNNELMAP_SET_BRIDGE(mapper_list);
-            tunnel_obj->createTunnelHw(mapper_list,  TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP, true, encap_ttl);
+            tunnel_created = tunnel_obj->createTunnelHw(mapper_list,  TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP, true, encap_ttl);
+            if (!tunnel_created)
+            {
+                return false;
+            }
         }
     }
 
@@ -1498,6 +1708,92 @@ bool VxlanTunnelOrch::removeVxlanTunnelMap(string tunnelName, uint32_t vni)
     return true;
 }
 
+bool VxlanTunnelOrch::removeTunnelMapReference(const string& tunnelName)
+{
+    SWSS_LOG_ENTER();
+
+    if (!isTunnelExists(tunnelName))
+    {
+        SWSS_LOG_ERROR("Vxlan tunnel '%s' doesn't exist", tunnelName.c_str());
+        return false;
+    }
+
+    auto tunnel_obj = getVxlanTunnel(tunnelName);
+    if (tunnel_obj->vlan_vrf_vni_count == 0)
+    {
+        SWSS_LOG_ERROR("Vxlan tunnel '%s' has no map reference to remove", tunnelName.c_str());
+        return true;
+    }
+
+    tunnel_obj->vlan_vrf_vni_count--;
+    SWSS_LOG_NOTICE("Vxlan tunnel '%s' VNI map reference count = %u",
+                    tunnelName.c_str(), tunnel_obj->vlan_vrf_vni_count);
+
+    if (tunnel_obj->vlan_vrf_vni_count != 0)
+    {
+        return true;
+    }
+
+    // Once the final local map is gone, retain explicit cleanup ownership until
+    // every software and hardware object has been removed successfully.
+    tunnel_obj->del_tnl_hw_pending = true;
+    if (tunnel_obj->isTunnelReferenced())
+    {
+        if (isDipTunnelsSupported())
+        {
+            SWSS_LOG_WARN("Postponing the SIP Tunnel HW deletion DIP Tunnel count = %d",
+                          tunnel_obj->getDipTunnelCnt());
+        }
+        else
+        {
+            SWSS_LOG_WARN("Postponing the SIP Tunnel HW deletion while remote references remain");
+        }
+        return true;
+    }
+
+    return cleanupPendingTunnel(tunnelName);
+}
+
+bool VxlanTunnelOrch::cleanupPendingTunnel(const string& tunnelName)
+{
+    if (!isTunnelExists(tunnelName))
+    {
+        SWSS_LOG_ERROR("Vxlan tunnel '%s' doesn't exist", tunnelName.c_str());
+        return false;
+    }
+
+    auto tunnel_obj = getVxlanTunnel(tunnelName);
+    if (!tunnel_obj->del_tnl_hw_pending)
+    {
+        return true;
+    }
+
+    if (tunnel_obj->vlan_vrf_vni_count != 0 || tunnel_obj->isTunnelReferenced())
+    {
+        return false;
+    }
+
+    if (!isDipTunnelsSupported())
+    {
+        Port tunnelPort;
+        const auto src_vtep = tunnel_obj->getSrcIP().to_string();
+        const auto port_tunnel_name = getTunnelPortName(src_vtep, true);
+        if (gPortsOrch->getPort(port_tunnel_name, tunnelPort))
+        {
+            if (!gPortsOrch->removeBridgePort(tunnelPort))
+            {
+                SWSS_LOG_ERROR("Remove Bridge port failed for source vtep = %s fdbcount = %d",
+                               port_tunnel_name.c_str(), tunnelPort.m_fdb_count);
+                return false;
+            }
+            gPortsOrch->removeTunnel(tunnelPort);
+        }
+    }
+
+    tunnel_obj->deletePendingSIPTunnel();
+    return !tunnel_obj->del_tnl_hw_pending;
+}
+
 bool VxlanTunnelOrch::addOperation(const Request& request)
 {
     SWSS_LOG_ENTER();
@@ -1524,6 +1820,24 @@ bool VxlanTunnelOrch::addOperation(const Request& request)
 	}
     }
     const auto& tunnel_name = request.getKeyString(0);
+    VxlanTunnelTTLMode ttl_mode = VxlanTunnelTTLMode::NOT_SET;
+    if (attr_names.find("ttl_mode") != attr_names.end())
+    {
+        string ttl_mode_str = request.getAttrString("ttl_mode");
+        if (ttl_mode_str == "uniform")
+        {
+            ttl_mode = VxlanTunnelTTLMode::UNIFORM;
+        }
+        else if (ttl_mode_str == "pipe")
+        {
+            ttl_mode = VxlanTunnelTTLMode::PIPE;
+        }
+        else
+        {
+            SWSS_LOG_ERROR("Invalid ttl_mode '%s' for the VxLAN tunnel '%s'", ttl_mode_str.c_str(), tunnel_name.c_str());
+            return true;
+        }
+    }
 
     if (isTunnelExists(tunnel_name))
     {
@@ -1531,7 +1845,7 @@ bool VxlanTunnelOrch::addOperation(const Request& request)
         return true;
     }
 
-    vxlan_tunnel_table_[tunnel_name] = std::unique_ptr<VxlanTunnel>(new VxlanTunnel(tunnel_name, src_ip, dst_ip, TNL_CREATION_SRC_CLI));
+    vxlan_tunnel_table_[tunnel_name] = std::unique_ptr<VxlanTunnel>(new VxlanTunnel(tunnel_name, src_ip, dst_ip, TNL_CREATION_SRC_CLI, ttl_mode));
 
     SWSS_LOG_NOTICE("Vxlan tunnel '%s' was added", tunnel_name.c_str());
     return true;
@@ -1596,13 +1910,19 @@ bool  VxlanTunnelOrch::addTunnelUser(const std::string remote_vtep, uint32_t vni
         return true;
     }
 
-    vtep_ptr->createDynamicDIPTunnel(remote_vtep, usr);
+    if (!vtep_ptr->createDynamicDIPTunnel(remote_vtep, usr))
+    {
+        return false;
+    }
 
     getTunnelNameFromDIP(remote_vtep, tunnel_name);
     dip_tunnel = getVxlanTunnel(tunnel_name);
 
-    SWSS_LOG_NOTICE("diprefcnt for remote %s = %d",
-                     remote_vtep.c_str(), vtep_ptr->getRemoteEndPointRefCnt(remote_vtep));
+    SWSS_LOG_NOTICE("diprefcnt for remote %s = %d [imr:%d ip:%d]",
+                     remote_vtep.c_str(),
+                     vtep_ptr->getRemoteEndPointRefCnt(remote_vtep),
+                     vtep_ptr->getRemoteEndPointIMRRefCnt(remote_vtep),
+                     vtep_ptr->getRemoteEndPointIPRefCnt(remote_vtep));
 
     if (!getTunnelPort(remote_vtep, tunport))
     {
@@ -1610,7 +1930,13 @@ bool  VxlanTunnelOrch::addTunnelUser(const std::string remote_vtep, uint32_t vni
         auto port_tunnel_name = getTunnelPortName(remote_vtep);
         gPortsOrch->addTunnel(port_tunnel_name,dip_tunnel->getTunnelId(), false);
         gPortsOrch->getPort(port_tunnel_name,tunnelPort);
-        gPortsOrch->addBridgePort(tunnelPort);
+        if (!gPortsOrch->addBridgePort(tunnelPort))
+        {
+            SWSS_LOG_ERROR("Failed to add bridge port for remote VTEP %s", remote_vtep.c_str());
+            gPortsOrch->removeTunnel(tunnelPort);
+            vtep_ptr->deleteDynamicDIPTunnel(remote_vtep, usr);
+            return false;
+        }
     }
 
     return true;
@@ -1641,6 +1967,11 @@ bool  VxlanTunnelOrch::delTunnelUser(const std::string remote_vtep, uint32_t vni
         port_tunnel_name = getTunnelPortName(vtep_ptr->getSrcIP().to_string(), true);
         gPortsOrch->getPort(port_tunnel_name,tunnelPort);
         vtep_ptr->updateRemoteEndPointIpRef(remote_vtep, false);
+        // Clean up tnl_users_ entry if refcount reaches zero
+        if (vtep_ptr->getRemoteEndPointRefCnt(remote_vtep) == 0)
+        {
+            vtep_ptr->eraseRemoteEndPoint(remote_vtep);
+        }
         if (vtep_ptr->del_tnl_hw_pending && !vtep_ptr->isTunnelReferenced())
         {
             ret = gPortsOrch->removeBridgePort(tunnelPort);
@@ -1657,9 +1988,9 @@ bool  VxlanTunnelOrch::delTunnelUser(const std::string remote_vtep, uint32_t vni
     }
 
     port_tunnel_name = getTunnelPortName(remote_vtep);
-    gPortsOrch->getPort(port_tunnel_name,tunnelPort);
-    if ((vtep_ptr->getRemoteEndPointRefCnt(remote_vtep) == 1) &&
-       tunnelPort.m_fdb_count == 0)
+    if (gPortsOrch->getPort(port_tunnel_name,tunnelPort) &&
+        (vtep_ptr->getRemoteEndPointRefCnt(remote_vtep) == 1) &&
+        tunnelPort.m_fdb_count == 0)
     {
         ret = gPortsOrch->removeBridgePort(tunnelPort);
         if (!ret) 
@@ -1926,7 +2257,7 @@ bool VxlanTunnelMapOrch::addOperation(const Request& request)
     }
 
     auto vni_id  = static_cast<sai_uint32_t>(request.getAttrUint("vni"));
-    if (vni_id >= MAX_VNI_ID)
+    if (vni_id > MAX_VNI_ID)
     {
         SWSS_LOG_ERROR("Vxlan tunnel map vni id is too big: %d", vni_id);
         return true;
@@ -1948,8 +2279,11 @@ bool VxlanTunnelMapOrch::addOperation(const Request& request)
     // process this add event when the deletion is complete. 
     if (tunnel_obj->del_tnl_hw_pending)
     {
-        SWSS_LOG_WARN("Tunnel Mapper deletion is pending");
-        return false;
+        if (!tunnel_orch->cleanupPendingTunnel(tunnel_name))
+        {
+            SWSS_LOG_WARN("Tunnel Mapper deletion is pending");
+            return false;
+        }
     }
 
     if (!tunnel_obj->isActive())
@@ -1958,7 +2292,12 @@ bool VxlanTunnelMapOrch::addOperation(const Request& request)
         uint8_t mapper_list = 0;
         TUNNELMAP_SET_VLAN(mapper_list);
         TUNNELMAP_SET_VRF(mapper_list);
-        tunnel_obj->createTunnelHw(mapper_list,TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP);
+        bool tunnel_created = tunnel_obj->createTunnelHw(mapper_list,
+                                            TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP);
+        if (!tunnel_created)
+        {
+            return false;
+        }
         if (!tunnel_orch->isDipTunnelsSupported())
         {
             Port tunPort;
@@ -2024,6 +2363,15 @@ bool VxlanTunnelMapOrch::delOperation(const Request& request)
 
     if (!isTunnelMapExists(full_tunnel_map_entry_name))
     {
+        if (tunnel_orch->isTunnelExists(tunnel_name))
+        {
+            auto tunnel_obj = tunnel_orch->getVxlanTunnel(tunnel_name);
+            if (tunnel_obj->del_tnl_hw_pending)
+            {
+                return tunnel_orch->cleanupPendingTunnel(tunnel_name);
+            }
+        }
+
         SWSS_LOG_WARN("Vxlan tunnel map '%s' doesn't exist", full_tunnel_map_entry_name.c_str());
         return true;
     }
@@ -2056,63 +2404,7 @@ bool VxlanTunnelMapOrch::delOperation(const Request& request)
         return false;
     }
 
-    auto tunnel_obj = tunnel_orch->getVxlanTunnel(tunnel_name);
-    tunnel_obj->vlan_vrf_vni_count--;
-
-    SWSS_LOG_NOTICE("vni count = %d",tunnel_obj->vlan_vrf_vni_count);
-
-    // Update the map count and if this is the last mapping entry 
-    // make SAI calls to delete the tunnel and tunnel termination objects.
-
-    if (tunnel_obj->vlan_vrf_vni_count == 0)
-    {
-      Port tunnelPort;
-      auto src_vtep = tunnel_obj->getSrcIP().to_string();
-      auto port_tunnel_name = tunnel_orch->getTunnelPortName(src_vtep, true);
-      bool ret;
-
-      // If there are Dynamic DIP Tunnels referring to this SIP Tunnel 
-      // then mark it as pending for delete. 
-      if (!tunnel_obj->isTunnelReferenced())
-      {
-          if (!tunnel_orch->isDipTunnelsSupported())
-          {
-              ret = gPortsOrch->getPort(port_tunnel_name, tunnelPort);
-              if (!ret)
-              {
-                  SWSS_LOG_ERROR("Get port failed for source vtep %s", port_tunnel_name.c_str());
-                  return true;
-              }
-              ret = gPortsOrch->removeBridgePort(tunnelPort);
-              if (!ret)
-              {
-                  SWSS_LOG_ERROR("Remove Bridge port failed for source vtep = %s fdbcount = %d",
-                                 port_tunnel_name.c_str(), tunnelPort.m_fdb_count);
-                  return true;
-              }
-              gPortsOrch->removeTunnel(tunnelPort);
-          }
-          uint8_t mapper_list=0;
-          TUNNELMAP_SET_VLAN(mapper_list);
-          TUNNELMAP_SET_VRF(mapper_list);
-          tunnel_obj->deleteTunnelHw(mapper_list, TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP);
-      }
-      else
-      {
-          tunnel_obj->del_tnl_hw_pending = true;
-          if (tunnel_orch->isDipTunnelsSupported())
-          {
-              SWSS_LOG_WARN("Postponing the SIP Tunnel HW deletion DIP Tunnel count = %d",
-                          tunnel_obj->getDipTunnelCnt());
-          }
-          else
-          {
-              gPortsOrch->getPort(port_tunnel_name, tunnelPort);
-              SWSS_LOG_WARN("Postponing the SIP Tunnel HW deletion Remote reference count = %d",
-                            gPortsOrch->getBridgePortReferenceCount(tunnelPort));
-          }
-      }
-    }
+    const bool cleanup_complete = tunnel_orch->removeTunnelMapReference(tunnel_name);
 
     vector<string> map_entries = tokenize(tunnel_map_entry_name, '_');
     SWSS_LOG_INFO("Vxlan tunnel map '%s' size %zu", tunnel_map_entry_name.c_str(), 
@@ -2131,7 +2423,7 @@ bool VxlanTunnelMapOrch::delOperation(const Request& request)
     SWSS_LOG_NOTICE("Vxlan tunnel map entry '%s' for tunnel '%s' was removed",
                    tunnel_map_entry_name.c_str(), tunnel_name.c_str());
 
-    return true;
+    return cleanup_complete;
 }
 
 //------------------- VXLAN_VRF_MAP Table --------------------------//
@@ -2153,7 +2445,7 @@ bool VxlanVrfMapOrch::addOperation(const Request& request)
     }
 
     auto vni_id  = static_cast<sai_uint32_t>(request.getAttrUint("vni"));
-    if (vni_id >= MAX_VNI_ID)
+    if (vni_id > MAX_VNI_ID)
     {
         SWSS_LOG_ERROR("Vxlan vni id is too big: %d", vni_id);
         return true;
@@ -2172,16 +2464,72 @@ bool VxlanVrfMapOrch::addOperation(const Request& request)
     string vrf_name = request.getAttrString("vrf");
     VRFOrch* vrf_orch = gDirectory.get<VRFOrch*>();
 
+    for (const auto& mapping : vxlan_vrf_table_)
+    {
+        const auto& existing = mapping.second;
+        if ((existing.vni_id == vni_id) && (existing.vrf_name != vrf_name))
+        {
+            SWSS_LOG_INFO("Deferring VNI %u for VRF '%s'; VXLAN map '%s' currently assigns it to VRF '%s'",
+                          vni_id, vrf_name.c_str(), mapping.first.c_str(), existing.vrf_name.c_str());
+            return false;
+        }
+
+        if (existing.vrf_name == vrf_name)
+        {
+            /*
+             * A supported VNI replacement is expressed as an explicit DEL of
+             * the old mapping followed by a SET for a different key.  APP_DB
+             * key ordering can present that SET before the old DEL.  Keep the
+             * SET pending so it is retried after the old mapping is removed;
+             * consuming it here would leave APP_DB intent without hardware.
+             */
+            SWSS_LOG_INFO("Deferring VXLAN mapping '%s' for VRF '%s' while existing map '%s' is removed",
+                          full_map_entry_name.c_str(), vrf_name.c_str(), mapping.first.c_str());
+            return false;
+        }
+    }
+
+    bool takeover_pending_delete = false;
+
     SWSS_LOG_NOTICE("VRF VNI mapping '%s' update vrf %s, vni %d",
             full_map_entry_name.c_str(), vrf_name.c_str(), vni_id);
     if (vrf_orch->isVRFexists(vrf_name))
     {
+        if (tunnel_obj->del_tnl_hw_pending)
+        {
+            if (tunnel_obj->isActive() && tunnel_obj->isTunnelReferenced())
+            {
+                /*
+                 * Hardware deletion is only postponed by remote users. Keep
+                 * the still-active tunnel and cancel deletion after the new
+                 * local map has been created successfully.
+                 */
+                takeover_pending_delete = true;
+            }
+            else
+            {
+                /*
+                 * No remote user can take over the tunnel. Drive the retained
+                 * cleanup work before recreating it for this mapping.
+                 */
+                if (!tunnel_orch->cleanupPendingTunnel(tunnel_name))
+                {
+                    return false;
+                }
+            }
+        }
+
         if (!tunnel_obj->isActive()) 
         {
             uint8_t mapper_list = 0;
             TUNNELMAP_SET_VLAN(mapper_list);
             TUNNELMAP_SET_VRF(mapper_list);
-            tunnel_obj->createTunnelHw(mapper_list,TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP);
+            bool tunnel_created = tunnel_obj->createTunnelHw(mapper_list,
+                                                TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP);
+            if (!tunnel_created)
+            {
+                return false;
+            }
             if (!tunnel_orch->isDipTunnelsSupported())
             {
                 Port tunPort;
@@ -2205,6 +2553,7 @@ bool VxlanVrfMapOrch::addOperation(const Request& request)
 
     const auto tunnel_map_entry_name = request.getKeyString(1);
     vrf_map_entry_t entry;
+    entry.vrf_name = vrf_name;
     try
     {
         entry.isL2Vni = vxlan_tun_map_orch->isVniVlanMapExists(vni_id, vniVlanMapName, &tnl_map_entry_id, &vlan_id);
@@ -2214,6 +2563,11 @@ bool VxlanVrfMapOrch::addOperation(const Request& request)
             entry.vniVlanMapName = vniVlanMapName;
             entry.vlan_id = vlan_id;
             remove_tunnel_map_entry(tnl_map_entry_id);
+            // The VLAN map remains configured, but its SAI entry is owned by
+            // the L3 mapping until that mapping is removed.  Do not retain the
+            // OID of the entry that was just deleted.
+            vxlan_tun_map_orch->updateTnlMapId(
+                entry.vniVlanMapName, SAI_NULL_OBJECT_ID);
             SWSS_LOG_DEBUG("remove_tunnel_map_entry name %s, vlan %d, vni %d\n", entry.vniVlanMapName.c_str(), entry.vlan_id, entry.vni_id);
         }
         /*
@@ -2224,11 +2578,38 @@ bool VxlanVrfMapOrch::addOperation(const Request& request)
         entry.decap_id = tunnel_obj->addDecapMapperEntry(vrf_id, vni_id);
         vrf_orch->increaseVrfRefCount(vrf_name);
 
+        /* Mark the VNI as L3 early so that VxlanTunnelMapOrch::addOperation
+         * (which may run before VRFOrch::updateVrfVNIMap) will see this VNI
+         * as L3 and skip creating the L2 SAI tunnel map entry. Having both
+         * L2 and L3 decap entries for the same VNI on the ASIC is not
+         * supported.
+         */
+        vrf_orch->markVniAsL3(vni_id);
+
+        /*
+         * A VRF-to-VNI map is a live user of the shared SIP tunnel just like
+         * a VLAN-to-VNI map.  Baseline VxlanVrfMapOrch did not account for
+         * this reference, so deleting the last L2 map could drive the count
+         * to zero and delete/recreate the tunnel underneath live L3 mapper
+         * entries.  The recreated tunnel owns different mapper OIDs, leaving
+         * the surviving VRF entries attached to the deleted mapper objects.
+         */
+        tunnel_obj->vlan_vrf_vni_count++;
+        SWSS_LOG_INFO("vni count increased to %d",
+                      tunnel_obj->vlan_vrf_vni_count);
+
         SWSS_LOG_DEBUG("Vxlan tunnel encap entry '%" PRIx64 "' decap entry '0x%" PRIx64 "'",
                 entry.encap_id, entry.decap_id);
 
         vxlan_vrf_table_[full_map_entry_name] = entry;
         vxlan_vrf_tunnel_[vrf_name] = tunnel_obj->getTunnelId();
+
+        if (takeover_pending_delete)
+        {
+            tunnel_obj->del_tnl_hw_pending = false;
+            SWSS_LOG_NOTICE("Vxlan tunnel '%s' pending deletion cancelled by VRF VNI mapping '%s'",
+                            tunnel_name.c_str(), full_map_entry_name.c_str());
+        }
     }
     catch(const std::runtime_error& error)
     {
@@ -2250,23 +2631,33 @@ bool VxlanVrfMapOrch::delOperation(const Request& request)
     VxlanTunnelOrch* tunnel_orch = gDirectory.get<VxlanTunnelOrch*>();
     VxlanTunnelMapOrch* vxlan_tun_map_orch = gDirectory.get<VxlanTunnelMapOrch*>();
     const auto full_map_entry_name = request.getFullKey();
+    const auto tunnel_name = request.getKeyString(0);
     std::string vniVlanMapName;
     uint32_t vlan_id = 0;
     sai_object_id_t tnl_map_entry_id = SAI_NULL_OBJECT_ID;
 
     if (!isVrfMapExists(full_map_entry_name))
     {
-        SWSS_LOG_ERROR("VxlanVrfMapOrch Vxlan map '%s' do not exist", full_map_entry_name.c_str());
-        return false;
+        if (tunnel_orch->isTunnelExists(tunnel_name))
+        {
+            auto tunnel_obj = tunnel_orch->getVxlanTunnel(tunnel_name);
+            if (tunnel_obj->del_tnl_hw_pending)
+            {
+                return tunnel_orch->cleanupPendingTunnel(tunnel_name);
+            }
+        }
+
+        /*
+         * A delete for an already-absent mapping is complete.  Retrying it
+         * can leave an older DEL ahead of a newer SET for the same key and
+         * remove the newly-created mapping on the next orchestration pass.
+         */
+        SWSS_LOG_NOTICE("VxlanVrfMapOrch Vxlan map '%s' is already absent", full_map_entry_name.c_str());
+        return true;
     }
 
-    size_t pos = full_map_entry_name.find("Vrf");
-    if (pos == string::npos) 
-    {
-        SWSS_LOG_ERROR("VxlanVrfMapOrch no VRF in Vxlan map '%s'", full_map_entry_name.c_str());
-        return false;
-    }
-    string vrf_name = full_map_entry_name.substr(pos);
+    vrf_map_entry_t entry = vxlan_vrf_table_.at(full_map_entry_name);
+    const string& vrf_name = entry.vrf_name;
 
     if (!vrf_orch->isVRFexists(vrf_name))
     {
@@ -2274,38 +2665,37 @@ bool VxlanVrfMapOrch::delOperation(const Request& request)
         return false;
     }
     SWSS_LOG_NOTICE("VxlanVrfMapOrch VRF VNI mapping '%s' remove vrf %s", full_map_entry_name.c_str(), vrf_name.c_str());
-    auto tunnel_name = request.getKeyString(0);
     auto tunnel_obj = tunnel_orch->getVxlanTunnel(tunnel_name);
+    bool cleanup_complete = true;
 
-    vrf_map_entry_t entry;
     try
     {
         /*
          * Remove encap and decap mapper
          */
-        entry = vxlan_vrf_table_[full_map_entry_name];
-
         SWSS_LOG_NOTICE("VxlanVrfMapOrch Vxlan tunnel VRF encap entry '%" PRIx64 "' decap entry '0x%" PRIx64 "'",
                 entry.encap_id, entry.decap_id);
+
+        // The VLAN map present when this VRF map was created may have been
+        // removed or replaced while the VNI was L3.  Restore only the current
+        // map, never the cached one.
+        entry.isL2Vni = vxlan_tun_map_orch->isVniVlanMapExists(
+            entry.vni_id, vniVlanMapName, &tnl_map_entry_id, &vlan_id);
+        SWSS_LOG_NOTICE("VxlanVrfMapOrch vni %d, isL2Vni %d\n", entry.vni_id, entry.isL2Vni);
+
+        if (entry.isL2Vni)
+        {
+            entry.vniVlanMapName = vniVlanMapName;
+            entry.vlan_id = vlan_id;
+            SWSS_LOG_DEBUG("add_tunnel_map_entry name %s, vlan %d, vni %d\n", entry.vniVlanMapName.c_str(), entry.vlan_id, entry.vni_id);
+        }
 
         remove_tunnel_map_entry(entry.encap_id);
         vrf_orch->decreaseVrfRefCount(vrf_name);
         remove_tunnel_map_entry(entry.decap_id);
         vrf_orch->decreaseVrfRefCount(vrf_name);
 
-        if (!entry.isL2Vni)
-        {
-            entry.isL2Vni = vxlan_tun_map_orch->isVniVlanMapExists(entry.vni_id, vniVlanMapName, &tnl_map_entry_id, &vlan_id);
-            SWSS_LOG_NOTICE("VxlanVrfMapOrch vni %d, isL2Vni %d\n", entry.vni_id, entry.isL2Vni);
-
-            if (entry.isL2Vni)
-            {
-                entry.vniVlanMapName = vniVlanMapName;
-                entry.vlan_id = vlan_id;
-                SWSS_LOG_DEBUG("add_tunnel_map_entry name %s, vlan %d, vni %d\n", entry.vniVlanMapName.c_str(), entry.vlan_id, entry.vni_id);
-            }
-        }
-        if(entry.isL2Vni)
+        if (entry.isL2Vni && tnl_map_entry_id == SAI_NULL_OBJECT_ID)
         {
             const auto tunnel_map_id = tunnel_obj->getDecapMapId(TUNNEL_MAP_T_VLAN);
             SWSS_LOG_NOTICE("Adding tunnel map entry. Tunnel: %s %s",tunnel_name.c_str(),entry.vniVlanMapName.c_str());
@@ -2320,6 +2710,8 @@ bool VxlanVrfMapOrch::delOperation(const Request& request)
 
         vxlan_vrf_table_.erase(full_map_entry_name);
         vxlan_vrf_tunnel_.erase(vrf_name);
+
+        cleanup_complete = tunnel_orch->removeTunnelMapReference(tunnel_name);
     }
     catch(const std::runtime_error& error)
     {
@@ -2328,7 +2720,7 @@ bool VxlanVrfMapOrch::delOperation(const Request& request)
         return false;
     }
 
-    return true;
+    return cleanup_complete;
 }
 
 //------------------- EVPN_REMOTE_VNI Table --------------------------//
@@ -2345,7 +2737,7 @@ bool EvpnRemoteVnip2pOrch::addOperation(const Request& request)
     sai_vlan_id_t vlan_id = (sai_vlan_id_t) stoi(vlan_name.substr(4));
 
     auto vni_id  = static_cast<sai_uint32_t>(request.getAttrUint("vni"));
-    if (vni_id >= MAX_VNI_ID)
+    if (vni_id > MAX_VNI_ID)
     {
         SWSS_LOG_ERROR("Vxlan tunnel map vni id is too big: %d", vni_id);
         return true;
@@ -2383,7 +2775,7 @@ bool EvpnRemoteVnip2pOrch::addOperation(const Request& request)
     VRFOrch* vrf_orch = gDirectory.get<VRFOrch*>();
     if (vrf_orch->isL3VniVlan(vni_id))
     {
-        SWSS_LOG_WARN("Ignoring remote VNI add for L3 VNI:%d, remote:%s", vni_id, remote_vtep.c_str());
+        SWSS_LOG_INFO("Ignoring remote VNI add for L3 VNI:%d, remote:%s", vni_id, remote_vtep.c_str());
         return false;
     }
 
@@ -2400,7 +2792,21 @@ bool EvpnRemoteVnip2pOrch::addOperation(const Request& request)
         }
     }
 
-    tunnel_orch->addTunnelUser(remote_vtep, vni_id, vlan_id, TUNNEL_USER_IMR);
+    /*
+     * The tunnel user reference is taken once per entry and kept while the VLAN member
+     * add is retried, so a retry does not take another reference or rebuild the tunnel.
+     */
+    auto pending_key = make_pair(vlan_id, remote_vtep);
+    if (m_pendingVlanMembers.find(pending_key) == m_pendingVlanMembers.end())
+    {
+        if (!tunnel_orch->addTunnelUser(remote_vtep, vni_id, vlan_id, TUNNEL_USER_IMR))
+        {
+            SWSS_LOG_WARN("Remote VNI add: tunnel to remote VTEP %s not available, vni %d vid %d",
+                          remote_vtep.c_str(), vni_id, vlan_id);
+            return false;
+        }
+        m_pendingVlanMembers.insert(pending_key);
+    }
 
     if (!tunnel_orch->getTunnelPort(remote_vtep,tunnelPort))
     {
@@ -2411,7 +2817,34 @@ bool EvpnRemoteVnip2pOrch::addOperation(const Request& request)
     // SAI Call to add tunnel to the VLAN flood domain
     // NOTE: does 'untagged' make the most sense here?
     string tagging_mode = "untagged";
-    gPortsOrch->addVlanMember(vlanPort, tunnelPort, tagging_mode);
+    if (!gPortsOrch->addVlanMember(vlanPort, tunnelPort, tagging_mode))
+    {
+        // A refused add is retried on every pass, so only the first failure of an entry is an ERROR.
+        if (m_vlanMemberFailureLogged.insert(pending_key).second)
+        {
+            SWSS_LOG_ERROR("Failed to add remote VTEP %s to the flood list of vid %d (vni %d), will retry",
+                           remote_vtep.c_str(), vlan_id, vni_id);
+        }
+        else
+        {
+            SWSS_LOG_DEBUG("Failed to add remote VTEP %s to the flood list of vid %d (vni %d), still retrying",
+                           remote_vtep.c_str(), vlan_id, vni_id);
+        }
+        return false;
+    }
+    m_vlanMemberFailureLogged.erase(pending_key);
+
+    /*
+     * PortsOrch also returns true for a failed create it does not retry. The entry is
+     * consumed, but keeps its tunnel user reference so that its DEL releases it.
+     */
+    if (!gPortsOrch->isVlanMember(vlanPort, tunnelPort))
+    {
+        SWSS_LOG_ERROR("Failed to add remote VTEP %s to the flood list of vid %d (vni %d), not retried",
+                       remote_vtep.c_str(), vlan_id, vni_id);
+        return true;
+    }
+    m_pendingVlanMembers.erase(pending_key);
 
     SWSS_LOG_INFO("remote_vtep=%s vni=%d vlanid=%d ",
                    remote_vtep.c_str(), vni_id, vlan_id);
@@ -2428,20 +2861,26 @@ bool EvpnRemoteVnip2pOrch::delOperation(const Request& request)
     // Extract DIP and tunnel
     auto remote_vtep = request.getKeyString(1);
 
-    // Extract VLAN and VNI
+    // Extract VLAN. A DEL carries no fields, so there is no VNI to read: the
+    // VLAN and the remote VTEP in the key identify the flood member.
     auto vlan_name = request.getKeyString(0);
     sai_vlan_id_t vlan_id = (sai_vlan_id_t)stoi(vlan_name.substr(4));
-
-    auto vni_id  = static_cast<sai_uint32_t>(request.getAttrUint("vni"));
-    if (vni_id >= MAX_VNI_ID)
-    {
-        SWSS_LOG_ERROR("Vxlan tunnel map vni id is too big: %d", vni_id);
-        return true;
-    }
 
     // SAI Call to add tunnel to the VLAN flood domain
 
     VxlanTunnelOrch* tunnel_orch = gDirectory.get<VxlanTunnelOrch*>();
+
+    m_vlanMemberFailureLogged.erase(make_pair(vlan_id, remote_vtep));
+
+    // The add took a tunnel user reference but never added the VLAN member: release it.
+    if (m_pendingVlanMembers.erase(make_pair(vlan_id, remote_vtep)))
+    {
+        SWSS_LOG_NOTICE("Remote VNI del: remote VTEP %s was never added to vid %d, releasing its tunnel",
+                        remote_vtep.c_str(), vlan_id);
+        // delTunnelUser() does not use the VNI.
+        return tunnel_orch->delTunnelUser(remote_vtep, 0, vlan_id, TUNNEL_USER_IMR);
+    }
+
     Port vlanPort, tunnelPort;
     if (!gPortsOrch->getVlanByVlanId(vlan_id, vlanPort))
     {
@@ -2486,10 +2925,10 @@ bool EvpnRemoteVnip2pOrch::delOperation(const Request& request)
                    vtep_ptr->getRemoteEndPointIMRRefCnt(remote_vtep),
                    tunnelPort.m_fdb_count );
 
-    ret = tunnel_orch->delTunnelUser(remote_vtep, vni_id, vlan_id, TUNNEL_USER_IMR);
+    ret = tunnel_orch->delTunnelUser(remote_vtep, 0, vlan_id, TUNNEL_USER_IMR);
 
-    SWSS_LOG_INFO("remote_vtep=%s vni=%d vlanid=%d ",
-                   remote_vtep.c_str(), vni_id, vlan_id);
+    SWSS_LOG_INFO("remote_vtep=%s vlanid=%d ",
+                   remote_vtep.c_str(), vlan_id);
 
 
     return ret;
@@ -2508,7 +2947,7 @@ bool EvpnRemoteVnip2mpOrch::addOperation(const Request& request)
     sai_vlan_id_t vlan_id = to_uint<sai_vlan_id_t>(vlan_name.substr(4), MIN_VLAN_ID, MAX_VLAN_ID);
 
     auto vni_id  = static_cast<sai_uint32_t>(request.getAttrUint("vni"));
-    if (vni_id >= MAX_VNI_ID)
+    if (vni_id > MAX_VNI_ID)
     {
         SWSS_LOG_ERROR("Vxlan tunnel map vni id is too big: %d", vni_id);
         return true;
@@ -2545,7 +2984,7 @@ bool EvpnRemoteVnip2mpOrch::addOperation(const Request& request)
     VRFOrch* vrf_orch = gDirectory.get<VRFOrch*>();
     if (vrf_orch->isL3VniVlan(vni_id))
     {
-        SWSS_LOG_WARN("Ignoring remote VNI add for L3 VNI:%d, remote:%s", vni_id, end_point_ip.c_str());
+        SWSS_LOG_INFO("Ignoring remote VNI add for L3 VNI:%d, remote:%s", vni_id, end_point_ip.c_str());
         return false;
     }
 
@@ -2571,7 +3010,23 @@ bool EvpnRemoteVnip2mpOrch::addOperation(const Request& request)
     // SAI Call to add tunnel to the VLAN flood domain
     // NOTE: does 'untagged' make the most sense here?
     string tagging_mode = "untagged";
-    gPortsOrch->addVlanMember(vlanPort, tunnelPort, tagging_mode, end_point_ip);
+    auto entry_key = make_pair(vlan_id, end_point_ip);
+    if (!gPortsOrch->addVlanMember(vlanPort, tunnelPort, tagging_mode, end_point_ip))
+    {
+        // A refused add is retried on every pass, so only the first failure of an entry is an ERROR.
+        if (m_vlanMemberFailureLogged.insert(entry_key).second)
+        {
+            SWSS_LOG_ERROR("Failed to add remote VTEP %s to the flood list of vid %d (vni %d), will retry",
+                           end_point_ip.c_str(), vlan_id, vni_id);
+        }
+        else
+        {
+            SWSS_LOG_DEBUG("Failed to add remote VTEP %s to the flood list of vid %d (vni %d), still retrying",
+                           end_point_ip.c_str(), vlan_id, vni_id);
+        }
+        return false;
+    }
+    m_vlanMemberFailureLogged.erase(entry_key);
 
     SWSS_LOG_INFO("end_point_ip=%s vni=%d vlanid=%d ",
                    end_point_ip.c_str(), vni_id, vlan_id);
@@ -2586,22 +3041,18 @@ bool EvpnRemoteVnip2mpOrch::delOperation(const Request& request)
     // Extract end point ip
     auto end_point_ip = request.getKeyString(1);
 
-    // Extract VLAN and VNI
+    // Extract VLAN. A DEL carries no fields, so there is no VNI to read: the
+    // VLAN and the remote VTEP in the key identify the flood member.
     auto vlan_name = request.getKeyString(0);
     sai_vlan_id_t vlan_id = to_uint<sai_vlan_id_t>(vlan_name.substr(4), MIN_VLAN_ID, MAX_VLAN_ID);
-
-    auto vni_id  = static_cast<sai_uint32_t>(request.getAttrUint("vni"));
-    if (vni_id >= MAX_VNI_ID)
-    {
-        SWSS_LOG_ERROR("Vxlan tunnel map vni id is too big: %d", vni_id);
-        return true;
-    }
 
     // SAI Call to add tunnel to the VLAN flood domain
 
     VxlanTunnelOrch* tunnel_orch = gDirectory.get<VxlanTunnelOrch*>();
     Port vlanPort, tunnelPort;
     EvpnNvoOrch* evpn_orch = gDirectory.get<EvpnNvoOrch*>();
+
+    m_vlanMemberFailureLogged.erase(make_pair(vlan_id, end_point_ip));
 
     auto vtep_ptr = evpn_orch->getEVPNVtep();
     if (!vtep_ptr)
@@ -2728,6 +3179,13 @@ void VxlanTunnelMapOrch::updateTnlMapId(std::string vniVlanMapName, sai_object_i
 {
     SWSS_LOG_ENTER();
     SWSS_LOG_NOTICE("name %s\n", vniVlanMapName.c_str());
-    vxlan_tunnel_map_table_[vniVlanMapName].map_entry_id = tunnel_map_id;
-}
+    auto map_entry = vxlan_tunnel_map_table_.find(vniVlanMapName);
+    if (map_entry == vxlan_tunnel_map_table_.end())
+    {
+        SWSS_LOG_WARN("Vxlan tunnel map '%s' no longer exists; map entry id is not updated",
+                      vniVlanMapName.c_str());
+        return;
+    }
 
+    map_entry->second.map_entry_id = tunnel_map_id;
+}

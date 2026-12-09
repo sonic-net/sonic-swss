@@ -1,4 +1,6 @@
 #include "macsecorch.h"
+#include "macsecpost.h"
+#include "notifier.h"
 
 #include <macaddress.h>
 #include <sai_serialize.h>
@@ -36,7 +38,9 @@ extern sai_port_api_t *sai_port_api;
 extern sai_switch_api_t *sai_switch_api;
 
 constexpr bool DEFAULT_ENABLE_ENCRYPT = true;
+constexpr bool DEFAULT_ENABLE_REPLAY_PROTECT = true;
 constexpr bool DEFAULT_SCI_IN_SECTAG = false;
+constexpr uint32_t DEFAULT_REPLAY_WINDOW = 0;
 constexpr sai_macsec_cipher_suite_t DEFAULT_CIPHER_SUITE = SAI_MACSEC_CIPHER_SUITE_GCM_AES_128;
 bool saiAclFieldSciMatchSupported = true;
 
@@ -353,12 +357,25 @@ public:
             {
                 return nullptr;
             }
-            if (port->m_line_side_id != SAI_NULL_OBJECT_ID)
+
+            const auto *phy = get_gearbox_phy();
+            bool force_npu = true;
+            if (phy)
+            {
+                force_npu = !phy->macsec_supported;
+            }
+
+            if (!force_npu && port->m_line_side_id != SAI_NULL_OBJECT_ID)
             {
                 m_port_id = std::make_unique<sai_object_id_t>(port->m_line_side_id);
             }
             else
             {
+                if (force_npu && port->m_line_side_id != SAI_NULL_OBJECT_ID)
+                {
+                    SWSS_LOG_NOTICE("MACsec: %s -> backend=NPU (phy marked unsupported), using NPU port",
+                                    m_port_name ? m_port_name->c_str() : "");
+                }
                 m_port_id = std::make_unique<sai_object_id_t>(port->m_port_id);
             }
         }
@@ -379,12 +396,27 @@ public:
             {
                 switchId = port->m_switch_id;
             }
+
             if (switchId == SAI_NULL_OBJECT_ID)
             {
                 SWSS_LOG_ERROR("Switch ID cannot be found");
                 return nullptr;
             }
             m_switch_id = std::make_unique<sai_object_id_t>(switchId);
+
+            const auto *phy = port ? m_orch->m_port_orch->getGearboxPhy(*port) : nullptr;
+            bool force_npu = true;
+            if (phy)
+            {
+                force_npu = !phy->macsec_supported;
+            }
+
+            if (force_npu && (*m_switch_id != gSwitchId))
+            {
+                SWSS_LOG_NOTICE("MACsec: %s -> backend=NPU (phy marked unsupported), override switch to global",
+                                m_port_name ? m_port_name->c_str() : "");
+                *m_switch_id = gSwitchId;
+            }
         }
         return m_switch_id.get();
     }
@@ -599,6 +631,7 @@ MACsecOrch::MACsecOrch(
     const std::vector<std::string> &tables,
     PortsOrch *port_orch) : Orch(app_db, tables),
                             m_port_orch(port_orch),
+                            m_state_db(state_db),
                             m_state_macsec_port(state_db, STATE_MACSEC_PORT_TABLE_NAME),
                             m_state_macsec_egress_sc(state_db, STATE_MACSEC_EGRESS_SC_TABLE_NAME),
                             m_state_macsec_ingress_sc(state_db, STATE_MACSEC_INGRESS_SC_TABLE_NAME),
@@ -649,6 +682,53 @@ MACsecOrch::MACsecOrch(
             saiAclFieldSciMatchSupported = false;
         }
     }
+
+    // Add handler for POST completion callback/notification.
+    string post_state = getMacsecPostState(m_state_db);
+    if (post_state == "switch-level-post-in-progress" ||
+        post_state == "macsec-level-post-in-progress" )
+    {
+        m_notificationsDb = make_shared<DBConnector>("ASIC_DB", 0);
+        m_postCompletionNotificationConsumer = new swss::NotificationConsumer(m_notificationsDb.get(), "NOTIFICATIONS");
+        auto postCompletionNotificatier = new Notifier(m_postCompletionNotificationConsumer, this, "POST_COMPLETION__NOTIFICATIONS");
+        Orch::addExecutor(postCompletionNotificatier);
+    }
+
+    if (post_state == "switch-level-post-in-progress")
+    {
+        // POST was already enabled in switch init. The completion notification may have already been sent
+        // before MACSecOrch is initialized. So query if POST is completed or not. 
+        sai_attribute_t attr;
+        attr.id = SAI_SWITCH_ATTR_MACSEC_POST_STATUS;
+        if (sai_switch_api->get_switch_attribute(gSwitchId, 1, &attr) == SAI_STATUS_SUCCESS)
+        {
+            if (attr.value.s32 == SAI_SWITCH_MACSEC_POST_STATUS_PASS)
+            {
+                setMacsecPostState(m_state_db, "pass");
+                SWSS_LOG_NOTICE("Switch MACSec POST passed");
+            }
+            else if (attr.value.s32 == SAI_SWITCH_MACSEC_POST_STATUS_FAIL)
+            {
+                setMacsecPostState(m_state_db, "fail");
+                SWSS_LOG_ERROR("Switch MACSec POST failed: oid %" PRIu64, gSwitchId);
+            }
+            else
+            {
+                SWSS_LOG_NOTICE("Switch MACSec POST status: %d", attr.value.s32);
+            }
+        }
+        else
+        {
+            SWSS_LOG_ERROR("Failed to get MACSec POST status");
+        }
+    }
+    else if (post_state == "macsec-level-post-in-progress")
+    {
+        // POST is only supported in MACSec init. Create MACSec and enable POST.
+        m_enable_post = true;
+        initMACsecObject(gSwitchId);
+        SWSS_LOG_NOTICE("Init MACSec objects and enable POST");
+    }
 }
 
 MACsecOrch::~MACsecOrch()
@@ -658,6 +738,127 @@ MACsecOrch::~MACsecOrch()
         auto port = m_macsec_ports.begin();
         const MACsecOrch::TaskArgs temp;
         taskDisableMACsecPort(port->first, temp);
+    }
+}
+
+void MACsecOrch::doTask(NotificationConsumer &consumer)
+{
+    SWSS_LOG_ENTER();
+
+    if (&consumer != m_postCompletionNotificationConsumer)
+    {
+        return;
+    }
+
+    std::deque<KeyOpFieldsValuesTuple> entries;
+    consumer.pops(entries);
+    for (auto& entry : entries)
+    {
+        handleNotification(consumer, entry);
+    }
+}
+
+void MACsecOrch::handleNotification(NotificationConsumer &consumer, KeyOpFieldsValuesTuple& entry)
+{
+    SWSS_LOG_ENTER();
+
+    if (&consumer != m_postCompletionNotificationConsumer)
+    {
+        return;
+    }
+
+    auto op = kfvOp(entry);
+    auto data = kfvKey(entry);
+    SWSS_LOG_NOTICE("Received SAI notification: op %s, data %s", op.c_str(), data.c_str());
+
+    if (op == "switch_macsec_post_status")
+    {
+        sai_object_id_t switch_id;
+        sai_switch_macsec_post_status_t switch_macsec_post_status;
+        sai_deserialize_switch_macsec_post_status_ntf(data, switch_id, switch_macsec_post_status);
+
+        string post_state = getMacsecPostState(m_state_db);
+        if (post_state == "switch-level-post-in-progress")
+        {
+            // MACSec POST was enabled in switch init. SAI enables POST in all HW MACSec engines.
+            // The returned POST status is the aggregated result for all HW MACSec engines.
+
+            if (switch_macsec_post_status == SAI_SWITCH_MACSEC_POST_STATUS_PASS)
+            {
+                setMacsecPostState(m_state_db, "pass");
+                SWSS_LOG_NOTICE("Switch MACSec POST passed");
+            }
+            else if (switch_macsec_post_status == SAI_SWITCH_MACSEC_POST_STATUS_FAIL)
+            {
+                setMacsecPostState(m_state_db, "fail");
+                SWSS_LOG_ERROR("Switch MACSec POST failed");
+            }
+        }
+        else if (post_state == "macsec-level-post-in-progress")
+        {
+            SWSS_LOG_ERROR("POST enabled in MACSec init, but got notification from switch init");
+        }
+    }
+
+    if (op == "macsec_post_status")
+    {
+        sai_object_id_t macsec_id;
+        sai_macsec_post_status_t macsec_post_status;
+        sai_deserialize_macsec_post_status_ntf(data, macsec_id, macsec_post_status);
+
+        if (m_enable_post)
+        {
+            // MACSec POST was enabled in MACSec object init. Since two MACSec objects were created
+            // (one for each direction), two POST status must be returend from SAI. POST is considered
+            // pass only if POST passes in both MACSec objects.
+
+            string direction = "unknown";
+            auto macsec_obj = m_macsec_objs.find(gSwitchId);
+            if (macsec_obj->second.m_ingress_id == macsec_id)
+            {
+                direction = "ingress";
+            }
+            else if (macsec_obj->second.m_egress_id == macsec_id)
+            {
+                direction = "egress";
+            }
+
+            if (macsec_post_status == SAI_MACSEC_POST_STATUS_PASS)
+            {
+                if (direction == "ingress")
+                {
+                    SWSS_LOG_NOTICE("Ingress MACSec POST passed");
+                    macsec_obj->second.m_ingress_post_passed = true;
+                }
+                else if (direction == "egress")
+                {
+                    SWSS_LOG_NOTICE("Egress MACSec POST passed");
+                    macsec_obj->second.m_egress_post_passed = true;
+                }
+
+                // Check if POST passed on both MACSec objects.
+                if (macsec_obj->second.m_ingress_post_passed && macsec_obj->second.m_egress_post_passed)
+                {
+                    setMacsecPostState(m_state_db, "pass");
+                    SWSS_LOG_NOTICE("Ingress and egress MACSec POST passed");
+                }
+            }
+            else if(macsec_post_status == SAI_MACSEC_POST_STATUS_FAIL)
+            {
+                if (direction == "ingress")
+                {
+                    SWSS_LOG_ERROR("Ingress MACSec POST failed");
+                }
+                else if (direction == "egress")
+                {
+                    SWSS_LOG_ERROR("Egress MACSec POST failed");
+                }
+
+                // Consider POST failed since it failed on one MACSec object.
+                setMacsecPostState(m_state_db, "fail");
+                SWSS_LOG_ERROR("MACSec POST failed");
+            }
+        }
     }
 }
 
@@ -1044,6 +1245,13 @@ bool MACsecOrch::initMACsecObject(sai_object_id_t switch_id)
     attr.value.booldata = true;
     attrs.push_back(attr);
 
+    if (m_enable_post)
+    {
+        attr.id = SAI_MACSEC_ATTR_ENABLE_POST;
+        attr.value.booldata = true;
+        attrs.push_back(attr);
+    }
+
     sai_status_t status = sai_macsec_api->create_macsec(
                                 &macsec_obj.first->second.m_egress_id,
                                 switch_id,
@@ -1068,6 +1276,13 @@ bool MACsecOrch::initMACsecObject(sai_object_id_t switch_id)
     attr.id = SAI_MACSEC_ATTR_PHYSICAL_BYPASS_ENABLE;
     attr.value.booldata = true;
     attrs.push_back(attr);
+
+    if (m_enable_post)
+    {
+        attr.id = SAI_MACSEC_ATTR_ENABLE_POST;
+        attr.value.booldata = true;
+        attrs.push_back(attr);
+    }
 
     status = sai_macsec_api->create_macsec(
                                 &macsec_obj.first->second.m_ingress_id,
@@ -1210,6 +1425,8 @@ bool MACsecOrch::createMACsecPort(
 
     macsec_port.m_enable_encrypt = DEFAULT_ENABLE_ENCRYPT;
     macsec_port.m_sci_in_sectag = DEFAULT_SCI_IN_SECTAG;
+    macsec_port.m_enable_replay_protect = DEFAULT_ENABLE_REPLAY_PROTECT;
+    macsec_port.m_replay_window = DEFAULT_REPLAY_WINDOW;
     macsec_port.m_cipher_suite = DEFAULT_CIPHER_SUITE;
     macsec_port.m_enable = false;
 
@@ -1386,6 +1603,41 @@ bool MACsecOrch::updateMACsecPort(MACsecPort &macsec_port, const TaskArgs &port_
     if (get_value(port_attr, "send_sci", alpha_boolean))
     {
         macsec_port.m_sci_in_sectag = alpha_boolean.operator bool();
+    }
+    bool replay_updated = false;
+    if (get_value(port_attr, "enable_replay_protect", alpha_boolean))
+    {
+        macsec_port.m_enable_replay_protect = alpha_boolean.operator bool();
+        replay_updated = true;
+    }
+    uint32_t replay_window = 0;
+    if (get_value(port_attr, "replay_window", replay_window))
+    {
+        macsec_port.m_replay_window = replay_window;
+        replay_updated = true;
+    }
+    if (replay_updated)
+    {
+        for (auto sc = macsec_port.m_ingress_scs.begin(); sc != macsec_port.m_ingress_scs.end(); ++sc)
+        {
+            sai_attribute_t attr;
+            attr.id = SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_ENABLE;
+            attr.value.booldata = macsec_port.m_enable_replay_protect;
+            if (!this->updateMACsecAttr(SAI_OBJECT_TYPE_MACSEC_SC, sc->second.m_sc_id, attr))
+            {
+                SWSS_LOG_WARN("Cannot update MACsec SC 0x%" PRIx64 " replay protection enable",
+                              sc->second.m_sc_id);
+                return false;
+            }
+            attr.id = SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_WINDOW;
+            attr.value.u32 = macsec_port.m_replay_window;
+            if (!this->updateMACsecAttr(SAI_OBJECT_TYPE_MACSEC_SC, sc->second.m_sc_id, attr))
+            {
+                SWSS_LOG_WARN("Cannot update MACsec SC 0x%" PRIx64 " replay protection window",
+                              sc->second.m_sc_id);
+                return false;
+            }
+        }
     }
     std::string cipher_suite;
     if (get_value(port_attr, "cipher_suite", cipher_suite))
@@ -1685,7 +1937,7 @@ task_process_status MACsecOrch::updateMACsecSC(
             return task_failed;
         }
     }
-    else
+    else if (direction == SAI_MACSEC_DIRECTION_EGRESS)
     {
         if (!setEncodingAN(*ctx.get_macsec_sc(), sc_attr, direction))
         {
@@ -1701,19 +1953,32 @@ bool MACsecOrch::setEncodingAN(
     const TaskArgs &sc_attr,
     sai_macsec_direction_t direction)
 {
-    if (direction == SAI_MACSEC_DIRECTION_EGRESS)
-    {
-        if (!get_value(sc_attr, "encoding_an", sc.m_encoding_an))
-        {
-            SWSS_LOG_WARN("Wrong parameter, the encoding AN cannot be found");
-            return false;
-        }
-    }
-    else
+    SWSS_LOG_ENTER();
+
+    if (direction != SAI_MACSEC_DIRECTION_EGRESS)
     {
         SWSS_LOG_WARN("Cannot set encoding AN for the ingress SC");
         return false;
     }
+
+    macsec_an_t new_an;
+    if (!get_value(sc_attr, "encoding_an", new_an))
+    {
+        SWSS_LOG_WARN("setEncodingAN: 'encoding_an' field missing in SET on egress SC");
+        return false;
+    }
+
+    if (sc.m_encoding_an == new_an)
+    {
+        return true;
+    }
+
+    // Only the in-memory encoding AN moves. The previous AN's SA stays until
+    // wpa_supplicant retires it (CP RETIRE, 3 s after the switch); orchagent
+    // never removes an SA it was not told to remove. State left behind by a
+    // supplicant that died is cleared by macsecmgrd before a new session
+    // starts, not inferred here.
+    sc.m_encoding_an = new_an;
     return true;
 }
 
@@ -1783,7 +2048,9 @@ bool MACsecOrch::createMACsecSC(
             sci,
             macsec_port.m_enable_encrypt,
             macsec_port.m_sci_in_sectag,
-            macsec_port.m_cipher_suite))
+            macsec_port.m_cipher_suite,
+            macsec_port.m_enable_replay_protect,
+            macsec_port.m_replay_window))
     {
         SWSS_LOG_WARN("Create MACsec SC %s fail.", port_sci.c_str());
         return false;
@@ -1842,7 +2109,9 @@ bool MACsecOrch::createMACsecSC(
     sai_uint64_t sci,
     bool encryption_enable,
     bool send_sci,
-    sai_macsec_cipher_suite_t cipher_suite)
+    sai_macsec_cipher_suite_t cipher_suite,
+    bool enable_replay_protect,
+    uint32_t replay_window)
 {
     SWSS_LOG_ENTER();
 
@@ -1867,6 +2136,15 @@ bool MACsecOrch::createMACsecSC(
     attr.id = SAI_MACSEC_SC_ATTR_MACSEC_CIPHER_SUITE;
     attr.value.s32 = cipher_suite;
     attrs.push_back(attr);
+    if (direction == SAI_MACSEC_DIRECTION_INGRESS)
+    {
+        attr.id = SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_ENABLE;
+        attr.value.booldata = enable_replay_protect;
+        attrs.push_back(attr);
+        attr.id = SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_WINDOW;
+        attr.value.u32 = replay_window;
+        attrs.push_back(attr);
+    }
 
     sai_status_t status = sai_macsec_api->create_macsec_sc(
                                 &sc_id,
@@ -2322,28 +2600,32 @@ bool MACsecOrch::deleteMACsecSA(sai_object_id_t sa_id)
 
 FlexCounterManager& MACsecOrch::MACsecSaStatManager(MACsecOrchContext &ctx)
 {
-    if (ctx.get_gearbox_phy() != nullptr)
+    const auto *phy = ctx.get_gearbox_phy();
+    if (phy && phy->macsec_supported)
         return m_gb_macsec_sa_stat_manager;
     return m_macsec_sa_stat_manager;
 }
 
 FlexCounterManager& MACsecOrch::MACsecSaAttrStatManager(MACsecOrchContext &ctx)
 {
-    if (ctx.get_gearbox_phy() != nullptr)
+    const auto *phy = ctx.get_gearbox_phy();
+    if (phy && phy->macsec_supported)
         return m_gb_macsec_sa_attr_manager;
     return m_macsec_sa_attr_manager;
 }
 
 FlexCounterManager& MACsecOrch::MACsecFlowStatManager(MACsecOrchContext &ctx)
 {
-    if (ctx.get_gearbox_phy() != nullptr)
+    const auto *phy = ctx.get_gearbox_phy();
+    if (phy && phy->macsec_supported)
         return m_gb_macsec_flow_stat_manager;
     return m_macsec_flow_stat_manager;
 }
 
 Table& MACsecOrch::MACsecCountersMap(MACsecOrchContext &ctx)
 {
-    if (ctx.get_gearbox_phy() != nullptr)
+    const auto *phy = ctx.get_gearbox_phy();
+    if (phy && phy->macsec_supported)
         return m_gb_macsec_counters_map;
     return m_macsec_counters_map;
 }

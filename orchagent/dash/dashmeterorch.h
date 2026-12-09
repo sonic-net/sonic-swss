@@ -41,6 +41,7 @@ struct MeterRuleBulkContext
     dash::meter_rule::MeterRule metadata;
     std::deque<sai_object_id_t> object_ids;
     std::deque<sai_status_t> object_statuses;
+    uint32_t pre_op_result = DASH_RESULT_SUCCESS;
     MeterRuleBulkContext() {}
     MeterRuleBulkContext(const MeterRuleBulkContext&) = delete;
     MeterRuleBulkContext(MeterRuleBulkContext&&) = delete;
@@ -48,6 +49,7 @@ struct MeterRuleBulkContext
     void clear()
     {
         object_statuses.clear();
+        pre_op_result = DASH_RESULT_SUCCESS;
     }
 };
 
@@ -66,13 +68,14 @@ class DashMeterOrch : public ZmqOrch
 public:
     using TaskArgs = std::vector<swss::FieldValueTuple>;
 
-    DashMeterOrch(swss::DBConnector *db, const std::vector<std::string> &tables, DashOrch *dash_orch, swss::DBConnector *app_state_db, swss::ZmqServer *zmqServer);
+    DashMeterOrch(swss::DBConnector *db, const std::vector<std::string> &tables, swss::DBConnector *app_state_db, swss::ZmqServer *zmqServer);
     sai_object_id_t getMeterPolicyOid(const std::string& meter_policy) const;
     int32_t getMeterPolicyEniBindCount(const std::string& meter_policy) const;
     void incrMeterPolicyEniBindCount(const std::string& meter_policy);
     void decrMeterPolicyEniBindCount(const std::string& meter_policy);
 
 private:
+
     void doTask(ConsumerBase &consumer);
     void doTaskMeterPolicyTable(ConsumerBase &consumer);
     void doTaskMeterRuleTable(ConsumerBase &consumer);
@@ -93,7 +96,6 @@ private:
     void incrMeterPolicyRuleCount(const std::string& meter_policy);
     void decrMeterPolicyRuleCount(const std::string& meter_policy);
 
-    DashOrch *m_dash_orch;
     MeterPolicyTable meter_policy_entries_;
     MeterRuleTable meter_rule_entries_;
     ObjectBulker<sai_dash_meter_api_t> meter_rule_bulker_;

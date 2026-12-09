@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdlib.h>
 #include <time.h>
+#include <random>
 #include <inttypes.h>
 #include <algorithm>
 #include "routeorch.h"
@@ -32,16 +33,18 @@ extern TunnelDecapOrch *gTunneldecapOrch;
 
 extern size_t gMaxBulkSize;
 extern string gMySwitchType;
+extern bool gRouteStateAsyncPublish;
+extern bool gEnableFibSuppress;
 
 /* Default maximum number of next hop groups */
 #define DEFAULT_NUMBER_OF_ECMP_GROUPS   128
 #define DEFAULT_MAX_ECMP_GROUP_SIZE     32
 
-RouteOrch::RouteOrch(DBConnector *db, vector<table_name_with_pri_t> &tableNames, SwitchOrch *switchOrch, NeighOrch *neighOrch, IntfsOrch *intfsOrch, VRFOrch *vrfOrch, FgNhgOrch *fgNhgOrch, Srv6Orch *srv6Orch, swss::ZmqServer *zmqServer) :
+RouteOrch::RouteOrch(DBConnector *db, vector<table_name_with_pri_t> &tableNames, SwitchOrch *switchOrch, NeighOrch *neighOrch, IntfsOrch *intfsOrch, VRFOrch *vrfOrch, FgNhgOrch *fgNhgOrch, Srv6Orch *srv6Orch, swss::ZmqRouteServer *zmqRouteServer) :
         gRouteBulker(sai_route_api, gMaxBulkSize),
         gLabelRouteBulker(sai_mpls_api, gMaxBulkSize),
         gNextHopGroupMemberBulker(sai_next_hop_group_api, gSwitchId, gMaxBulkSize),
-        ZmqOrch(db, tableNames, zmqServer),
+        ZmqRouteOrch(db, tableNames, zmqRouteServer),
         m_switchOrch(switchOrch),
         m_neighOrch(neighOrch),
         m_intfsOrch(intfsOrch),
@@ -54,7 +57,8 @@ RouteOrch::RouteOrch(DBConnector *db, vector<table_name_with_pri_t> &tableNames,
 {
     SWSS_LOG_ENTER();
 
-    m_publisher.setBuffered(true);
+    m_routeStatePublisher.setBuffered(true);
+    m_routeStatePublisher.m_directDbWrite = true;
 
     sai_attribute_t attr;
     attr.id = SAI_SWITCH_ATTR_NUMBER_OF_ECMP_GROUPS;
@@ -69,27 +73,18 @@ RouteOrch::RouteOrch(DBConnector *db, vector<table_name_with_pri_t> &tableNames,
     else
     {
         m_maxNextHopGroupCount = attr.value.s32;
-
-        /*
-         * ASIC specific workaround to re-calculate maximum ECMP groups
-         * according to different ECMP mode used.
-         *
-         * On Mellanox platform, the maximum ECMP groups returned is the value
-         * under the condition that the ECMP group size is 1. Dividing this
-         * number by DEFAULT_MAX_ECMP_GROUP_SIZE gets the maximum number of
-         * ECMP groups when the maximum ECMP group size is 32.
-         */
-        char *platform = getenv("platform");
-        if (platform && strstr(platform, MLNX_PLATFORM_SUBSTRING))
-        {
-            m_maxNextHopGroupCount /= DEFAULT_MAX_ECMP_GROUP_SIZE;
-        }
     }
     vector<FieldValueTuple> fvTuple;
     fvTuple.emplace_back("MAX_NEXTHOP_GROUP_COUNT", to_string(m_maxNextHopGroupCount));
     m_switchOrch->set_switch_capability(fvTuple);
 
     SWSS_LOG_NOTICE("Maximum number of ECMP groups supported is %d", m_maxNextHopGroupCount);
+
+    if (m_maxNextHopGroupCount < DEFAULT_MAX_ECMP_GROUP_SIZE)
+    {
+        SWSS_LOG_WARN("SAI MAX ECMP group count is less than expected default: %d (expected >= %d).",
+                      m_maxNextHopGroupCount, DEFAULT_MAX_ECMP_GROUP_SIZE);
+    }
 
     /* fetch the MAX_ECMP_MEMBER_COUNT and for voq platform, set it to 128 */
     attr.id = SAI_SWITCH_ATTR_MAX_ECMP_MEMBER_COUNT;
@@ -187,14 +182,21 @@ RouteOrch::RouteOrch(DBConnector *db, vector<table_name_with_pri_t> &tableNames,
 
     addLinkLocalRouteToMe(gVirtualRouterId, default_link_local_prefix);
     SWSS_LOG_NOTICE("Created link local ipv6 route %s to cpu", default_link_local_prefix.to_string().c_str());
+
+    createRetryCache(APP_ROUTE_TABLE_NAME);
 }
 
 std::string RouteOrch::getLinkLocalEui64Addr(void)
 {
+    return getLinkLocalEui64Addr(gMacAddress);
+}
+
+std::string RouteOrch::getLinkLocalEui64Addr(const MacAddress &mac)
+{
     SWSS_LOG_ENTER();
 
     string        ip_prefix;
-    const uint8_t *gmac = gMacAddress.getMac();
+    const uint8_t *gmac = mac.getMac();
 
     uint8_t        eui64_interface_id[EUI64_INTF_ID_LEN];
     char           ipv6_ll_addr[INET6_ADDRSTRLEN] = {0};
@@ -569,6 +571,11 @@ bool RouteOrch::invalidnexthopinNextHopGroup(const NextHopKey &nexthop, uint32_t
                 return parseHandleSaiStatusFailure(handle_status);
             }
         }
+
+        // Mark member as removed from SAI so removeNextHopGroup() skips it.
+        // Preserves seq_id for ordered ECMP re-add via validnexthopinNextHopGroup().
+        nhopgroup->second.nhopgroup_members[nexthop].next_hop_id = SAI_NULL_OBJECT_ID;
+
         // Reduce the member install count when links down
         if (nhopgroup->second.nh_member_install_count)
         {
@@ -707,7 +714,15 @@ void RouteOrch::doTask(ConsumerBase& consumer)
 
                 if (!m_vrfOrch->isVRFexists(vrf_name))
                 {
-                    it++;
+                    if (op == DEL_COMMAND)
+                    {
+                        SWSS_LOG_INFO("VRF %s does not exist, drop route DEL %s", vrf_name.c_str(), key.c_str());
+                        it = consumer.m_toSync.erase(it);
+                    }
+                    else
+                    {
+                        it++;
+                    }
                     continue;
                 }
                 vrf_id = m_vrfOrch->getVRFid(vrf_name);
@@ -735,6 +750,8 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                 string srv6_segments;
                 string srv6_source;
                 string srv6_vpn_sids;
+                uint32_t primary_nh_count = 0;
+                bool primary_nh_count_set = false;
                 bool srv6_seg = false;
                 bool srv6_vpn = false;
                 bool srv6_nh = false;
@@ -782,6 +799,12 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                     if (fvField(i) == "protocol" && fvValue(i) != "")
                     {
                         ctx.protocol = fvValue(i);
+                    }
+
+                    if (fvField(i) == "primary_nh_count" && fvValue(i) != "")
+                    {
+                        primary_nh_count = static_cast<uint32_t>(stoul(fvValue(i)));
+                        primary_nh_count_set = true;
                     }
 
                     if (fvField(i) == "fallback_to_default_route")
@@ -845,6 +868,121 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                     srv6_vpn_sidv = tokenize(srv6_vpn_sids, ',');
 
                     /*
+                     * primary_nh_count partitions the nexthop list:
+                     *   first primary_nh_count entries are primaries, rest are standbys.
+                     * field absent          : regular ECMP over the full set.
+                     * == 0 (explicitly set) : invalid -- a well-behaved producer omits
+                     *                        the field for non-protection routes; warn
+                     *                        and drop the row.
+                     * == ipv.size()         : regular ECMP over the full set.
+                     * >  ipv.size()         : invalid, drop the route.
+                     * 0 <  pc < ipv.size()  : either build a two-level protection NHG
+                     *                        (when the platform supports protection
+                     *                        NHGs and the route is a plain underlay
+                     *                        route), or fall back to ECMP over the
+                     *                        primaries only (truncate the standby tail).
+                     */
+                    if (primary_nh_count_set && primary_nh_count == 0)
+                    {
+                        SWSS_LOG_WARN("Route %s: primary_nh_count=0 is invalid "
+                                      "(omit the field for non-protection routes); "
+                                      "skipping row", key.c_str());
+                        it = consumer.m_toSync.erase(it);
+                        continue;
+                    }
+                    if (primary_nh_count > ipv.size())
+                    {
+                        SWSS_LOG_ERROR("Route %s: primary_nh_count %u > %zu nexthops, skipping",
+                                       key.c_str(), primary_nh_count, ipv.size());
+                        it = consumer.m_toSync.erase(it);
+                        continue;
+                    }
+
+                    /*
+                     * Eligibility for a two-level protection NHG: the ASIC
+                     * supports SAI_NEXT_HOP_GROUP_TYPE_PROTECTION, valid
+                     * primary_nh_count, and a plain underlay route. The group is
+                     * SW-driven; no monitored object is attached. No width bound here:
+                     * the outer group is always two members, and each role's
+                     * inner ECMP is bounded by the platform ECMP width like any
+                     * other group. gNhgOrch is dereferenced last as it may be
+                     * null.
+                     */
+                    uint32_t standby_count = static_cast<uint32_t>(ipv.size()) - primary_nh_count;
+                    bool prot_eligible =
+                        primary_nh_count > 0 && primary_nh_count < ipv.size() &&
+                        !overlay_nh && !srv6_nh && !blackhole &&
+                        gNhgOrch && gNhgOrch->isProtectionSupported();
+
+                    if (prot_eligible)
+                    {
+                        /*
+                         * Build the primary/standby NextHopGroupKeys directly
+                         * from the ordered raw vectors; NextHopGroupKey
+                         * internally sorts via std::set, so slice on the raw
+                         * index (which primary_nh_count depends on) before
+                         * inserting into either key.
+                         */
+                        ctx.primary_nhg_key.clear();
+                        ctx.standby_nhg_key.clear();
+                        for (size_t i = 0; i < ipv.size(); ++i)
+                        {
+                            string nh_str;
+                            if (!mpls_nhv.empty() && mpls_nhv[i] != "na")
+                            {
+                                nh_str += mpls_nhv[i] + LABELSTACK_DELIMITER;
+                            }
+                            nh_str += ipv[i] + NH_DELIMITER + (i < alsv.size() ? alsv[i] : "");
+                            NextHopKey nhk(nh_str);
+                            if (i < primary_nh_count)
+                            {
+                                ctx.primary_nhg_key.add(nhk);
+                            }
+                            else
+                            {
+                                ctx.standby_nhg_key.add(nhk);
+                            }
+                        }
+                        ctx.prot_nhg_key = NhgOrch::buildProtNhgKey(
+                                                ctx.primary_nhg_key,
+                                                ctx.standby_nhg_key);
+                        SWSS_LOG_INFO("Route %s: two-level protection NHG key %s "
+                                      "(%u primaries, %u standbys)",
+                                      key.c_str(),
+                                      ctx.prot_nhg_key.c_str(),
+                                      primary_nh_count,
+                                      standby_count);
+                    }
+                    else if (primary_nh_count > 0 && primary_nh_count < ipv.size())
+                    {
+                        /*
+                         * Protection NHG was indicated by the producer but we can't
+                         * honor it (SAI does not advertise PROTECTION groups, or
+                         * unsupported route flavor). Truncate the standby tail and
+                         * program ECMP over the primaries only -- never spread
+                         * traffic onto standbys.
+                         */
+                        SWSS_LOG_WARN("Route %s: %u primaries / %u standbys not eligible "
+                                      "for protection NHG (prot_supported=%d, total=%zu, "
+                                      "overlay=%d srv6=%d blackhole=%d); using ECMP over "
+                                      "primaries only",
+                                      key.c_str(), primary_nh_count, standby_count,
+                                      gNhgOrch && gNhgOrch->isProtectionSupported() ? 1 : 0,
+                                      ipv.size(),
+                                      overlay_nh ? 1 : 0, srv6_nh ? 1 : 0,
+                                      blackhole ? 1 : 0);
+
+                        if (ipv.size() > primary_nh_count) ipv.resize(primary_nh_count);
+                        if (alsv.size() > primary_nh_count) alsv.resize(primary_nh_count);
+                        if (mpls_nhv.size() > primary_nh_count) mpls_nhv.resize(primary_nh_count);
+                        if (vni_labelv.size() > primary_nh_count) vni_labelv.resize(primary_nh_count);
+                        if (rmacv.size() > primary_nh_count) rmacv.resize(primary_nh_count);
+                        if (srv6_segv.size() > primary_nh_count) srv6_segv.resize(primary_nh_count);
+                        if (srv6_src.size() > primary_nh_count) srv6_src.resize(primary_nh_count);
+                        if (srv6_vpn_sidv.size() > primary_nh_count) srv6_vpn_sidv.resize(primary_nh_count);
+                    }
+
+                    /*
                     * For backward compatibility, adjust ip string from old format to
                     * new format. Meanwhile it can deal with some abnormal cases.
                     */
@@ -898,7 +1036,7 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                         * way is to create loopback interface and then create
                         * route pointing to it, so that we can traps packets to
                         * CPU */
-                        if (alias == "eth0" || alias == "docker0" ||
+                        if (alias == "eth0" || alias == "docker0" || alias == "usb0" ||
                             alias == "lo" || !alias.compare(0, strlen(LOOPBACK_PREFIX), LOOPBACK_PREFIX))
                         {
                             excp_intfs_flag = true;
@@ -1051,7 +1189,9 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                     else
                     {
                         if (addRoute(ctx, nhg))
+                        {
                             it = consumer.m_toSync.erase(it);
+                        }
                         else
                             it++;
                     }
@@ -1060,15 +1200,21 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                  * Check if the route does not exist or needs to be updated or
                  * if the route is using a temporary next hop group owned by
                  * NhgOrch.
+                 * With default routes, there may be a setting_entries present in the
+                 * bulker due to a previous DEL event, where we automatically add a 
+                 * DROP action. So one of the check below (bulk_entry_pending_removal_or_set)
+                 * checks for both removal and set entries.
                  */
                 else if (m_syncdRoutes.find(vrf_id) == m_syncdRoutes.end() ||
                     m_syncdRoutes.at(vrf_id).find(ip_prefix) == m_syncdRoutes.at(vrf_id).end() ||
-                    m_syncdRoutes.at(vrf_id).at(ip_prefix) != RouteNhg(nhg, ctx.nhg_index, ctx.context_index) ||
-                    gRouteBulker.bulk_entry_pending_removal(route_entry) ||
+                    m_syncdRoutes.at(vrf_id).at(ip_prefix) != RouteNhg(nhg, ctx.nhg_index, ctx.context_index, ctx.prot_nhg_key) ||
+                    gRouteBulker.bulk_entry_pending_removal_or_set(route_entry) ||
                     ctx.using_temp_nhg)
                 {
                     if (addRoute(ctx, nhg))
+                    {
                         it = consumer.m_toSync.erase(it);
+                    }
                     else
                         it++;
                 }
@@ -1108,6 +1254,7 @@ void RouteOrch::doTask(ConsumerBase& consumer)
         // Go through the bulker results
         auto it_prev = consumer.m_toSync.begin();
         m_bulkNhgReducedRefCnt.clear();
+        m_bulkMplsNhReducedRefCnt.clear();
         NextHopGroupKey v4_default_nhg_key;
         NextHopGroupKey v6_default_nhg_key;
         m_bulkSrv6NhgReducedVec.clear();
@@ -1126,10 +1273,22 @@ void RouteOrch::doTask(ConsumerBase& consumer)
             }
 
             const auto& ctx = found->second;
+
+            // if retry_cst field is set, move this task to retry cache:
+            // - add it to retry cache before executing addRoutePost/removeRoutePost
+            //      - since these functions could modify retrycache status
+            // - delete it from m_toSync after addRoutePost/removeRoutePost to avoid duplicates
+            bool rc_inserted = false;
+            if (ctx.retry_cst != DUMMY_CONSTRAINT)
+                rc_inserted = consumer.addToRetry(it_prev->second, ctx.retry_cst);
+
             const auto& object_statuses = ctx.object_statuses;
             if (object_statuses.empty())
             {
-                it_prev++;
+                if (rc_inserted)
+                    it_prev = consumer.m_toSync.erase(it_prev);
+                else
+                    it_prev++;
                 continue;
             }
 
@@ -1149,7 +1308,7 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                 {
                     /* If any existing routes are updated to point to the
                      * above interfaces, remove them from the ASIC. */
-                    if (removeRoutePost(ctx))
+                    if (removeRoutePost(ctx) || rc_inserted)
                         it_prev = consumer.m_toSync.erase(it_prev);
                     else
                         it_prev++;
@@ -1160,18 +1319,18 @@ void RouteOrch::doTask(ConsumerBase& consumer)
 
                 if (nhg.getSize() == 1 && nhg.hasIntfNextHop())
                 {
-                    if (addRoutePost(ctx, nhg))
+                    if (addRoutePost(ctx, nhg) || rc_inserted)
                         it_prev = consumer.m_toSync.erase(it_prev);
                     else
                         it_prev++;
                 }
                 else if (m_syncdRoutes.find(vrf_id) == m_syncdRoutes.end() ||
                          m_syncdRoutes.at(vrf_id).find(ip_prefix) == m_syncdRoutes.at(vrf_id).end() ||
-                         m_syncdRoutes.at(vrf_id).at(ip_prefix) != RouteNhg(nhg, ctx.nhg_index, ctx.context_index) ||
+                         m_syncdRoutes.at(vrf_id).at(ip_prefix) != RouteNhg(nhg, ctx.nhg_index, ctx.context_index, ctx.prot_nhg_key) ||
                          gRouteBulker.bulk_entry_pending_removal(route_entry) ||
                          ctx.using_temp_nhg)
                 {
-                    if (addRoutePost(ctx, nhg))
+                    if (addRoutePost(ctx, nhg) || rc_inserted)
                         it_prev = consumer.m_toSync.erase(it_prev);
                     else
                         it_prev++;
@@ -1194,7 +1353,7 @@ void RouteOrch::doTask(ConsumerBase& consumer)
             else if (op == DEL_COMMAND)
             {
                 /* Cannot locate the route or remove succeed */
-                if (removeRoutePost(ctx))
+                if (removeRoutePost(ctx) || rc_inserted)
                     it_prev = consumer.m_toSync.erase(it_prev);
                 else
                     it_prev++;
@@ -1214,12 +1373,31 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                 removeNextHopGroup(it_nhg.first, m_syncdNextHopGroups[it_nhg.first].is_default_route_nh_swap);
             }
         }
+        removeUnusedProtNhgs();
+
+        // Failed single-MPLS creates may share a next hop with successful
+        // routes in this bulk. Groups above may also have removed it already.
+        for (const auto& nexthop : m_bulkMplsNhReducedRefCnt)
+        {
+            if (m_neighOrch->hasNextHop(nexthop) &&
+                m_neighOrch->getNextHopRefCount(nexthop) == 0)
+            {
+                m_neighOrch->removeMplsNextHop(nexthop);
+            }
+        }
         /* Reduce reference for srv6 next hop group */
         /* Later delete for increase refcnt early */
         if (!m_bulkSrv6NhgReducedVec.empty())
         {
             m_srv6Orch->removeSrv6Nexthops(m_bulkSrv6NhgReducedVec);
         }
+
+        // One async batch + flush per gRouteBulker.flush(): drain batched publishAsync work to the worker,
+        // then enqueue the flush marker so fpmsyncd sees responses without waiting for OrchDaemon periodic 
+        // flush.
+        m_routeStatePublisher.publishAsyncBatch();
+        m_routeStatePublisher.flush();
+
         /* No Update to Default Route so we can return */
         if (!(v4_default_nhg_key.getSize()) && !(v6_default_nhg_key.getSize()))
         {
@@ -1363,6 +1541,55 @@ void RouteOrch::decreaseNextHopRefCount(const NextHopGroupKey &nexthops)
     }
 }
 
+bool RouteOrch::isStandbyMuxNextHop(const NextHopGroupKey &nexthops)
+{
+    if (nexthops.getSize() != 1)
+    {
+        return false;
+    }
+
+    MuxOrch* mux_orch = gDirectory.get<MuxOrch*>();
+    if (mux_orch == nullptr)
+    {
+        return false;
+    }
+
+    sai_object_id_t tunnel_nh_id = mux_orch->getTunnelNextHopId();
+    if (tunnel_nh_id == SAI_NULL_OBJECT_ID)
+    {
+        return false;
+    }
+
+    return mux_orch->getNextHopId(*nexthops.getNextHops().begin()) == tunnel_nh_id;
+}
+
+/*
+ * A single next hop route via a mux neighbor holds a reference on the neighbor
+ * next hop only while the neighbor is active. MuxOrch takes and releases these
+ * references for all such routes on mux state change (enable()/disable() of the
+ * mux neighbor handlers), so a route added or removed while the neighbor is
+ * standby must not change the neighbor next hop ref count here.
+ */
+void RouteOrch::increaseRouteNextHopRefCount(const NextHopGroupKey &nexthops)
+{
+    if (isStandbyMuxNextHop(nexthops))
+    {
+        SWSS_LOG_INFO("Skip ref count increase for standby mux next hop %s", nexthops.to_string().c_str());
+        return;
+    }
+    increaseNextHopRefCount(nexthops);
+}
+
+void RouteOrch::decreaseRouteNextHopRefCount(const NextHopGroupKey &nexthops)
+{
+    if (isStandbyMuxNextHop(nexthops))
+    {
+        SWSS_LOG_INFO("Skip ref count decrease for standby mux next hop %s", nexthops.to_string().c_str());
+        return;
+    }
+    decreaseNextHopRefCount(nexthops);
+}
+
 bool RouteOrch::isRefCounterZero(const NextHopGroupKey &nexthops) const
 {
     if (!hasNextHopGroup(nexthops))
@@ -1394,8 +1621,9 @@ bool RouteOrch::createFineGrainedNextHopGroup(sai_object_id_t &next_hop_group_id
 
     if (m_nextHopGroupCount + NhgOrch::getSyncedNhgCount() >= m_maxNextHopGroupCount)
     {
-        SWSS_LOG_DEBUG("Failed to create new next hop group. \
-                Reaching maximum number of next hop groups.");
+        SWSS_LOG_INFO("Failed to create new next hop group. "
+                      "Reaching maximum number of next hop groups (%d).",
+                      m_maxNextHopGroupCount);
         return false;
     }
 
@@ -1437,7 +1665,6 @@ bool RouteOrch::removeFineGrainedNextHopGroup(sai_object_id_t &next_hop_group_id
 
     gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_NEXTHOP_GROUP);
     m_nextHopGroupCount--;
-
     return true;
 }
 
@@ -1449,8 +1676,9 @@ bool RouteOrch::addNextHopGroup(const NextHopGroupKey &nexthops)
 
     if (m_nextHopGroupCount + NhgOrch::getSyncedNhgCount() >= m_maxNextHopGroupCount)
     {
-        SWSS_LOG_DEBUG("Failed to create new next hop group. \
-                        Reaching maximum number of next hop groups.");
+        SWSS_LOG_INFO("Failed to create new next hop group. "
+                      "Reaching maximum number of next hop groups (%d).",
+                      m_maxNextHopGroupCount);
         return false;
     }
 
@@ -1461,6 +1689,7 @@ bool RouteOrch::addNextHopGroup(const NextHopGroupKey &nexthops)
     std::map<sai_object_id_t, set<NextHopKey>> nhopgroup_shared_set;
     MuxOrch* mux_orch = gDirectory.get<MuxOrch*>();
     sai_object_id_t mux_tunnel_nh_id = mux_orch->getTunnelNextHopId();
+    bool has_mux_prefix_rt_nh = mux_orch->hasPrefixBasedMuxNexthop(next_hop_set);
 
     /* Assert each IP address exists in m_syncdNextHops table,
      * and add the corresponding next_hop_id to next_hop_ids. */
@@ -1491,6 +1720,12 @@ bool RouteOrch::addNextHopGroup(const NextHopGroupKey &nexthops)
         if (next_hop_id != mux_tunnel_nh_id)
         {
             valid_next_hops_for_refcount.insert(it);
+        }
+        else if (has_mux_prefix_rt_nh)
+        {
+            // skip using tunnel nh in NHG for prefix based mux nbrs
+            SWSS_LOG_INFO("Skipping tunnel nh in NHG %s", nexthops.to_string().c_str());
+            continue;
         }
 
         // skip next hop group member create for neighbor from down port
@@ -1675,6 +1910,23 @@ bool RouteOrch::removeNextHopGroup(const NextHopGroupKey &nexthops, const bool i
             continue;
         }
 
+        if (m_neighOrch->isPrefixNeighborNh(nhop->first) && !m_neighOrch->hasNextHop(nhop->first))
+        {
+            SWSS_LOG_INFO("Skip NHG member remove for %s in group %" PRIx64 ": nexthop missing",
+                          nhop->first.to_string().c_str(),
+                          next_hop_group_entry->second.next_hop_group_id);
+            nhop = nhgm.erase(nhop);
+            continue;
+        }
+
+        if (nhop->second.next_hop_id == SAI_NULL_OBJECT_ID)
+        {
+            SWSS_LOG_INFO("Skip NHG member %s already removed from SAI",
+                          nhop->first.to_string().c_str());
+            nhop = nhgm.erase(nhop);
+            continue;
+        }
+
         next_hop_ids.push_back(nhop->second.next_hop_id);
         nhop = nhgm.erase(nhop);
     }
@@ -1854,8 +2106,8 @@ bool RouteOrch::updateNextHopRoutes(const NextHopKey& nextHop, uint32_t& numRout
             continue;
         }
 
-        SWSS_LOG_INFO("Updating route %s", (*rt).prefix.to_string().c_str());
         next_hop_id = m_neighOrch->getNextHopId(nextHop);
+        SWSS_LOG_INFO("Updating route %s with nexthop %" PRIu64, (*rt).prefix.to_string().c_str(), (uint64_t)next_hop_id);
 
         route_entry.vr_id = (*rt).vrf_id;
         route_entry.switch_id = gSwitchId;
@@ -1936,15 +2188,96 @@ void RouteOrch::addTempRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextH
     if (next_hop_set.empty())
         return;
 
-    /* Randomly pick an address from the set */
+    /* Randomly pick an address from the set using a robust RNG */
+    static thread_local std::mt19937 rng(std::random_device{}());
+    std::uniform_int_distribution<size_t> dist(0, next_hop_set.size() - 1);
     auto it = next_hop_set.begin();
-    advance(it, rand() % next_hop_set.size());
+    std::advance(it, dist(rng));
 
     /* Set the route's temporary next hop to be the randomly picked one */
     NextHopGroupKey tmp_next_hop((*it).to_string());
     ctx.tmp_next_hop = tmp_next_hop;
 
     addRoute(ctx, tmp_next_hop);
+}
+
+/*
+ * Protection counterpart of the ECMP temporary route: until the protection NHG
+ * can be installed, forward through one usable next hop, never a standby while
+ * a primary is usable. The route stays pending and moves to the protection NHG
+ * once it can be created. waiting lists the members without a next hop; it is
+ * empty when the group itself could not be created.
+ */
+void RouteOrch::addTempProtRoute(RouteBulkContext& ctx, const NextHopGroupKey &waiting)
+{
+    SWSS_LOG_ENTER();
+
+    NextHopGroupKey candidates;
+    bool from_primary = true;
+    for (const NextHopGroupKey *side : { &ctx.primary_nhg_key, &ctx.standby_nhg_key })
+    {
+        for (const auto &nh : side->getNextHops())
+        {
+            if (m_neighOrch->hasNextHop(nh) &&
+                !m_neighOrch->isNextHopFlagSet(nh, NHFLAGS_IFDOWN))
+            {
+                candidates.add(nh);
+            }
+        }
+        if (candidates.getSize() > 0)
+        {
+            break;
+        }
+        from_primary = false;
+    }
+
+    if (candidates.getSize() == 0)
+    {
+        return;
+    }
+
+    /* Keep the current temporary next hop while it is still a preferred candidate. */
+    auto it_route = m_syncdRoutes.at(ctx.vrf_id).find(ctx.ip_prefix);
+    if (it_route != m_syncdRoutes.at(ctx.vrf_id).end() &&
+        it_route->second.prot_nhg_key.empty() &&
+        it_route->second.nhg_key.getSize() == 1 &&
+        it_route->second.desired_nhg_key == ctx.nhg &&
+        candidates.contains(*it_route->second.nhg_key.getNextHops().begin()))
+    {
+        return;
+    }
+
+    auto next_hops = candidates.getNextHops();
+    static thread_local std::mt19937 rng(std::random_device{}());
+    std::uniform_int_distribution<size_t> dist(0, next_hops.size() - 1);
+    auto picked = next_hops.begin();
+    std::advance(picked, dist(rng));
+
+    if (waiting.getSize() > 0)
+    {
+        SWSS_LOG_NOTICE("Route %s: protection NHG %s waiting for %s; temporary next hop %s from the %s",
+                        ctx.ip_prefix.to_string().c_str(), ctx.prot_nhg_key.c_str(),
+                        waiting.to_string().c_str(), picked->to_string().c_str(),
+                        from_primary ? "primaries" : "standbys");
+    }
+    else
+    {
+        SWSS_LOG_NOTICE("Route %s: protection NHG %s could not be created; temporary next hop %s from the %s",
+                        ctx.ip_prefix.to_string().c_str(), ctx.prot_nhg_key.c_str(),
+                        picked->to_string().c_str(),
+                        from_primary ? "primaries" : "standbys");
+    }
+
+    /*
+     * Program the temporary next hop as a plain route so addRoute() and
+     * addRoutePost() do not take the protection path. Each retry rebuilds the
+     * context from the route's m_toSync entry, which restores the keys.
+     */
+    ctx.prot_nhg_key.clear();
+    ctx.primary_nhg_key.clear();
+    ctx.standby_nhg_key.clear();
+
+    addTempRoute(ctx, NextHopGroupKey(picked->to_string()));
 }
 
 bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
@@ -1995,6 +2328,67 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
             return false;
         }
     }
+    /*
+     * Two-level protection NHG. The two inner ECMP groups are private and
+     * owned by the ProtNhg (created in ProtNhg::sync), NOT by RouteOrch, so
+     * they are never shared with plain-ECMP routes. RouteOrch only resolves
+     * the underlay next hops so the ProtNhg can bind its members at sync, then
+     * asks NhgOrch to create (or reuse) the outer PROTECTION group.
+     */
+    else if (!ctx.prot_nhg_key.empty())
+    {
+        NextHopGroupKey waiting;
+        for (const NextHopGroupKey *side : { &ctx.primary_nhg_key, &ctx.standby_nhg_key })
+        {
+            for (const auto &nh : side->getNextHops())
+            {
+                if (!m_neighOrch->hasNextHop(nh))
+                {
+                    m_neighOrch->resolveNeighbor(nh);
+                    waiting.add(nh);
+                }
+            }
+        }
+        if (waiting.getSize() > 0)
+        {
+            addTempProtRoute(ctx, waiting);
+            return false;
+        }
+
+        if (!gNhgOrch->hasProtNhg(ctx.prot_nhg_key))
+        {
+            if (!gNhgOrch->createProtNhg(ctx.prot_nhg_key, ctx.primary_nhg_key,
+                                          ctx.standby_nhg_key))
+            {
+                /* Retried every pass; NhgOrch logs the cause. */
+                SWSS_LOG_INFO("Failed to create protection NHG %s for %s",
+                             ctx.prot_nhg_key.c_str(), ipPrefix.to_string().c_str());
+                addTempProtRoute(ctx, NextHopGroupKey());
+                return false;
+            }
+
+            /*
+             * Nobody watches these groups but NeighOrch, so elect its next hop
+             * liveness as the observation source: a leg with no live next hop
+             * is switched away from, and back to when one recovers. A failure
+             * here is a SAI write failure on the initial evaluation; the group
+             * exists and the next liveness event retries it.
+             */
+            if (!gNhgOrch->setProtNhgObservationSource(
+                    ctx.prot_nhg_key, ProtNhgObservationSource::NEIGH_LIVENESS))
+            {
+                SWSS_LOG_WARN("Protection NHG %s: initial switchover evaluation failed",
+                              ctx.prot_nhg_key.c_str());
+            }
+        }
+
+        next_hop_id = gNhgOrch->getProtNhgId(ctx.prot_nhg_key);
+        if (next_hop_id == SAI_NULL_OBJECT_ID)
+        {
+            SWSS_LOG_ERROR("Protection NHG %s missing SAI OID", ctx.prot_nhg_key.c_str());
+            return false;
+        }
+    }
     /* NhgOrch owns the NHG */
     else if (!ctx.nhg_index.empty())
     {
@@ -2006,6 +2400,12 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
         catch(const std::out_of_range& e)
         {
             SWSS_LOG_INFO("Next hop group key %s does not exist", ctx.nhg_index.c_str());
+            return false;
+        }
+        if (!ctx.context_index.empty() && !m_srv6Orch->contextIdExists(ctx.context_index))
+        {
+            SWSS_LOG_INFO("Context ID %s does not exist, move task entry to RetryCache", ctx.context_index.c_str());
+            ctx.retry_cst = make_constraint(RETRY_CST_PIC, ctx.context_index);
             return false;
         }
     }
@@ -2036,6 +2436,17 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
             {
                 SWSS_LOG_INFO("Failed to get next hop %s for %s",
                         nextHops.to_string().c_str(), ipPrefix.to_string().c_str());
+                return false;
+            }
+
+            /* Verify RIF is not mid-VRF-migration.
+             * During VRF bind, the old RIF may still exist in the previous VRF
+             * if neighbor references prevent its removal. Retry until the RIF is
+             * recreated in the correct VRF. */
+            if (m_intfsOrch->isIntfChangeInProgress(nexthop.alias))
+            {
+                SWSS_LOG_INFO("Interface %s is being removed, retry route %s later",
+                        nexthop.alias.c_str(), ipPrefix.to_string().c_str());
                 return false;
             }
         }
@@ -2173,12 +2584,15 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
 
                 /* Failed to create the next hop group and check if a temporary route is needed */
 
-                /* If the current next hop is part of the next hop group to sync,
-                 * then return false and no need to add another temporary route. */
+                /* If the current next hop is part of the next hop group to sync
+                 * and the desired NHG hasn't changed, skip re-randomization to
+                 * avoid unnecessary dataplane churn. Re-randomize if the NHG
+                 * membership changed (e.g., new nexthops came up). */
                 if (it_route != m_syncdRoutes.at(vrf_id).end() && it_route->second.nhg_key.getSize() == 1)
                 {
                     const NextHopKey& nexthop = *it_route->second.nhg_key.getNextHops().begin();
-                    if (nextHops.contains(nexthop))
+                    if (nextHops.contains(nexthop) &&
+                        it_route->second.desired_nhg_key == nextHops)
                     {
                         return false;
                     }
@@ -2186,7 +2600,8 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
 
                 /* Add a temporary route when a next hop group cannot be added,
                  * and there is no temporary route right now or the current temporary
-                 * route is not pointing to a member of the next hop group to sync. */
+                 * route is not pointing to a member of the next hop group to sync,
+                 * or the desired NHG membership has changed. */
                 addTempRoute(ctx, nextHops);
                 /* Return false since the original route is not successfully added */
                 return false;
@@ -2201,6 +2616,12 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
         }
 
         next_hop_id = m_syncdNextHopGroups[nextHops].next_hop_group_id;
+    }
+
+    if (ipPrefix.isFullMask() && nextHops.is_overlay_nexthop())
+    {
+        /* The VLAN neighbors of the address step aside before its host route over a tunnel is programmed */
+        m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), true);
     }
 
     /* Sync the route entry */
@@ -2226,6 +2647,12 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
      */
     if (it_route == m_syncdRoutes.at(vrf_id).end() || gRouteBulker.bulk_entry_pending_removal(route_entry))
     {
+        if (it_route != m_syncdRoutes.at(vrf_id).end() && ipPrefix.isFullMask() && nextHops.is_overlay_nexthop())
+        {
+            /* Removed and created again in this batch: the removal must not bring the neighbors back */
+            m_tunnelHostRouteRecreates.insert(make_pair(vrf_id, ipPrefix));
+        }
+
         if (blackhole)
         {
             route_attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
@@ -2241,11 +2668,6 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
 
         if (!ctx.context_index.empty() || nextHops.is_srv6_vpn())
         {
-            if (!ctx.context_index.empty() && !m_srv6Orch->contextIdExists(ctx.context_index))
-            {
-                SWSS_LOG_INFO("Context id %s does not exist", ctx.context_index.c_str());
-                return false;
-            }
             route_attr.id = SAI_ROUTE_ENTRY_ATTR_PREFIX_AGG_ID;
             route_attr.value.u32 = ctx.nhg_index.empty() ? m_srv6Orch->getAggId(nextHops) : m_srv6Orch->getAggId(ctx.context_index);
             route_attrs.push_back(route_attr);
@@ -2300,15 +2722,9 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
                 gRouteBulker.set_entry_attribute(&object_statuses.back(), &route_entry, &route_attr);
             }
 
-            // Set update preifx agg id if need
-            if (nextHops.is_srv6_vpn() ||
-                    (it_route->second.context_index != ctx.context_index && !ctx.context_index.empty()))
+            // Set/update prefix agg id if needed
+            if (!ctx.context_index.empty() || nextHops.is_srv6_vpn())
             {
-                if (!ctx.context_index.empty() && !m_srv6Orch->contextIdExists(ctx.context_index))
-                {
-                    SWSS_LOG_INFO("Context id %s does not exist", ctx.context_index.c_str());
-                    return false;
-                }
                 route_attr.id = SAI_ROUTE_ENTRY_ATTR_PREFIX_AGG_ID;
                 route_attr.value.u32 = ctx.nhg_index.empty() ? m_srv6Orch->getAggId(nextHops) : m_srv6Orch->getAggId(ctx.context_index);
                 object_statuses.emplace_back();
@@ -2341,6 +2757,7 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
 
     const sai_object_id_t& vrf_id = ctx.vrf_id;
     const IpPrefix& ipPrefix = ctx.ip_prefix;
+    m_tunnelHostRouteRecreates.erase(make_pair(vrf_id, ipPrefix));
     bool isFineGrained = false;
     bool blackhole = false;
 
@@ -2352,13 +2769,14 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
         return false;
     }
 
-    // Ensure VRF exists in m_syncdRoutes
+    /* addRoute() created the VRF route table, but a removal of the last
+     * route of the VRF in the same bulk drops it again in removeRoutePost().
+     * This route was sent to SAI, so restore the table to record the result. */
     auto routeTableIter = m_syncdRoutes.find(vrf_id);
     if (routeTableIter == m_syncdRoutes.end())
     {
-        SWSS_LOG_INFO("VRF 0x%" PRIx64 " doesn't exist in syncd routes for route %s, will retry later",
-                      vrf_id, ipPrefix.to_string().c_str());
-        return false;
+        routeTableIter = m_syncdRoutes.emplace(vrf_id, RouteTable()).first;
+        m_vrfOrch->increaseVrfRefCount(vrf_id);
     }
 
     if (m_fgNhgOrch->isRouteFineGrained(vrf_id, ipPrefix, nextHops))
@@ -2372,6 +2790,19 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
         if (!gNhgOrch->hasNhg(ctx.nhg_index) && !gCbfNhgOrch->hasNhg(ctx.nhg_index))
         {
             SWSS_LOG_INFO("Failed to get next hop group with index %s", ctx.nhg_index.c_str());
+            return false;
+        }
+    }
+    /* NhgOrch owns the two-level protection NHG (outer PNHG). Skip the
+     * hasNextHopGroup() check that follows, which only knows about the
+     * RouteOrch-owned ECMP groups in m_syncdNextHopGroups (the two inner
+     * groups are checked/created in addRoute()). */
+    else if (!ctx.prot_nhg_key.empty())
+    {
+        if (!gNhgOrch->hasProtNhg(ctx.prot_nhg_key))
+        {
+            SWSS_LOG_INFO("Protection NHG %s not present yet for %s, will retry",
+                          ctx.prot_nhg_key.c_str(), ipPrefix.to_string().c_str());
             return false;
         }
     }
@@ -2450,17 +2881,27 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
         }
         else
         {
-            /* Route already exists */
-            auto nh_entry = m_syncdNextHopGroups.find(it_route->second.nhg_key);
-            if (nh_entry != m_syncdNextHopGroups.end())
+            /* Route already exists. A protected route's nhg_key is not a key
+             * into m_syncdNextHopGroups; release its protection NHG instead.
+             * TODO: NhgOrch-owned (nhg_index) routes moving to FG ECMP do not
+             * release their NhgOrch reference here; fix in a separate PR. */
+            if (!it_route->second.prot_nhg_key.empty())
             {
-                /* Case where route was pointing to non-fine grained nhs in the past,
-                 * and transitioned to Fine Grained ECMP */
-                decreaseNextHopRefCount(it_route->second.nhg_key);
-                if (it_route->second.nhg_key.getSize() > 1
-                    && m_syncdNextHopGroups[it_route->second.nhg_key].ref_count == 0)
+                releaseProtNhgRef(it_route->second.prot_nhg_key);
+            }
+            else
+            {
+                auto nh_entry = m_syncdNextHopGroups.find(it_route->second.nhg_key);
+                if (nh_entry != m_syncdNextHopGroups.end())
                 {
-                    m_bulkNhgReducedRefCnt.emplace(it_route->second.nhg_key, 0);
+                    /* Case where route was pointing to non-fine grained nhs in the past,
+                     * and transitioned to Fine Grained ECMP */
+                    decreaseNextHopRefCount(it_route->second.nhg_key);
+                    if (it_route->second.nhg_key.getSize() > 1
+                        && m_syncdNextHopGroups[it_route->second.nhg_key].ref_count == 0)
+                    {
+                        m_bulkNhgReducedRefCnt.emplace(it_route->second.nhg_key, 0);
+                    }
                 }
             }
             SWSS_LOG_INFO("FG Post set route %s with next hop(s) %s",
@@ -2470,13 +2911,59 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
     else if (it_route == routeTableIter->second.end())
     {
         sai_status_t status = *it_status++;
+        if (status == SAI_STATUS_ITEM_ALREADY_EXISTS)
+        {
+            // Another orchestrator (e.g. VNetRouteOrch) owns this route.
+            // Do not account for it or cache it in m_syncdRoutes: a later
+            // DEL would otherwise remove that orchestrator's SAI entry.
+            if (!ctx.prot_nhg_key.empty())
+            {
+                // NhgOrch owns the protection NHG; nextHops is not a RouteOrch group.
+                deferProtNhgCleanup(ctx.prot_nhg_key);
+            }
+            else if (ctx.nhg_index.empty())
+            {
+                // Undo provisional allocations only: no route reference was
+                // acquired. Successful siblings may share these resources, so
+                // wait until all posts have updated their reference counts.
+                if (nextHops.is_srv6_nexthop())
+                {
+                    // srv6Nexthops acquires VPN/aggregation references on
+                    // every attempt, even when the next hops already exist.
+                    // Keep one release per attempt, not one per group.
+                    m_bulkSrv6NhgReducedVec.emplace_back(nextHops);
+                }
+                if (nextHops.getSize() > 1)
+                {
+                    // Group removal also releases overlay/MPLS members.
+                    m_bulkNhgReducedRefCnt.emplace(nextHops, 0);
+                }
+                else if (nextHops.is_overlay_nexthop() && !nextHops.is_srv6_nexthop())
+                {
+                    m_bulkNhgReducedRefCnt.emplace(nextHops, vrf_id);
+                }
+                else if (nextHops.getSize() == 1)
+                {
+                    const auto& nexthop = *nextHops.getNextHops().begin();
+                    if (nexthop.isMplsNextHop())
+                    {
+                        m_bulkMplsNhReducedRefCnt.insert(nexthop);
+                    }
+                }
+            }
+            SWSS_LOG_INFO("Route %s already exists; defer creation without claiming ownership",
+                          ipPrefix.to_string().c_str());
+            // Retain the SET for retry if the existing route is withdrawn;
+            // a DEL from APP_DB will cancel the pending SET instead.
+            return false;
+        }
         if (status != SAI_STATUS_SUCCESS)
         {
             SWSS_LOG_ERROR("Failed to create route %s with next hop(s) %s",
                     ipPrefix.to_string().c_str(), nextHops.to_string().c_str());
 
             /* Check that the next hop group is not owned by NhgOrch. */
-            if (ctx.nhg_index.empty() && nextHops.getSize() > 1)
+            if (ctx.nhg_index.empty() && ctx.prot_nhg_key.empty() && nextHops.getSize() > 1)
             {
                 /* Clean up the newly created next hop group entry */
                 removeNextHopGroup(nextHops);
@@ -2484,6 +2971,8 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
             task_process_status handle_status = handleSaiCreateStatus(SAI_API_ROUTE, status);
             if (handle_status != task_success)
             {
+                /* Clean up the just-created protection NHG if no route claims it. */
+                deferProtNhgCleanup(ctx.prot_nhg_key);
                 return parseHandleSaiStatusFailure(handle_status);
             }
         }
@@ -2498,9 +2987,13 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
         }
 
         /* Increase the ref_count for the next hop group. */
-        if (ctx.nhg_index.empty())
+        if (!ctx.prot_nhg_key.empty())
         {
-            increaseNextHopRefCount(nextHops);
+            gNhgOrch->incProtNhgRefCount(ctx.prot_nhg_key);
+        }
+        else if (ctx.nhg_index.empty())
+        {
+            increaseRouteNextHopRefCount(nextHops);
         }
         else
         {
@@ -2538,7 +3031,14 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
                 // Routeorch internal cache has an entry, but it has already been removed in sai.
                 // This can happen in dualtor when a tunnel route is removed that matches a learned route
                 // remove the entry from the cache and retry route creation
+                /* Capture before the erase: the entry owns a protection NHG
+                 * reference that the retry would otherwise increment again. */
+                const string stale_prot_key = it_route->second.prot_nhg_key;
                 m_syncdRoutes.at(vrf_id).erase(ipPrefix);
+                if (!stale_prot_key.empty())
+                {
+                    releaseProtNhgRef(stale_prot_key);
+                }
                 return false;
             }
             SWSS_LOG_ERROR("Failed to set route %s with next hop(s) %s",
@@ -2546,19 +3046,40 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
             task_process_status handle_status = handleSaiSetStatus(SAI_API_ROUTE, status);
             if (handle_status != task_success)
             {
+                /*
+                 * Symmetric to the create-failure cleanup above: if this SET
+                 * just created a protection NHG that no route ended up
+                 * referencing (refcount 0), release it so a SAI SET failure
+                 * does not orphan it in NhgOrch's map. The refcount guard
+                 * leaves an already-referenced (reused) PNHG untouched.
+                 */
+                deferProtNhgCleanup(ctx.prot_nhg_key);
                 return parseHandleSaiStatusFailure(handle_status);
             }
         }
+
+        const string prev_prot_key = it_route->second.prot_nhg_key;
 
         if (m_fgNhgOrch->syncdContainsFgNhg(vrf_id, ipPrefix))
         {
             /* Remove FG nhg since prefix now points to standard nhg/nhs */
             m_fgNhgOrch->removeFgNhg(vrf_id, ipPrefix);
         }
+        /* Previous route used a protection NHG. */
+        else if (!it_route->second.prot_nhg_key.empty())
+        {
+            /* Same key re-programmed: keep the existing reference. A protection
+             * NHG frees itself at zero, unlike a plain NHG, so releasing before
+             * the re-claim below would destroy the group we are about to reuse. */
+            if (prev_prot_key != ctx.prot_nhg_key)
+            {
+                releaseProtNhgRef(prev_prot_key);
+            }
+        }
         /* Decrease the ref count for the previous next hop group. */
         else if (it_route->second.nhg_index.empty())
         {
-            decreaseNextHopRefCount(it_route->second.nhg_key);
+            decreaseRouteNextHopRefCount(it_route->second.nhg_key);
             auto ol_nextHops = it_route->second.nhg_key;
             if (ol_nextHops.is_srv6_nexthop())
             {
@@ -2623,12 +3144,16 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
             }
         }
 
-        if (ctx.nhg_index.empty())
+        if (!ctx.prot_nhg_key.empty() && ctx.prot_nhg_key != prev_prot_key)
+        {
+            gNhgOrch->incProtNhgRefCount(ctx.prot_nhg_key);
+        }
+        else if (ctx.prot_nhg_key.empty() && ctx.nhg_index.empty())
         {
             /* Increase the ref_count for the next hop (group) entry */
-            increaseNextHopRefCount(nextHops);
+            increaseRouteNextHopRefCount(nextHops);
         }
-        else
+        else if (ctx.prot_nhg_key.empty())
         {
             incNhgRefCount(ctx.nhg_index, ctx.context_index);
         }
@@ -2646,7 +3171,7 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
             addNextHopRoute(nexthop, r_key);
         }
     }
-    else if (mux_orch->isMuxNexthops(nextHops))
+    else if (nextHops.getSize() > 1 && mux_orch->isMuxNexthops(nextHops) && !nextHops.is_overlay_nexthop() && !nextHops.is_srv6_nexthop())
     {
         RouteKey routekey = { vrf_id, ipPrefix };
         auto nexthop_list = nextHops.getNextHops();
@@ -2669,7 +3194,19 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
         gFlowCounterRouteOrch->handleRouteAdd(vrf_id, ipPrefix);
     }
 
-    m_syncdRoutes[vrf_id][ipPrefix] = RouteNhg(nextHops, ctx.nhg_index, ctx.context_index);
+    m_syncdRoutes[vrf_id][ipPrefix] = RouteNhg(nextHops, ctx.nhg_index, ctx.context_index, ctx.prot_nhg_key);
+
+    if (ipPrefix.isFullMask() && !nextHops.is_overlay_nexthop())
+    {
+        m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+    }
+
+    /* If this was a temp route, record the original desired NHG key
+     * so the guard in addRoute can detect NHG membership changes. */
+    if (ctx.tmp_next_hop.getSize() > 0)
+    {
+        m_syncdRoutes[vrf_id][ipPrefix].desired_nhg_key = ctx.nhg;
+    }
 
     /* add subnet decap term for VIP route */
     const SubnetDecapConfig &config = gTunneldecapOrch->getSubnetDecapConfig();
@@ -2681,7 +3218,7 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
     // update routes to reflect mux state
     if (mux_orch->isMuxNexthops(nextHops))
     {
-        mux_orch->updateRoute(ipPrefix, true);
+        mux_orch->updateRoute(ipPrefix);
     }
 
     notifyNextHopChangeObservers(vrf_id, ipPrefix, nextHops, true);
@@ -2708,6 +3245,10 @@ bool RouteOrch::removeRoute(RouteBulkContext& ctx)
     if (it_route_table == m_syncdRoutes.end())
     {
         SWSS_LOG_INFO("Failed to find route table, vrf_id 0x%" PRIx64 "\n", vrf_id);
+        if (ipPrefix.isFullMask())
+        {
+            m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+        }
         return true;
     }
 
@@ -2735,6 +3276,12 @@ bool RouteOrch::removeRoute(RouteBulkContext& ctx)
         }
         SWSS_LOG_INFO("Failed to find route entry, vrf_id 0x%" PRIx64 ", prefix %s\n", vrf_id,
                       ipPrefix.to_string().c_str());
+
+        if (ipPrefix.isFullMask())
+        {
+            /* A host route that never reached the SAI */
+            m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+        }
  
         return true;
     }
@@ -2855,6 +3402,11 @@ bool RouteOrch::removeRoutePost(const RouteBulkContext& ctx)
         /* Delete Fine Grained nhg if the revmoved route pointed to it */
         m_fgNhgOrch->removeFgNhg(vrf_id, ipPrefix);
     }
+    /* Route was using a protection NHG. */
+    else if (!it_route->second.prot_nhg_key.empty())
+    {
+        releaseProtNhgRef(it_route->second.prot_nhg_key);
+    }
     /* Check if the next hop group is not owned by NhgOrch. */
     else if (!it_route->second.nhg_index.empty())
     {
@@ -2866,7 +3418,7 @@ bool RouteOrch::removeRoutePost(const RouteBulkContext& ctx)
         /*
          * Decrease the reference count only when the route is pointing to a next hop.
          */
-        decreaseNextHopRefCount(it_route->second.nhg_key);
+        decreaseRouteNextHopRefCount(it_route->second.nhg_key);
 
         auto ol_nextHops = it_route->second.nhg_key;
 
@@ -2892,11 +3444,9 @@ bool RouteOrch::removeRoutePost(const RouteBulkContext& ctx)
                 {
                     if (!nh->ip_address.isZero())
                     {
-                        SWSS_LOG_NOTICE("removeNextHopRoute");
                         removeNextHopRoute(*nh, routekey);
                     }
                 }
-                mux_orch->updateRoute(ipPrefix, false);
             }
         }
         else if (ol_nextHops.is_overlay_nexthop())
@@ -2947,6 +3497,12 @@ bool RouteOrch::removeRoutePost(const RouteBulkContext& ctx)
     {
         it_route_table->second.erase(ipPrefix);
 
+        if (ipPrefix.isFullMask() && !m_tunnelHostRouteRecreates.count(make_pair(vrf_id, ipPrefix)))
+        {
+            /* Neighbors that stepped aside for a host route over a tunnel come back */
+            m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+        }
+
         /* Notify about the route next hop removal */
         notifyNextHopChangeObservers(vrf_id, ipPrefix, NextHopGroupKey(), false);
 
@@ -2962,11 +3518,9 @@ bool RouteOrch::removeRoutePost(const RouteBulkContext& ctx)
     return true;
 }
 
-bool RouteOrch::isRouteExists(const IpPrefix& prefix)
+bool RouteOrch::isRouteExists(sai_object_id_t vrf_id, const IpPrefix& prefix)
 {
     SWSS_LOG_ENTER();
-
-    sai_object_id_t& vrf_id = gVirtualRouterId;
 
     sai_route_entry_t route_entry;
     route_entry.vr_id = vrf_id;
@@ -2976,7 +3530,7 @@ bool RouteOrch::isRouteExists(const IpPrefix& prefix)
     if (it_route_table == m_syncdRoutes.end())
     {
         SWSS_LOG_INFO("Failed to find route table, vrf_id 0x%" PRIx64 "\n", vrf_id);
-        return true;
+        return false;
     }
     auto it_route = it_route_table->second.find(prefix);
     size_t creating = gRouteBulker.creating_entries_count(route_entry);
@@ -2993,7 +3547,7 @@ bool RouteOrch::removeRoutePrefix(const IpPrefix& prefix)
 {
     // This function removes the route if it exists.
 
-    string key = "ROUTE_TABLE:" + prefix.to_string();
+    string key = prefix.to_string();
     RouteBulkContext context(key, false);
     context.ip_prefix = prefix;
     context.vrf_id = gVirtualRouterId;
@@ -3003,8 +3557,11 @@ bool RouteOrch::removeRoutePrefix(const IpPrefix& prefix)
         return true;
     }
     gRouteBulker.flush();
-    return removeRoutePost(context);
-
+    bool ret = removeRoutePost(context);
+    removeUnusedProtNhgs();
+    m_routeStatePublisher.publishAsyncBatch();
+    m_routeStatePublisher.flush();
+    return ret;
 }
 
 bool RouteOrch::createRemoteVtep(sai_object_id_t vrf_id, const NextHopKey &nextHop)
@@ -3056,7 +3613,8 @@ bool RouteOrch::removeOverlayNextHops(sai_object_id_t vrf_id, const NextHopGroup
     SWSS_LOG_NOTICE("Remove overlay Nexthop %s", ol_nextHops.to_string().c_str());
     for (auto &tunnel_nh : ol_nextHops.getNextHops())
     {
-        if (!m_neighOrch->getNextHopRefCount(tunnel_nh))
+        if (m_neighOrch->hasNextHop(tunnel_nh) &&
+            !m_neighOrch->getNextHopRefCount(tunnel_nh))
         {
             if(!m_neighOrch->removeTunnelNextHop(tunnel_nh))
             {
@@ -3093,6 +3651,103 @@ void RouteOrch::decreaseNextHopGroupCount()
 bool RouteOrch::checkNextHopGroupCount()
 {
     return m_nextHopGroupCount < m_maxNextHopGroupCount;
+}
+
+/* Every route is tried even after a failure, so a caller that rolls back with
+ * the old ID gets all of them back. One index can carry most of the table, so
+ * the sets go out in bulk rather than one SAI round trip per route. */
+bool RouteOrch::moveNhgIndexRoutes(const std::string& nhg_index, sai_object_id_t nhg_id)
+{
+    SWSS_LOG_ENTER();
+
+    MuxOrch* mux_orch = gDirectory.get<MuxOrch*>();
+
+    /* Private bulkers: nothing staged in the shared ones goes out with these. */
+    EntityBulker<sai_route_api_t> route_bulker(sai_route_api, gMaxBulkSize);
+    EntityBulker<sai_mpls_api_t> label_bulker(sai_mpls_api, gMaxBulkSize);
+    std::deque<sai_status_t> route_statuses;
+    std::deque<sai_status_t> label_statuses;
+    std::vector<IpPrefix> prefixes;
+    std::vector<Label> labels;
+
+    sai_attribute_t route_attr;
+    route_attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+    route_attr.value.oid = nhg_id;
+
+    for (const auto &table : m_syncdRoutes)
+    {
+        for (const auto &rt : table.second)
+        {
+            /* Fine grained and mux routes keep nhg_index but are programmed
+             * by their own owner, not with the group's ID. An SRv6 route with
+             * a context_index programs the group's ID too, so it moves. */
+            if (rt.second.nhg_index != nhg_index ||
+                m_fgNhgOrch->syncdContainsFgNhg(table.first, rt.first) ||
+                (mux_orch && mux_orch->isMuxNexthops(rt.second.nhg_key)))
+            {
+                continue;
+            }
+
+            sai_route_entry_t route_entry;
+            route_entry.vr_id = table.first;
+            route_entry.switch_id = gSwitchId;
+            copy(route_entry.destination, rt.first);
+
+            route_statuses.emplace_back();
+            prefixes.push_back(rt.first);
+            route_bulker.set_entry_attribute(&route_statuses.back(), &route_entry, &route_attr);
+        }
+    }
+
+    sai_attribute_t inseg_attr;
+    inseg_attr.id = SAI_INSEG_ENTRY_ATTR_NEXT_HOP_ID;
+    inseg_attr.value.oid = nhg_id;
+
+    for (const auto &table : m_syncdLabelRoutes)
+    {
+        for (const auto &rt : table.second)
+        {
+            if (rt.second.nhg_index != nhg_index)
+            {
+                continue;
+            }
+
+            sai_inseg_entry_t inseg_entry = {};
+            inseg_entry.switch_id = gSwitchId;
+            inseg_entry.label = rt.first;
+
+            label_statuses.emplace_back();
+            labels.push_back(rt.first);
+            label_bulker.set_entry_attribute(&label_statuses.back(), &inseg_entry, &inseg_attr);
+        }
+    }
+
+    route_bulker.flush();
+    label_bulker.flush();
+
+    bool success = true;
+
+    for (size_t i = 0; i < route_statuses.size(); i++)
+    {
+        if (route_statuses[i] != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Failed to point route %s at next hop group %s (0x%" PRIx64 "), rv:%d",
+                           prefixes[i].to_string().c_str(), nhg_index.c_str(), nhg_id, route_statuses[i]);
+            success = false;
+        }
+    }
+
+    for (size_t i = 0; i < label_statuses.size(); i++)
+    {
+        if (label_statuses[i] != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Failed to point label route %u at next hop group %s (0x%" PRIx64 "), rv:%d",
+                           labels[i], nhg_index.c_str(), nhg_id, label_statuses[i]);
+            success = false;
+        }
+    }
+
+    return success;
 }
 
 const NhgBase &RouteOrch::getNhg(const std::string &nhg_index)
@@ -3147,14 +3802,51 @@ void RouteOrch::decNhgRefCount(const std::string &nhg_index, const std::string &
     }
 }
 
+/*
+ * RouteOrch-created protection NHGs live only while a route references them.
+ * Removal waits until every post in the bulk has run: a zero refcount midway
+ * does not mean unused, since a sibling route may already point at the group
+ * and not have claimed its reference yet.
+ */
+void RouteOrch::deferProtNhgCleanup(const std::string &prot_nhg_key)
+{
+    if (!prot_nhg_key.empty())
+    {
+        m_bulkProtNhgReducedRefCnt.insert(prot_nhg_key);
+    }
+}
+
+void RouteOrch::releaseProtNhgRef(const std::string &prot_nhg_key)
+{
+    gNhgOrch->decProtNhgRefCount(prot_nhg_key);
+    deferProtNhgCleanup(prot_nhg_key);
+}
+
+void RouteOrch::removeUnusedProtNhgs()
+{
+    for (const auto &key : m_bulkProtNhgReducedRefCnt)
+    {
+        if (gNhgOrch->hasProtNhg(key) && gNhgOrch->getProtNhgRefCount(key) == 0)
+        {
+            gNhgOrch->removeProtNhg(key);
+        }
+    }
+    m_bulkProtNhgReducedRefCnt.clear();
+}
+
 void RouteOrch::publishRouteState(const RouteBulkContext& ctx, const ReturnCode& status)
 {
     SWSS_LOG_ENTER();
 
+    if (!gEnableFibSuppress)
+    {
+        return;
+    }
+
     std::vector<FieldValueTuple> fvs;
 
     /* Leave the fvs empty if the operation type is "DEL".
-     * An empty fvs makes ResponsePublisher::publish() remove the state entry from APPL_STATE_DB
+     * An empty fvs makes ResponsePublisher remove the state entry from APPL_STATE_DB
      */
     if (ctx.is_set)
     {
@@ -3163,7 +3855,7 @@ void RouteOrch::publishRouteState(const RouteBulkContext& ctx, const ReturnCode&
 
     const bool replace = false;
 
-    m_publisher.publish(APP_ROUTE_TABLE_NAME, ctx.key, fvs, status, replace);
+    m_routeStatePublisher.publishAsync(APP_ROUTE_TABLE_NAME, ctx.key, fvs, status, replace);
 }
 
 inline bool RouteOrch::isVipRoute(const IpPrefix &ipPrefix, const NextHopGroupKey &nextHops)
@@ -3213,4 +3905,11 @@ inline void RouteOrch::removeVipRouteSubnetDecapTerm(const IpPrefix &ipPrefix)
     string key = tunnel_name + ":" + ipPrefix.to_string();
     m_appTunnelDecapTermProducer.del(key);
     m_SubnetDecapTermsCreated.erase(it);
+}
+
+void RouteOrch::flushResponses()
+{
+    m_routeStatePublisher.publishAsyncBatch();
+    m_routeStatePublisher.flush();
+    Orch::flushResponses();
 }

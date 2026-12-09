@@ -1,27 +1,11 @@
 #include <unordered_map>
 #include "pfcactionhandler.h"
+#include "pfcwdorch.h"
 #include "logger.h"
 #include "sai_serialize.h"
 #include "portsorch.h"
 #include <vector>
 #include <inttypes.h>
-
-#define PFC_WD_QUEUE_STATUS             "PFC_WD_STATUS"
-#define PFC_WD_QUEUE_STATUS_OPERATIONAL "operational"
-#define PFC_WD_QUEUE_STATUS_STORMED     "stormed"
-
-#define PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED "PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED"
-#define PFC_WD_QUEUE_STATS_DEADLOCK_RESTORED "PFC_WD_QUEUE_STATS_DEADLOCK_RESTORED"
-
-#define PFC_WD_QUEUE_STATS_TX_PACKETS "PFC_WD_QUEUE_STATS_TX_PACKETS"
-#define PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS "PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS"
-#define PFC_WD_QUEUE_STATS_RX_PACKETS "PFC_WD_QUEUE_STATS_RX_PACKETS"
-#define PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS "PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS"
-
-#define PFC_WD_QUEUE_STATS_TX_PACKETS_LAST "PFC_WD_QUEUE_STATS_TX_PACKETS_LAST"
-#define PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS_LAST "PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS_LAST"
-#define PFC_WD_QUEUE_STATS_RX_PACKETS_LAST "PFC_WD_QUEUE_STATS_RX_PACKETS_LAST"
-#define PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS_LAST "PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS_LAST"
 
 extern sai_object_id_t gSwitchId;
 extern PortsOrch *gPortsOrch;
@@ -56,25 +40,10 @@ void PfcWdActionHandler::initCounters(void)
         return;
     }
 
-    auto wdQueueStats = getQueueStats(m_countersTable, sai_serialize_object_id(m_queue));
-    // initCounters() is called when the event channel receives
-    // a storm signal. This can happen when there is a true new storm or
-    // when there is an existing storm ongoing before warm-reboot. In the latter case,
-    // we treat the storm as an old storm. In particular,
-    // we do not increment the detectCount so as to clamp the
-    // gap between detectCount and restoreCount by 1 at maximum
-    if (!(wdQueueStats.detectCount > wdQueueStats.restoreCount))
-    {
-        wdQueueStats.detectCount++;
-
-        wdQueueStats.txPktLast = 0;
-        wdQueueStats.txDropPktLast = 0;
-        wdQueueStats.rxPktLast = 0;
-        wdQueueStats.rxDropPktLast = 0;
-    }
-    wdQueueStats.operational = false;
-
-    updateWdCounters(sai_serialize_object_id(m_queue), wdQueueStats);
+    PfcWdBaseOrch::beginStormCounters(m_countersTable,
+                                      sai_serialize_object_id(m_queue),
+                                      m_hwStats,
+                                      m_hwStats);
 }
 
 void PfcWdActionHandler::commitCounters(bool periodic /* = false */)
@@ -88,95 +57,11 @@ void PfcWdActionHandler::commitCounters(bool periodic /* = false */)
         return;
     }
 
-    auto finalStats = getQueueStats(m_countersTable, sai_serialize_object_id(m_queue));
-
-    if (!periodic)
-    {
-        finalStats.restoreCount++;
-    }
-    finalStats.operational = !periodic;
-
-    finalStats.txPktLast += hwStats.txPkt - m_hwStats.txPkt;
-    finalStats.txDropPktLast += hwStats.txDropPkt - m_hwStats.txDropPkt;
-    finalStats.rxPktLast += hwStats.rxPkt - m_hwStats.rxPkt;
-    finalStats.rxDropPktLast += hwStats.rxDropPkt - m_hwStats.rxDropPkt;
-
-    finalStats.txPkt += hwStats.txPkt - m_hwStats.txPkt;
-    finalStats.txDropPkt += hwStats.txDropPkt - m_hwStats.txDropPkt;
-    finalStats.rxPkt += hwStats.rxPkt - m_hwStats.rxPkt;
-    finalStats.rxDropPkt += hwStats.rxDropPkt - m_hwStats.rxDropPkt;
-
-    m_hwStats = hwStats;
-
-    updateWdCounters(sai_serialize_object_id(m_queue), finalStats);
-}
-
-PfcWdActionHandler::PfcWdQueueStats PfcWdActionHandler::getQueueStats(shared_ptr<Table> countersTable, const string &queueIdStr)
-{
-    SWSS_LOG_ENTER();
-
-    PfcWdQueueStats stats;
-    memset(&stats, 0, sizeof(PfcWdQueueStats));
-    stats.operational = true;
-    vector<FieldValueTuple> fieldValues;
-
-    if (!countersTable->get(queueIdStr, fieldValues))
-    {
-        return stats;
-    }
-
-    for (const auto& fv : fieldValues)
-    {
-        const auto field = fvField(fv);
-        const auto value = fvValue(fv);
-
-        if (field == PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED)
-        {
-            stats.detectCount = stoul(value);
-        }
-        else if (field == PFC_WD_QUEUE_STATS_DEADLOCK_RESTORED)
-        {
-            stats.restoreCount = stoul(value);
-        }
-        else if (field == PFC_WD_QUEUE_STATUS)
-        {
-            stats.operational = value == PFC_WD_QUEUE_STATUS_OPERATIONAL ? true : false;
-        }
-        else if (field == PFC_WD_QUEUE_STATS_TX_PACKETS)
-        {
-            stats.txPkt = stoul(value);
-        }
-        else if (field == PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS)
-        {
-            stats.txDropPkt = stoul(value);
-        }
-        else if (field == PFC_WD_QUEUE_STATS_RX_PACKETS)
-        {
-            stats.rxPkt = stoul(value);
-        }
-        else if (field == PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS)
-        {
-            stats.rxDropPkt = stoul(value);
-        }
-        else if (field == PFC_WD_QUEUE_STATS_TX_PACKETS_LAST)
-        {
-            stats.txPktLast = stoul(value);
-        }
-        else if (field == PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS_LAST)
-        {
-            stats.txDropPktLast = stoul(value);
-        }
-        else if (field == PFC_WD_QUEUE_STATS_RX_PACKETS_LAST)
-        {
-            stats.rxPktLast = stoul(value);
-        }
-        else if (field == PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS_LAST)
-        {
-            stats.rxDropPktLast = stoul(value);
-        }
-    }
-
-    return stats;
+    PfcWdBaseOrch::accumulateStormCounters(m_countersTable,
+                                           sai_serialize_object_id(m_queue),
+                                           hwStats,
+                                           m_hwStats,
+                                           periodic);
 }
 
 void PfcWdActionHandler::initWdCounters(shared_ptr<Table> countersTable, const string &queueIdStr)
@@ -185,7 +70,7 @@ void PfcWdActionHandler::initWdCounters(shared_ptr<Table> countersTable, const s
 
     vector<FieldValueTuple> resultFvValues;
 
-    auto stats = getQueueStats(countersTable, queueIdStr);
+    auto stats = PfcWdBaseOrch::getQueueStats(countersTable, queueIdStr);
 
     resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED, to_string(stats.detectCount));
     resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_DEADLOCK_RESTORED, to_string(stats.restoreCount));
@@ -194,78 +79,9 @@ void PfcWdActionHandler::initWdCounters(shared_ptr<Table> countersTable, const s
     countersTable->set(queueIdStr, resultFvValues);
 }
 
-void PfcWdActionHandler::updateWdCounters(const string& queueIdStr, const PfcWdQueueStats& stats)
-{
-    SWSS_LOG_ENTER();
-
-    vector<FieldValueTuple> resultFvValues;
-
-    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED, to_string(stats.detectCount));
-    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_DEADLOCK_RESTORED, to_string(stats.restoreCount));
-
-    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_TX_PACKETS, to_string(stats.txPkt));
-    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS, to_string(stats.txDropPkt));
-    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_RX_PACKETS, to_string(stats.rxPkt));
-    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS, to_string(stats.rxDropPkt));
-
-    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_TX_PACKETS_LAST, to_string(stats.txPktLast));
-    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS_LAST, to_string(stats.txDropPktLast));
-    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_RX_PACKETS_LAST, to_string(stats.rxPktLast));
-    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS_LAST, to_string(stats.rxDropPktLast));
-
-    resultFvValues.emplace_back(PFC_WD_QUEUE_STATUS, stats.operational ?
-                                                     PFC_WD_QUEUE_STATUS_OPERATIONAL :
-                                                     PFC_WD_QUEUE_STATUS_STORMED);
-
-    m_countersTable->set(queueIdStr, resultFvValues);
-}
-
-PfcWdSaiDlrInitHandler::PfcWdSaiDlrInitHandler(sai_object_id_t port, sai_object_id_t queue,
-                                               uint8_t queueId, shared_ptr<Table> countersTable):
-    PfcWdZeroBufferHandler(port, queue, queueId, countersTable)
-{
-    SWSS_LOG_ENTER();
-
-    sai_attribute_t attr;
-    attr.id = SAI_QUEUE_ATTR_PFC_DLR_INIT;
-    attr.value.booldata = true;
-
-    // Set DLR init to true to start PFC deadlock recovery
-    sai_status_t status = sai_queue_api->set_queue_attribute(queue, &attr);
-    if (status != SAI_STATUS_SUCCESS)
-    {
-        SWSS_LOG_ERROR("Failed to set PFC DLR INIT on port 0x%" PRIx64 " queue 0x%" PRIx64
-                       " queueId %d : %d",
-                       port, queue, queueId, status);
-        return;
-    }
-}
-
-PfcWdSaiDlrInitHandler::~PfcWdSaiDlrInitHandler(void)
-{
-    SWSS_LOG_ENTER();
-
-    sai_object_id_t port = getPort();
-    sai_object_id_t queue = getQueue();
-    uint8_t queueId = getQueueId();
-
-    sai_attribute_t attr;
-    attr.id = SAI_QUEUE_ATTR_PFC_DLR_INIT;
-    attr.value.booldata = false;
-
-    // Set DLR init to false to stop PFC deadlock recovery
-    sai_status_t status = sai_queue_api->set_queue_attribute(getQueue(), &attr);
-    if (status != SAI_STATUS_SUCCESS)
-    {
-        SWSS_LOG_ERROR("Failed to clear PFC DLR INIT on port 0x%" PRIx64 " queue 0x%" PRIx64
-                       " queueId %d : %d", port, queue, queueId, status);
-        return;
-    }
-}
-
 PfcWdDlrHandler::PfcWdDlrHandler(sai_object_id_t port, sai_object_id_t queue,
                                                uint8_t queueId, shared_ptr<Table> countersTable):
-    PfcWdLossyHandler(port, queue, queueId, countersTable)
+    PfcWdActionHandler(port, queue, queueId, countersTable)
 {
     SWSS_LOG_ENTER();
 
@@ -324,9 +140,26 @@ PfcWdAclHandler::PfcWdAclHandler(sai_object_id_t port, sai_object_id_t queue,
     if (found == m_aclTables.end())
     {
         // First time of handling PFC for this queue, create ACL table, and bind
-        createPfcAclTable(port, m_strIngressTable, true);
-        shared_ptr<AclRulePacket> newRule = make_shared<AclRulePacket>(gAclOrch, m_strRule, m_strIngressTable);
-        createPfcAclRule(newRule, queueId, m_strIngressTable, port);
+        if (createPfcAclTable(port, m_strIngressTable, true))
+        {
+            shared_ptr<AclRulePacket> newRule = make_shared<AclRulePacket>(gAclOrch, m_strRule, m_strIngressTable);
+            if (!createPfcAclRule(newRule, queueId, m_strIngressTable, port))
+            {
+                SWSS_LOG_ERROR("Failed to create ingress PFCWD drop rule %s, last SAI status %s",
+                               m_strRule.c_str(), sai_serialize_status(newRule->getLastSaiStatus()).c_str());
+                // The ingress DROP table is shared and persistent; intentionally keep
+                // the just-created empty table so the next queue can reuse it.
+                m_rolledBack = true;
+                return;
+            }
+        }
+        else
+        {
+            SWSS_LOG_ERROR("Failed to create ingress PFCWD ACL table %s; PFCWD drop action is not installed",
+                           m_strIngressTable.c_str());
+            m_rolledBack = true;
+            return;
+        }
     }
     else
     {
@@ -334,9 +167,15 @@ PfcWdAclHandler::PfcWdAclHandler(sai_object_id_t port, sai_object_id_t queue,
         if (rule == nullptr)
         {
             shared_ptr<AclRulePacket> newRule = make_shared<AclRulePacket>(gAclOrch, m_strRule, m_strIngressTable);
-            createPfcAclRule(newRule, queueId, m_strIngressTable, port);
-        } 
-        else 
+            if (!createPfcAclRule(newRule, queueId, m_strIngressTable, port))
+            {
+                SWSS_LOG_ERROR("Failed to create ingress PFCWD drop rule %s, last SAI status %s",
+                               m_strRule.c_str(), sai_serialize_status(newRule->getLastSaiStatus()).c_str());
+                m_rolledBack = true;
+                return;
+            }
+        }
+        else
         {
             gAclOrch->updateAclRule(m_strIngressTable, m_strRule, MATCH_IN_PORTS, &port, RULE_OPER_ADD);
         }
@@ -365,9 +204,28 @@ PfcWdAclHandler::PfcWdAclHandler(sai_object_id_t port, sai_object_id_t queue,
         if (found == m_aclTables.end())
         {
             // First time of handling PFC, create ACL table and also ACL rule.
-            createPfcAclTable(port, m_strEgressTable, false);
-            shared_ptr<AclRulePacket> newRule = make_shared<AclRulePacket>(gAclOrch, m_strEgressRule, m_strEgressTable);
-            createPfcAclRule(newRule, queueId, m_strEgressTable, port);
+            if (createPfcAclTable(port, m_strEgressTable, false))
+            {
+                shared_ptr<AclRulePacket> newRule = make_shared<AclRulePacket>(gAclOrch, m_strEgressRule, m_strEgressTable);
+                if (!createPfcAclRule(newRule, queueId, m_strEgressTable, port))
+                {
+                    SWSS_LOG_ERROR("Failed to create egress PFCWD drop rule %s, last SAI status %s",
+                                   m_strEgressRule.c_str(), sai_serialize_status(newRule->getLastSaiStatus()).c_str());
+                    // Roll back the egress table created just above (no rule could be
+                    // installed in it) along with the ingress drop rule.
+                    gAclOrch->removeAclTable(m_strEgressTable);
+                    m_aclTables.erase(m_strEgressTable);
+                    removeIngressBinding(port);
+                    m_rolledBack = true;
+                }
+            }
+            else
+            {
+                SWSS_LOG_ERROR("Failed to create egress PFCWD ACL table %s; rolling back ingress PFCWD drop rule %s",
+                               m_strEgressTable.c_str(), m_strRule.c_str());
+                removeIngressBinding(port);
+                m_rolledBack = true;
+            }
         }
         else
         {
@@ -376,7 +234,14 @@ PfcWdAclHandler::PfcWdAclHandler(sai_object_id_t port, sai_object_id_t queue,
             if (rule == nullptr)
             {
                 shared_ptr<AclRulePacket> newRule = make_shared<AclRulePacket>(gAclOrch, m_strEgressRule, m_strEgressTable);
-                createPfcAclRule(newRule, queueId, m_strEgressTable, port);
+                if (!createPfcAclRule(newRule, queueId, m_strEgressTable, port))
+                {
+                    // The egress table is shared with other queues/ports - leave it in place.
+                    SWSS_LOG_ERROR("Failed to create egress PFCWD drop rule %s, last SAI status %s",
+                                   m_strEgressRule.c_str(), sai_serialize_status(newRule->getLastSaiStatus()).c_str());
+                    removeIngressBinding(port);
+                    m_rolledBack = true;
+                }
             }
         }
     }
@@ -387,9 +252,28 @@ PfcWdAclHandler::PfcWdAclHandler(sai_object_id_t port, sai_object_id_t queue,
         if (found == m_aclTables.end())
         {
             // First time of handling PFC for this queue, create ACL table, and bind
-            createPfcAclTable(port, m_strEgressTable, false);
-            shared_ptr<AclRulePacket> newRule = make_shared<AclRulePacket>(gAclOrch, m_strRule, m_strEgressTable);
-            createPfcAclRule(newRule, queueId, m_strEgressTable, port);
+            if (createPfcAclTable(port, m_strEgressTable, false))
+            {
+                shared_ptr<AclRulePacket> newRule = make_shared<AclRulePacket>(gAclOrch, m_strRule, m_strEgressTable);
+                if (!createPfcAclRule(newRule, queueId, m_strEgressTable, port))
+                {
+                    SWSS_LOG_ERROR("Failed to create egress PFCWD drop rule %s, last SAI status %s",
+                                   m_strRule.c_str(), sai_serialize_status(newRule->getLastSaiStatus()).c_str());
+                    // Roll back the egress table created just above (no rule could be
+                    // installed in it) along with the ingress drop rule.
+                    gAclOrch->removeAclTable(m_strEgressTable);
+                    m_aclTables.erase(m_strEgressTable);
+                    removeIngressBinding(port);
+                    m_rolledBack = true;
+                }
+            }
+            else
+            {
+                SWSS_LOG_ERROR("Failed to create egress PFCWD ACL table %s; rolling back ingress PFCWD drop rule %s",
+                               m_strEgressTable.c_str(), m_strRule.c_str());
+                removeIngressBinding(port);
+                m_rolledBack = true;
+            }
         }
         else
         {
@@ -399,41 +283,60 @@ PfcWdAclHandler::PfcWdAclHandler(sai_object_id_t port, sai_object_id_t queue,
     }
 }
 
-PfcWdAclHandler::~PfcWdAclHandler(void)
+void PfcWdAclHandler::removeIngressBinding(sai_object_id_t port)
 {
     SWSS_LOG_ENTER();
 
+    // The rule may be absent if creation was skipped (egress PMF full) - clean up
+    // gracefully; this must not throw when called from the destructor.
     AclRule* rule = gAclOrch->getAclRule(m_strIngressTable, m_strRule);
     if (rule == nullptr)
     {
-        SWSS_LOG_THROW("ACL Rule does not exist for rule %s", m_strRule.c_str());
+        SWSS_LOG_NOTICE("ACL Rule %s does not exist for table %s", m_strRule.c_str(), m_strIngressTable.c_str());
+        return;
     }
 
     vector<sai_object_id_t> port_set = rule->getInPorts();
-    sai_object_id_t port = getPort();
-
     if ((port_set.size() == 1) && (port_set[0] == port))
     {
         gAclOrch->removeAclRule(m_strIngressTable, m_strRule);
     }
-    else 
+    else
     {
         gAclOrch->updateAclRule(m_strIngressTable, m_strRule, MATCH_IN_PORTS, &port, RULE_OPER_DELETE);
-    } 
+    }
+}
+
+PfcWdAclHandler::~PfcWdAclHandler(void)
+{
+    SWSS_LOG_ENTER();
+
+    sai_object_id_t port = getPort();
+
+    if (!m_rolledBack)
+    {
+        removeIngressBinding(port);
+    }
 
     if (shared_egress_acl_table)
     {
-        rule = gAclOrch->getAclRule(m_strEgressTable, m_strEgressRule);
+        AclRule* rule = gAclOrch->getAclRule(m_strEgressTable, m_strEgressRule);
         if (rule == nullptr)
         {
-            SWSS_LOG_THROW("Egress ACL Rule does not exist for rule %s", m_strEgressRule.c_str());
+            SWSS_LOG_NOTICE("Egress ACL Rule %s does not exist for table %s", m_strEgressRule.c_str(), m_strEgressTable.c_str());
         }
-        gAclOrch->removeAclRule(m_strEgressTable, m_strEgressRule);
+        else
+        {
+            gAclOrch->removeAclRule(m_strEgressTable, m_strEgressRule);
+        }
     }
     else
     {
         auto found = m_aclTables.find(m_strEgressTable);
-        found->second.unbind(port);
+        if (found != m_aclTables.end())
+        {
+            found->second.unbind(port);
+        }
     }
 }
 
@@ -448,7 +351,7 @@ void PfcWdAclHandler::clear()
     }
 }
 
-void PfcWdAclHandler::createPfcAclTable(sai_object_id_t port, string strTable, bool ingress)
+bool PfcWdAclHandler::createPfcAclTable(sai_object_id_t port, string strTable, bool ingress)
 {
     SWSS_LOG_ENTER();
 
@@ -466,7 +369,7 @@ void PfcWdAclHandler::createPfcAclTable(sai_object_id_t port, string strTable, b
         // DROP ACL table is already created
         SWSS_LOG_NOTICE("ACL table %s exists, reuse the same", strTable.c_str());
         aclTable = *(gAclOrch->getTableByOid(table_oid));
-        return;
+        return true;
     }
 
     // Link port only for ingress ACL table or unshared egress ACL table.
@@ -489,11 +392,20 @@ void PfcWdAclHandler::createPfcAclTable(sai_object_id_t port, string strTable, b
         aclTable.validateAddType(*pfcwdType);
         aclTable.stage = ACL_STAGE_EGRESS;
     }
-    
-    gAclOrch->addAclTable(aclTable);
+
+    if (!gAclOrch->addAclTable(aclTable))
+    {
+        // ACL table create failed (e.g. egress PMF full). Drop the half-built
+        // entry so the caller skips rule creation instead of throwing later.
+        SWSS_LOG_ERROR("Failed to create PFCWD ACL table %s", strTable.c_str());
+        m_aclTables.erase(strTable);
+        return false;
+    }
+
+    return true;
 }
 
-void PfcWdAclHandler::createPfcAclRule(shared_ptr<AclRulePacket> rule, uint8_t queueId, string strTable, sai_object_id_t portOid)
+bool PfcWdAclHandler::createPfcAclRule(shared_ptr<AclRulePacket> rule, uint8_t queueId, string strTable, sai_object_id_t portOid)
 {
     SWSS_LOG_ENTER();
 
@@ -522,9 +434,9 @@ void PfcWdAclHandler::createPfcAclRule(shared_ptr<AclRulePacket> rule, uint8_t q
         if (!gPortsOrch->getPort(portOid, p))
         {
             SWSS_LOG_ERROR("Failed to get port structure from port oid 0x%" PRIx64, portOid);
-            return;
+            return false;
         }
-    
+
         attr_value = p.m_alias;
         rule->validateAddMatch(attr_name, attr_value);
     }
@@ -533,7 +445,7 @@ void PfcWdAclHandler::createPfcAclRule(shared_ptr<AclRulePacket> rule, uint8_t q
     attr_value = PACKET_ACTION_DROP;
     rule->validateAddAction(attr_name, attr_value);
 
-    gAclOrch->addAclRule(rule, strTable);
+    return gAclOrch->addAclRule(rule, strTable);
 }
 
 std::map<std::string, AclTable> PfcWdAclHandler::m_aclTables;
@@ -543,14 +455,6 @@ PfcWdLossyHandler::PfcWdLossyHandler(sai_object_id_t port, sai_object_id_t queue
     PfcWdActionHandler(port, queue, queueId, countersTable)
 {
     SWSS_LOG_ENTER();
-
-    string platform = getenv("platform") ? getenv("platform") : "";
-    if (platform == CISCO_8000_PLATFORM_SUBSTRING || ((platform == BRCM_PLATFORM_SUBSTRING) && (gSwitchOrch->checkPfcDlrInitEnable())))
-    {
-        SWSS_LOG_DEBUG("Skipping in constructor PfcWdLossyHandler for platform %s on port 0x%" PRIx64,
-                       platform.c_str(), port);
-        return;
-    }
 
     uint8_t pfcMask = 0;
 
@@ -571,14 +475,6 @@ PfcWdLossyHandler::~PfcWdLossyHandler(void)
 {
     SWSS_LOG_ENTER();
 
-    string platform = getenv("platform") ? getenv("platform") : "";
-    if (platform == CISCO_8000_PLATFORM_SUBSTRING || ((platform == BRCM_PLATFORM_SUBSTRING) && (gSwitchOrch->checkPfcDlrInitEnable())))
-    {
-        SWSS_LOG_DEBUG("Skipping in destructor PfcWdLossyHandler for platform %s on port 0x%" PRIx64,
-                       platform.c_str(), getPort());
-        return;
-    }
-
     uint8_t pfcMask = 0;
 
     if (!gPortsOrch->getPortPfc(getPort(), &pfcMask))
@@ -594,36 +490,20 @@ PfcWdLossyHandler::~PfcWdLossyHandler(void)
     }
 }
 
-bool PfcWdLossyHandler::getHwCounters(PfcWdHwStats& counters)
+bool PfcWdActionHandler::getHwCounters(PfcWdHwStats& counters)
 {
     SWSS_LOG_ENTER();
 
-    static const vector<sai_stat_id_t> queueStatIds =
+    if (!PfcWdBaseOrch::readQueueSaiStats(getQueue(), counters))
     {
-        SAI_QUEUE_STAT_PACKETS,
-        SAI_QUEUE_STAT_DROPPED_PACKETS,
-    };
+        return false;
+    }
 
     static const vector<sai_stat_id_t> pgStatIds =
     {
         SAI_INGRESS_PRIORITY_GROUP_STAT_PACKETS,
         SAI_INGRESS_PRIORITY_GROUP_STAT_DROPPED_PACKETS,
     };
-
-    vector<uint64_t> queueStats;
-    queueStats.resize(queueStatIds.size());
-
-    sai_status_t status = sai_queue_api->get_queue_stats(
-            getQueue(),
-            static_cast<uint32_t>(queueStatIds.size()),
-            queueStatIds.data(),
-            queueStats.data());
-
-    if (status != SAI_STATUS_SUCCESS)
-    {
-        SWSS_LOG_ERROR("Failed to fetch queue 0x%" PRIx64 " stats: %d", getQueue(), status);
-        return false;
-    }
 
     // PG counters not yet supported in Mellanox platform
     Port portInstance;
@@ -637,7 +517,7 @@ bool PfcWdLossyHandler::getHwCounters(PfcWdHwStats& counters)
     vector<uint64_t> pgStats;
     pgStats.resize(pgStatIds.size());
 
-    status = sai_buffer_api->get_ingress_priority_group_stats(
+    sai_status_t status = sai_buffer_api->get_ingress_priority_group_stats(
             pg,
             static_cast<uint32_t>(pgStatIds.size()),
             pgStatIds.data(),
@@ -649,8 +529,6 @@ bool PfcWdLossyHandler::getHwCounters(PfcWdHwStats& counters)
         return false;
     }
 
-    counters.txPkt = queueStats[0];
-    counters.txDropPkt = queueStats[1];
     counters.rxPkt = pgStats[0];
     counters.rxDropPkt = pgStats[1];
 

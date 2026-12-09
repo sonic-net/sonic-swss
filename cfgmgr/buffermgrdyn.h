@@ -5,6 +5,7 @@
 #include "producerstatetable.h"
 #include "orch.h"
 
+#include <functional>
 #include <map>
 #include <set>
 #include <string>
@@ -107,6 +108,7 @@ typedef struct {
     port_state_t state;
     std::string speed;
     std::string cable_length;
+    bool cable_length_refresh_pending = false;
     std::string mtu;
     std::string gearbox_model;
 
@@ -212,7 +214,9 @@ private:
 
     // BUFFER_PROFILE table and caches
     ProducerStateTable m_applBufferProfileTable;
+    Table m_applStateBufferProfileTable;
     Table m_stateBufferProfileTable;
+    bool m_bufferProfileApplDbWritten;
     // m_bufferProfileLookup - the cache for the following set:
     // 1. CFG_BUFFER_PROFILE
     // 2. Dynamically calculated headroom info stored in APPL_BUFFER_PROFILE
@@ -265,6 +269,15 @@ private:
 
     std::string m_overSubscribeRatio;
 
+    // Profiles waiting for SAI sync in refreshSharedHeadroomPool
+    std::vector<std::string> m_shpProfilesToCheck;
+
+    // Ratio-driven SHP disable is waiting for expanded profiles to reach SAI.
+    bool m_shpDisablePendingByRatio;
+
+    // Seconds between SAI sync polls in waitWithRetry. 0 means no sleep (UT only).
+    unsigned int m_saiSyncPollIntervalSec;
+
     // Initializers
     void initTableHandlerMap();
     void parseGearboxInfo(std::shared_ptr<std::vector<KeyOpFieldsValuesTuple>> gearboxInfo);
@@ -281,7 +294,7 @@ private:
         return !value.empty() && value != "0";
     }
     std::string getMaxSpeedFromList(std::string speedList);
-    std::string &fetchZeroProfileFromNormalProfile(const std::string &profile);
+    std::string fetchZeroProfileFromNormalProfile(const std::string &profile, bool *poolConfigured = nullptr);
 
     // APPL_DB table operations
     void updateBufferPoolToDb(const std::string &name, const buffer_pool_t &pool);
@@ -298,13 +311,18 @@ private:
     void releaseProfile(const std::string &profile_name);
     bool isHeadroomResourceValid(const std::string &port, const buffer_profile_t &profile, const std::string &new_pg);
     bool isSharedHeadroomPoolEnabledInSai();
-    void refreshSharedHeadroomPool(bool enable_state_updated_by_ratio, bool enable_state_updated_by_size);
+    bool isLosslessProfileSyncedInSai(const std::string &profileName);
+    task_process_status waitWithRetry(const std::function<bool()> &checker, const std::string &description);
+    task_process_status waitSharedHeadroomPoolEnabledInSai();
+    task_process_status checkPendingProfilesSyncStatus();
+    task_process_status waitPendingProfilesSyncStatus();
+    task_process_status refreshSharedHeadroomPool(bool enable_state_updated_by_ratio, bool enable_state_updated_by_size);
     task_process_status checkBufferProfileDirection(const std::string &profiles, buffer_direction_t dir);
     std::string constructZeroProfileListFromNormalProfileList(const std::string &normalProfileList, const std::string &port);
     void removeSupportedButNotConfiguredItemsOnPort(port_info_t &portInfo, const std::string &port);
     void applyNormalBufferObjectsOnPort(const std::string &port);
     void handlePendingBufferObjects();
-    void handleSetSingleBufferObjectOnAdminDownPort(buffer_direction_t direction, const std::string &port, const std::string &key, const std::string &profile);
+    task_process_status handleSetSingleBufferObjectOnAdminDownPort(buffer_direction_t direction, const std::string &port, const std::string &key, const std::string &profile);
     void handleDelSingleBufferObjectOnAdminDownPort(buffer_direction_t direction, const std::string &port, const std::string &key, port_info_t &portInfo);
     bool isReadyToReclaimBufferOnPort(const std::string &port);
     void cleanUpItemsForReclaimingBuffer(const std::string &port);

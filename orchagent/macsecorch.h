@@ -40,6 +40,8 @@ public:
 
 private:
     void doTask(Consumer &consumer);
+    void doTask(NotificationConsumer &consumer);
+    void handleNotification(NotificationConsumer &consumer, KeyOpFieldsValuesTuple& entry);
 
 public:
     using TaskArgs = std::vector<FieldValueTuple>;
@@ -56,6 +58,11 @@ private:
     task_process_status taskDeleteEgressSA(const std::string & port_sci_an, const TaskArgs & sa_attr);
     task_process_status taskUpdateIngressSA(const std::string & port_sci_an, const TaskArgs & sa_attr);
     task_process_status taskDeleteIngressSA(const std::string & port_sci_an, const TaskArgs & sa_attr);
+
+    DBConnector * m_state_db;
+    shared_ptr<DBConnector> m_notificationsDb;
+    NotificationConsumer* m_postCompletionNotificationConsumer;
+    bool m_enable_post = false;
 
     PortsOrch * m_port_orch;
 
@@ -107,6 +114,8 @@ private:
         sai_macsec_cipher_suite_t           m_cipher_suite;
         bool                                m_enable_encrypt;
         bool                                m_sci_in_sectag;
+        bool                                m_enable_replay_protect;
+        uint32_t                            m_replay_window;
         bool                                m_enable;
         uint32_t                            m_original_ipg;
     };
@@ -117,6 +126,8 @@ private:
         map<std::string, std::shared_ptr<MACsecPort> >  m_macsec_ports;
         bool                                            m_sci_in_ingress_macsec_acl;
         sai_uint8_t                                     m_max_sa_per_sc;
+        bool                                            m_egress_post_passed;
+        bool                                            m_ingress_post_passed;
     };
     map<sai_object_id_t, MACsecObject>              m_macsec_objs;
     map<std::string, std::shared_ptr<MACsecPort> >  m_macsec_ports;
@@ -183,7 +194,9 @@ private:
         sai_uint64_t sci,
         bool encryption_enable,
         bool send_sci,
-        sai_macsec_cipher_suite_t cipher_suite);
+        sai_macsec_cipher_suite_t cipher_suite,
+        bool enable_replay_protect,
+        uint32_t replay_window);
     task_process_status deleteMACsecSC(
         const std::string &port_sci,
         sai_macsec_direction_t direction);

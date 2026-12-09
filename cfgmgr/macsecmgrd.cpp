@@ -17,6 +17,7 @@
 #include <select.h>
 
 #include "macsecmgr.h"
+#include "macsecpost.h"
 
 using namespace std;
 using namespace swss;
@@ -59,6 +60,7 @@ int main(int argc, char **argv)
         }
 
         swss::DBConnector cfgDb("CONFIG_DB", 0);
+        swss::DBConnector appDb("APPL_DB", 0);
         swss::DBConnector stateDb("STATE_DB", 0);
 
         std::vector<std::string> cfg_macsec_tables = {
@@ -66,7 +68,7 @@ int main(int argc, char **argv)
             CFG_PORT_TABLE_NAME,
         };
 
-        MACsecMgr macsecmgr(&cfgDb, &stateDb, cfg_macsec_tables);
+        MACsecMgr macsecmgr(&cfgDb, &appDb, &stateDb, cfg_macsec_tables);
 
         std::vector<Orch *> cfgOrchList = {&macsecmgr};
 
@@ -76,9 +78,28 @@ int main(int argc, char **argv)
             s.addSelectables(o->getSelectables());
         }
 
+        bool isPostStateReady = false;
+
         SWSS_LOG_NOTICE("starting main loop");
         while (!received_sigterm)
         {
+            /* Don't process any config until POST state is ready */
+            if (!isPostStateReady)
+            {
+                std::string state = getMacsecPostState(&stateDb);
+                if (state == "pass" || state == "disabled")
+                {
+                    SWSS_LOG_NOTICE("FIPS MACSec POST ready: state %s", state.c_str());
+                    isPostStateReady = true;
+                }
+                else
+                {
+                    /* Yield before retry */
+                    sleep(1);
+                    continue;
+                }
+            }
+
             Selectable *sel;
             int ret;
 

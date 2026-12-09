@@ -16,6 +16,7 @@
 #include "table.h"
 
 #include <map>
+#include <set>
 #include <inttypes.h>
 
 #define MIRROR_RX_DIRECTION      "RX"
@@ -40,6 +41,7 @@ struct MirrorEntry
     string policer;
     string dst_port;
     string src_port;
+    bool sourceConfigured = false;
     string direction;
     string type;
 
@@ -54,20 +56,41 @@ struct MirrorEntry
         NeighborEntry neighbor;
         MacAddress mac;
         Port port;
-        sai_object_id_t portId;
+        sai_object_id_t portId = SAI_NULL_OBJECT_ID;
     } neighborInfo;
+
+    struct Destination
+    {
+        int vlan = 0;
+        MacAddress mac;
+        sai_object_id_t portId = SAI_NULL_OBJECT_ID;
+    } programmedDestination;
+    Destination resolvedDestination() const
+    {
+        return {neighborInfo.port.m_type == Port::VLAN ? neighborInfo.port.m_vlan_info.vlan_id : 0,
+                neighborInfo.mac, neighborInfo.portId};
+    }
+
+    sai_object_id_t waitingFdbVlan = SAI_NULL_OBJECT_ID;
+    MacAddress waitingFdbMac;
 
     sai_object_id_t sessionId;
 
     int64_t refCount;
 
     MirrorEntry(const string& platform);
+    bool isSampleExport() const { return type == MIRROR_SESSION_ERSPAN && !sourceConfigured && src_port.empty(); }
+    bool isActiveSampleExport() const
+    {
+        return status && sessionId != SAI_NULL_OBJECT_ID && isSampleExport();
+    }
 };
 
 struct MirrorSessionUpdate
 {
     string name;
     bool active;
+    bool recoveredInPlace = false;
 };
 
 /* MirrorTable: mirror session name, mirror session data */
@@ -77,9 +100,10 @@ class MirrorOrch : public Orch, public Observer, public Subject
 {
 public:
     MirrorOrch(TableConnector appDbConnector, TableConnector confDbConnector,
-               PortsOrch *portOrch, RouteOrch *routeOrch, NeighOrch *neighOrch, FdbOrch *fdbOrch, PolicerOrch *policerOrch);
+               PortsOrch *portOrch, RouteOrch *routeOrch, NeighOrch *neighOrch, FdbOrch *fdbOrch, PolicerOrch *policerOrch, SwitchOrch *switchOrch);
 
     bool bake() override;
+    void onWarmBootEnd() override;
     void update(SubjectType, void *);
     bool sessionExists(const string&);
     bool getSessionStatus(const string&, bool&);
@@ -87,7 +111,10 @@ public:
     bool increaseRefCount(const string&);
     bool decreaseRefCount(const string&);
 
-    using Orch::doTask;  // Allow access to the basic doTask
+    bool claimSflowMode();
+
+    using Orch::doTask;
+    void doTask() override;
 
 private:
     PortsOrch *m_portsOrch;
@@ -95,8 +122,10 @@ private:
     NeighOrch *m_neighOrch;
     FdbOrch *m_fdbOrch;
     PolicerOrch *m_policerOrch;
+    SwitchOrch *m_switchOrch;
     // Maximum number of traffic classes starting at 0, thus queue can be 0 - m_maxNumTC-1
     uint8_t m_maxNumTC;
+    bool m_isWarmRestoreStage = false;
 
     Table m_mirrorTable;
 
@@ -134,9 +163,56 @@ private:
     bool checkPortExistsInSrcPortList(const string& port, const string& srcPortList);
     bool validateSrcPortList(const string& srcPort);
     bool validateDstPort(const string& dstPort);
-    bool setUnsetPortMirror(Port port, bool ingress, bool set,
-                                    sai_object_id_t sessionId);
+    bool setUnsetPortMirror(Port port, bool ingress, bool set, sai_object_id_t sessionId);
     bool configurePortMirrorSession(const string&, MirrorEntry&, bool enable);
+
+    struct SampleAttachment
+    {
+        string alias;
+        bool sampleSet = false;
+        bool mirrorSet = false;
+    };
+    struct SampleBinding
+    {
+        string port;
+        string session;
+        bool ingress = true;
+        bool enabled = false;
+        bool deleting = false;
+        bool cleanupPending = false;
+        bool programmingRejected = false;
+        bool unsupportedLogged = false;
+        uint32_t rate = 0;
+        uint32_t truncate = 0;
+        sai_object_id_t samplepacketId = SAI_NULL_OBJECT_ID;
+        map<sai_object_id_t, SampleAttachment> attachments;
+    };
+    Table m_sampleConfigTable;
+    swss::DBConnector& m_configDb;
+    enum class SamplingMode { NONE, SFLOW, SAMPLED_MIRROR, CONFLICT };
+    SamplingMode m_samplingMode = SamplingMode::NONE;
+    SamplingMode configuredSamplingMode() const;
+    bool claimSamplingMode(SamplingMode requested);
+    bool hasSampleBindingForSession(const string& name);
+    bool hasConfiguredSampleBinding(const string& name);
+    map<string, SampleBinding> m_sampleBindings;
+    std::set<string> m_sampleRetries;
+    enum class ExportDeactivation { DETACH_BINDINGS, REMOVE_SESSION };
+    map<string, ExportDeactivation> m_pendingExportDeactivations;
+    bool isRemovingExport(const string& name) const;
+    map<std::pair<sai_object_id_t, bool>, string> m_sampleOwners;
+    using SamplePorts = map<sai_object_id_t, string>;
+    SamplePorts resolveSamplePorts(const string& alias) const;
+    bool samplePortsAvailable(const string& key, const SampleBinding& binding, const SamplePorts& ports) const;
+    sai_status_t attachSamplePort(const string& key, SampleBinding& binding, sai_object_id_t oid, const string& alias,
+                                  sai_object_id_t sessionId);
+    bool reconcileSampleBinding(const string& key, SampleBinding& binding);
+    void syncSampleBinding(const string& key, SampleBinding& binding);
+    task_process_status setSampleBinding(const string&, const vector<FieldValueTuple>&);
+    sai_status_t createSamplePacket(const string&, SampleBinding&);
+    bool clearSampleAttachment(const string&, SampleBinding&, sai_object_id_t);
+    bool clearSampleBinding(const string&, SampleBinding&);
+    void syncSampleBindings();
 
     void doTask(Consumer& consumer);
 };

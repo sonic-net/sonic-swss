@@ -1,6 +1,8 @@
 #include <limits.h>
 #include <inttypes.h>
+#include <cstring>
 #include <unordered_map>
+#include <sys/time.h>
 #include "pfcwdorch.h"
 #include "sai_serialize.h"
 #include "portsorch.h"
@@ -10,22 +12,7 @@
 #include "notifier.h"
 #include "schema.h"
 #include "subscriberstatetable.h"
-
-#define PFC_WD_GLOBAL                   "GLOBAL"
-#define PFC_WD_ACTION                   "action"
-#define PFC_WD_DETECTION_TIME           "detection_time"
-#define PFC_WD_RESTORATION_TIME         "restoration_time"
-#define BIG_RED_SWITCH_FIELD            "BIG_RED_SWITCH"
-#define PFC_WD_IN_STORM                 "storm"
-
-#define PFC_WD_DETECTION_TIME_MAX       (5 * 1000)
-#define PFC_WD_DETECTION_TIME_MIN       100
-#define PFC_WD_RESTORATION_TIME_MAX     (60 * 1000)
-#define PFC_WD_RESTORATION_TIME_MIN     100
-#define PFC_WD_POLL_TIMEOUT             5000
-#define SAI_PORT_STAT_PFC_PREFIX        "SAI_PORT_STAT_PFC_"
-#define PFC_WD_TC_MAX 8
-#define COUNTER_CHECK_POLL_TIMEOUT_SEC  1
+#include "warm_restart.h"
 
 extern sai_object_id_t gSwitchId;
 extern sai_switch_api_t* sai_switch_api;
@@ -37,30 +24,138 @@ extern event_handle_t g_events_handle;
 extern SwitchOrch *gSwitchOrch;
 extern PortsOrch *gPortsOrch;
 
-template <typename DropHandler, typename ForwardHandler>
-PfcWdOrch<DropHandler, ForwardHandler>::PfcWdOrch(DBConnector *db, vector<string> &tableNames):
+static const map<string, sai_packet_action_t> packet_action_map = {
+    {"drop", SAI_PACKET_ACTION_DROP},
+    {"forward", SAI_PACKET_ACTION_FORWARD},
+    {"alert", SAI_PACKET_ACTION_FORWARD}
+};
+
+void PfcWdBaseOrch::clearPreviousRunState()
+{
+    SWSS_LOG_ENTER();
+
+    // Every row in these tables describes a previous run's watchdog: nothing is
+    // watched yet. A row this run never rewrites, for a port whose watchdog went
+    // away meanwhile (a config reload) or that the other watchdog watched, would
+    // go on reporting a watchdog that no longer exists. Each watchdog writes the
+    // rows of the ports it watches again as it starts on them.
+    for (const char *tableName : { PFC_WD_SW_STATE_TABLE, STATE_PFC_WD_HW_STATE_TABLE_NAME })
+    {
+        Table table(m_stateDb.get(), tableName);
+        vector<string> keys;
+        table.getKeys(keys);
+        for (const auto &key : keys)
+        {
+            table.del(key);
+        }
+    }
+}
+
+PfcWdBaseOrch::PfcWdBaseOrch(DBConnector *db, vector<string> &tableNames):
     Orch(db, tableNames),
     m_countersDb(new DBConnector("COUNTERS_DB", 0)),
     m_countersTable(new Table(m_countersDb.get(), COUNTERS_TABLE)),
+    m_stateDb(new DBConnector("STATE_DB", 0)),
+    m_stateTable(new Table(m_stateDb.get(), PFC_WD_STATE_TABLE)),
+    m_queueStateTable(new Table(m_stateDb.get(), PFC_WD_QUEUE_STATE_TABLE)),
+    m_stormHistoryTable(new Table(m_stateDb.get(), PFC_WD_STORM_HISTORY_TABLE)),
     m_platform(getenv("platform") ? getenv("platform") : "")
 {
     SWSS_LOG_ENTER();
+
+    // STATE_DB outlives orchagent, so the entry may still hold what the
+    // previous run wrote, such as HARDWARE after a restart into software mode.
+    // The derived constructor writes this run's recovery mechanism.
+    m_stateTable->del(PFC_WD_STATE_KEY);
+
+    clearPreviousRunState();
+
+    if (!WarmStart::isWarmStart())
+    {
+        closeStormsOnColdStart();
+    }
+
     if (m_platform == "")
     {
         SWSS_LOG_ERROR("Platform environment variable is not defined");
         return;
     }
+
 }
 
 
-template <typename DropHandler, typename ForwardHandler>
-PfcWdOrch<DropHandler, ForwardHandler>::~PfcWdOrch(void)
+PfcWdBaseOrch::~PfcWdBaseOrch(void)
 {
     SWSS_LOG_ENTER();
 }
 
-template <typename DropHandler, typename ForwardHandler>
-void PfcWdOrch<DropHandler, ForwardHandler>::doTask(Consumer& consumer)
+bool PfcWdBaseOrch::getTimerRange(PfcWdTimerRange& range) const
+{
+    SWSS_LOG_ENTER();
+
+    range.detectionMin = PFC_WD_DETECTION_TIME_MIN;
+    range.detectionMax = PFC_WD_DETECTION_TIME_MAX;
+    range.restorationMin = PFC_WD_RESTORATION_TIME_MIN;
+    range.restorationMax = PFC_WD_RESTORATION_TIME_MAX;
+
+    return true;
+}
+
+task_process_status PfcWdBaseOrch::handleStartWdOnPortFailure(const Port& port)
+{
+    SWSS_LOG_ENTER();
+
+    // A port with no lossless TCs is not ready for the PFC watchdog yet, so the entry stays pending and starts once the port becomes PFC-ready.
+    set<uint8_t> losslessTc;
+    if (!getLosslessTcsForPort(port, losslessTc))
+    {
+        if (m_pfcwdPendingPorts.insert(port.m_alias).second)
+        {
+            SWSS_LOG_INFO("Deferring PFC Watchdog on port %s: no lossless TC yet", port.m_alias.c_str());
+        }
+        return task_process_status::task_need_retry;
+    }
+
+    // The port is PFC ready, so the failure is in the programming itself. The
+    // entry is kept for retry: doTask() has no case for task_failed and would
+    // drop the configuration outright, leaving CONFIG_DB and the ASIC out of sync.
+    SWSS_LOG_ERROR("Failed to start PFC Watchdog on port %s", port.m_alias.c_str());
+    return task_process_status::task_need_retry;
+}
+
+bool PfcWdBaseOrch::getLosslessTcsForPort(const Port& port, set<uint8_t>& losslessTc)
+{
+    SWSS_LOG_ENTER();
+
+    // Get PFC mask to identify lossless queues
+    uint8_t pfcMask = 0;
+    if (!gPortsOrch->getPortPfcWatchdogStatus(port.m_port_id, &pfcMask))
+    {
+        SWSS_LOG_ERROR("Failed to get PFC mask on port %s", port.m_alias.c_str());
+        return false;
+    }
+
+    // Collect lossless TCs (traffic classes with PFC enabled)
+    losslessTc.clear();
+    for (uint8_t i = 0; i < PFC_WD_TC_MAX; i++)
+    {
+        if ((pfcMask & (1 << i)) != 0)
+        {
+            losslessTc.insert(i);
+        }
+    }
+
+    if (losslessTc.empty())
+    {
+        SWSS_LOG_NOTICE("No lossless TC found on port %s", port.m_alias.c_str());
+        return false;
+    }
+
+    SWSS_LOG_INFO("Found %zu lossless TCs on port %s", losslessTc.size(), port.m_alias.c_str());
+    return true;
+}
+
+void PfcWdBaseOrch::doTask(Consumer& consumer)
 {
     SWSS_LOG_ENTER();
 
@@ -71,6 +166,17 @@ void PfcWdOrch<DropHandler, ForwardHandler>::doTask(Consumer& consumer)
 
     if ((consumer.getDbName() == "CONFIG_DB") && (consumer.getTableName() == CFG_PFC_WD_TABLE_NAME))
     {
+        // m_toSync is ordered by key, not arrival, so a SET can be processed
+        // before DELs queued ahead of it for other ports.
+        m_pendingDeletes.clear();
+        for (const auto& entry : consumer.m_toSync)
+        {
+            if (kfvOp(entry.second) == DEL_COMMAND)
+            {
+                m_pendingDeletes.insert(entry.first);
+            }
+        }
+
         auto it = consumer.m_toSync.begin();
         while (it != consumer.m_toSync.end())
         {
@@ -112,6 +218,7 @@ void PfcWdOrch<DropHandler, ForwardHandler>::doTask(Consumer& consumer)
                     break;
             }
         }
+        m_pendingDeletes.clear();
 
         if (m_pfcwdFlexCounterManager != nullptr)
         {
@@ -120,24 +227,7 @@ void PfcWdOrch<DropHandler, ForwardHandler>::doTask(Consumer& consumer)
     }
 }
 
-template <typename DropHandler, typename ForwardHandler>
-template <typename T>
-unordered_set<string> PfcWdSwOrch<DropHandler, ForwardHandler>::counterIdsToStr(
-    const vector<T> ids, string (*convert)(T))
-{
-    SWSS_LOG_ENTER();
-    unordered_set<string> counterIdSet;
-
-    for (const auto& i: ids)
-    {
-        counterIdSet.emplace(convert(i));
-    }
-
-    return counterIdSet;
-}
-
-template <typename DropHandler, typename ForwardHandler>
-PfcWdAction PfcWdOrch<DropHandler, ForwardHandler>::deserializeAction(const string& key)
+PfcWdAction PfcWdBaseOrch::deserializeAction(const string& key)
 {
     SWSS_LOG_ENTER();
 
@@ -156,8 +246,7 @@ PfcWdAction PfcWdOrch<DropHandler, ForwardHandler>::deserializeAction(const stri
     return actionMap.at(key);
 }
 
-template <typename DropHandler, typename ForwardHandler>
-string PfcWdOrch<DropHandler, ForwardHandler>::serializeAction(const PfcWdAction& action)
+string PfcWdBaseOrch::serializeAction(const PfcWdAction& action)
 {
     SWSS_LOG_ENTER();
 
@@ -177,8 +266,7 @@ string PfcWdOrch<DropHandler, ForwardHandler>::serializeAction(const PfcWdAction
 }
 
 
-template <typename DropHandler, typename ForwardHandler>
-task_process_status PfcWdOrch<DropHandler, ForwardHandler>::createEntry(const string& key,
+task_process_status PfcWdBaseOrch::createEntry(const string& key,
         const vector<FieldValueTuple>& data)
 {
     SWSS_LOG_ENTER();
@@ -187,6 +275,7 @@ task_process_status PfcWdOrch<DropHandler, ForwardHandler>::createEntry(const st
     uint32_t restorationTime = 0;
     // According to requirements, drop action is default
     PfcWdAction action = PfcWdAction::PFC_WD_ACTION_DROP; 
+    string pfcStatHistory = "disable";
     Port port;
     if (!gPortsOrch->getPort(key, port))
     {
@@ -200,6 +289,13 @@ task_process_status PfcWdOrch<DropHandler, ForwardHandler>::createEntry(const st
         return task_process_status::task_invalid_entry;
     }
 
+    PfcWdTimerRange timerRange;
+    if (!getTimerRange(timerRange))
+    {
+        SWSS_LOG_WARN("PFC Watchdog timer range is not available yet for port %s, retry it", key.c_str());
+        return task_process_status::task_need_retry;
+    }
+
     for (auto i : data)
     {
         const auto &field = fvField(i);
@@ -211,14 +307,14 @@ task_process_status PfcWdOrch<DropHandler, ForwardHandler>::createEntry(const st
             {
                 detectionTime = to_uint<uint32_t>(
                         value,
-                        PFC_WD_DETECTION_TIME_MIN,
-                        PFC_WD_DETECTION_TIME_MAX);
+                        timerRange.detectionMin,
+                        timerRange.detectionMax);
             }
             else if (field == PFC_WD_RESTORATION_TIME)
             {
                 restorationTime = to_uint<uint32_t>(value,
-                        PFC_WD_RESTORATION_TIME_MIN,
-                        PFC_WD_RESTORATION_TIME_MAX);
+                        timerRange.restorationMin,
+                        timerRange.restorationMax);
             }
             else if (field == PFC_WD_ACTION)
             {
@@ -228,7 +324,7 @@ task_process_status PfcWdOrch<DropHandler, ForwardHandler>::createEntry(const st
                     SWSS_LOG_ERROR("Invalid PFC Watchdog action %s", value.c_str());
                     return task_process_status::task_invalid_entry;
                 }
-                if ((m_platform == CISCO_8000_PLATFORM_SUBSTRING) && (action == PfcWdAction::PFC_WD_ACTION_FORWARD)) {
+                if (isCiscoPlatform(m_platform) && (action == PfcWdAction::PFC_WD_ACTION_FORWARD)) {
                     SWSS_LOG_ERROR("Unsupported action %s for platform %s", value.c_str(), m_platform.c_str());
                     return task_process_status::task_invalid_entry;
                 }
@@ -262,6 +358,9 @@ task_process_status PfcWdOrch<DropHandler, ForwardHandler>::createEntry(const st
                         }
                     }
                 }
+            }
+            else if(field == PFC_STAT_HISTORY){
+                pfcStatHistory = value;
             }
             else
             {
@@ -297,8 +396,13 @@ task_process_status PfcWdOrch<DropHandler, ForwardHandler>::createEntry(const st
         SWSS_LOG_ERROR("%s missing", PFC_WD_DETECTION_TIME);
         return task_process_status::task_invalid_entry;
     }
+    if (pfcStatHistory != "enable" && pfcStatHistory != "disable")
+    {
+        SWSS_LOG_ERROR("%s is invalid value for %s", pfcStatHistory.c_str(), PFC_STAT_HISTORY);
+        return task_process_status::task_invalid_entry;
+    }
 
-    if (!startWdOnPort(port, detectionTime, restorationTime, action))
+    if (!startWdOnPort(port, detectionTime, restorationTime, action, pfcStatHistory))
     {
         SWSS_LOG_ERROR("Failed to start PFC Watchdog on port %s", port.m_alias.c_str());
         return task_process_status::task_need_retry;
@@ -309,13 +413,26 @@ task_process_status PfcWdOrch<DropHandler, ForwardHandler>::createEntry(const st
     return task_process_status::task_success;
 }
 
-template <typename DropHandler, typename ForwardHandler>
-task_process_status PfcWdOrch<DropHandler, ForwardHandler>::deleteEntry(const string& name)
+task_process_status PfcWdBaseOrch::deleteEntry(const string& name)
 {
     SWSS_LOG_ENTER();
 
+    // GLOBAL is a valid config key (handled specially in createEntry), not a port.
+    // Deleting PFC_WD|GLOBAL is a legitimate no-op for the per-port teardown path,
+    // so short-circuit it here before the port lookup. This both avoids the
+    // null-deref crash and prevents a spurious "Invalid port interface" error on
+    // routine GLOBAL removal.
+    if (name == PFC_WD_GLOBAL)
+    {
+        return task_process_status::task_success;
+    }
+
     Port port;
-    gPortsOrch->getPort(name, port);
+    if (!gPortsOrch->getPort(name, port))
+    {
+        SWSS_LOG_ERROR("Invalid port interface %s", name.c_str());
+        return task_process_status::task_invalid_entry;
+    }
 
     if (!stopWdOnPort(port))
     {
@@ -324,784 +441,508 @@ task_process_status PfcWdOrch<DropHandler, ForwardHandler>::deleteEntry(const st
     }
 
     SWSS_LOG_NOTICE("Stopped PFC Watchdog on port %s", name.c_str());
+    // Only a config removal clears storms; createEntry's internal restart keeps them.
+    clearStormLog(port.m_alias);
     m_pfcwd_ports.erase(port.m_alias);
     return task_process_status::task_success;
 }
 
-template <typename DropHandler, typename ForwardHandler>
-task_process_status PfcWdSwOrch<DropHandler, ForwardHandler>::createEntry(const string& key,
-        const vector<FieldValueTuple>& data)
-{
-    SWSS_LOG_ENTER();
-
-    if (key == PFC_WD_GLOBAL)
-    {
-        for (auto valuePair: data)
-        {
-            const auto &field = fvField(valuePair);
-            const auto &value = fvValue(valuePair);
-
-            if (field == POLL_INTERVAL_FIELD)
-            {
-                this->m_pfcwdFlexCounterManager->updateGroupPollingInterval(stoi(value));
-            }
-            else if (field == BIG_RED_SWITCH_FIELD)
-            {
-                SWSS_LOG_NOTICE("Receive brs mode set, %s", value.c_str());
-                setBigRedSwitchMode(value);
-            }
-        }
-    }
-    else
-    {
-        return PfcWdOrch<DropHandler, ForwardHandler>::createEntry(key, data);
-    }
-
-    return task_process_status::task_success;
-}
-
-template <typename DropHandler, typename ForwardHandler>
-void PfcWdSwOrch<DropHandler, ForwardHandler>::setBigRedSwitchMode(const string value)
-{
-    SWSS_LOG_ENTER();
-
-    if (value == "enable")
-    {
-        // When BIG_RED_SWITCH mode is enabled, pfcwd is automatically disabled
-        enableBigRedSwitchMode();
-    }
-    else if (value == "disable")
-    {
-        disableBigRedSwitchMode();
-    }
-    else
-    {
-        SWSS_LOG_NOTICE("Unsupported BIG_RED_SWITCH mode set input, please use enable or disable");
-    }
-
-}
-
-template <typename DropHandler, typename ForwardHandler>
-void PfcWdSwOrch<DropHandler, ForwardHandler>::disableBigRedSwitchMode()
-{
-    SWSS_LOG_ENTER();
-
-    m_bigRedSwitchFlag = false;
-    // Disable pfcwdaction handler on each queue if exists.
-    for (auto &entry : m_brsEntryMap)
-    {
-
-        if (entry.second.handler != nullptr)
-        {
-            SWSS_LOG_NOTICE(
-                    "PFC Watchdog BIG_RED_SWITCH mode disabled on port %s, queue index %d, queue id 0x%" PRIx64 " and port id 0x%" PRIx64 ".",
-                    entry.second.portAlias.c_str(),
-                    entry.second.index,
-                    entry.first,
-                    entry.second.portId);
-
-            entry.second.handler->commitCounters();
-            entry.second.handler = nullptr;
-        }
-
-        auto queueId = entry.first;
-        string countersKey = this->getCountersTable()->getTableName() + this->getCountersTable()->getTableNameSeparator() + sai_serialize_object_id(queueId);
-        this->getCountersDb()->hdel(countersKey, "BIG_RED_SWITCH_MODE");
-    }
-
-    m_brsEntryMap.clear();
-}
-
-template <typename DropHandler, typename ForwardHandler>
-void PfcWdSwOrch<DropHandler, ForwardHandler>::enableBigRedSwitchMode()
-{
-    SWSS_LOG_ENTER();
-
-    m_bigRedSwitchFlag =  true;
-    // Write to database that each queue enables BIG_RED_SWITCH
-    auto allPorts = gPortsOrch->getAllPorts();
-
-    for (auto &it: allPorts)
-    {
-        Port port = it.second;
-        uint8_t pfcMask = 0;
-
-        if (port.m_type != Port::PHY)
-        {
-            SWSS_LOG_INFO("Skip non-phy port %s", port.m_alias.c_str());
-            continue;
-        }
-
-        if (!gPortsOrch->getPortPfcWatchdogStatus(port.m_port_id, &pfcMask))
-        {
-            SWSS_LOG_ERROR("Failed to get PFC watchdog mask on port %s", port.m_alias.c_str());
-            return;
-        }
-
-        for (uint8_t i = 0; i < PFC_WD_TC_MAX; i++)
-        {
-            sai_object_id_t queueId = port.m_queue_ids[i];
-            if ((pfcMask & (1 << i)) == 0 && m_entryMap.find(queueId) == m_entryMap.end())
-            {
-                continue;
-            }
-
-            string queueIdStr = sai_serialize_object_id(queueId);
-
-            vector<FieldValueTuple> countersFieldValues;
-            countersFieldValues.emplace_back("BIG_RED_SWITCH_MODE", "enable");
-            this->getCountersTable()->set(queueIdStr, countersFieldValues);
-        }
-    }
-
-    // Disable pfcwdaction handler on each queue if exists.
-    for (auto & entry: m_entryMap)
-    {
-        if (entry.second.handler != nullptr)
-        {
-            entry.second.handler->commitCounters();
-            entry.second.handler = nullptr;
-        }
-    }
-
-    // Create pfcwdaction handler on all the ports.
-    for (auto & it: allPorts)
-    {
-        Port port = it.second;
-        uint8_t pfcMask = 0;
-
-        if (port.m_type != Port::PHY)
-        {
-            SWSS_LOG_INFO("Skip non-phy port %s", port.m_alias.c_str());
-            continue;
-        }
-
-        if (!gPortsOrch->getPortPfcWatchdogStatus(port.m_port_id, &pfcMask))
-        {
-            SWSS_LOG_ERROR("Failed to get PFC watchdog mask on port %s", port.m_alias.c_str());
-            return;
-        }
-
-        for (uint8_t i = 0; i < PFC_WD_TC_MAX; i++)
-        {
-            if ((pfcMask & (1 << i)) == 0)
-            {
-                continue;
-            }
-
-            sai_object_id_t queueId = port.m_queue_ids[i];
-            string queueIdStr = sai_serialize_object_id(queueId);
-
-            auto entry = m_brsEntryMap.emplace(queueId, PfcWdQueueEntry(PfcWdAction::PFC_WD_ACTION_DROP, port.m_port_id, i, port.m_alias)).first;
-
-            if (entry->second.handler== nullptr)
-            {
-                SWSS_LOG_NOTICE(
-                        "PFC Watchdog BIG_RED_SWITCH mode enabled on port %s, queue index %d, queue id 0x%" PRIx64 " and port id 0x%" PRIx64 ".",
-                        entry->second.portAlias.c_str(),
-                        entry->second.index,
-                        entry->first,
-                        entry->second.portId);
-
-                entry->second.handler = make_shared<DropHandler>(
-                        entry->second.portId,
-                        entry->first,
-                        entry->second.index,
-                        this->getCountersTable());
-                entry->second.handler->initCounters();
-            }
-        }
-    }
-}
-
-template <typename DropHandler, typename ForwardHandler>
-bool PfcWdSwOrch<DropHandler, ForwardHandler>::registerInWdDb(const Port& port,
-        uint32_t detectionTime, uint32_t restorationTime, PfcWdAction action)
-{
-    SWSS_LOG_ENTER();
-
-    uint8_t pfcMask = 0;
-
-    if (!gPortsOrch->getPortPfcWatchdogStatus(port.m_port_id, &pfcMask))
-    {
-        SWSS_LOG_ERROR("Failed to get PFC mask on port %s", port.m_alias.c_str());
-        return false;
-    }
-
-    set<uint8_t> losslessTc;
-    for (uint8_t i = 0; i < PFC_WD_TC_MAX; i++)
-    {
-        if ((pfcMask & (1 << i)) == 0)
-        {
-            continue;
-        }
-
-        losslessTc.insert(i);
-    }
-    if (losslessTc.empty())
-    {
-        SWSS_LOG_NOTICE("No lossless TC found on port %s", port.m_alias.c_str());
-        return false;
-    }
-
-    if (!c_portStatIds.empty())
-    {
-        auto portStatIdSet = filterPfcCounters(counterIdsToStr(c_portStatIds, &sai_serialize_port_stat), losslessTc);
-        this->m_pfcwdFlexCounterManager->setCounterIdList(port.m_port_id, CounterType::PORT, portStatIdSet, SAI_OBJECT_TYPE_PORT);
-    }
-
-    for (auto i : losslessTc)
-    {
-        sai_object_id_t queueId = port.m_queue_ids[i];
-        string queueIdStr = sai_serialize_object_id(queueId);
-
-        // Store detection and restoration time for plugins
-        vector<FieldValueTuple> countersFieldValues;
-        countersFieldValues.emplace_back("PFC_WD_DETECTION_TIME", to_string(detectionTime * 1000));
-        // Restoration time is optional
-        countersFieldValues.emplace_back("PFC_WD_RESTORATION_TIME",
-                restorationTime == 0 ?
-                "" :
-                to_string(restorationTime * 1000));
-        countersFieldValues.emplace_back("PFC_WD_ACTION", this->serializeAction(action));
-
-        this->getCountersTable()->set(queueIdStr, countersFieldValues);
-
-        // We register our queues in PFC_WD table so that syncd will know that it must poll them
-        string key = getFlexCounterTableKey(queueIdStr);
-
-        if (!c_queueStatIds.empty())
-        {
-            auto queueStatIdSet = counterIdsToStr(c_queueStatIds, sai_serialize_queue_stat);
-            this->m_pfcwdFlexCounterManager->setCounterIdList(queueId, CounterType::QUEUE, queueStatIdSet, SAI_OBJECT_TYPE_QUEUE);
-        }
-
-        if (!c_queueAttrIds.empty())
-        {
-            auto queueAttrIdSet = counterIdsToStr(c_queueAttrIds, sai_serialize_queue_attr);
-            (dynamic_cast<FlexCounterManager*>(this->m_pfcwdFlexCounterManager.get()))->setCounterIdList(queueId, CounterType::QUEUE_ATTR, queueAttrIdSet);
-        }
-
-        // Create internal entry
-        m_entryMap.emplace(queueId, PfcWdQueueEntry(action, port.m_port_id, i, port.m_alias));
-
-        // Initialize PFC WD related counters
-        PfcWdActionHandler::initWdCounters(
-                this->getCountersTable(),
-                sai_serialize_object_id(queueId));
-    }
-
-    // We do NOT need to create ACL table group here. It will be
-    // done when ACL tables are bound to ports
-    return true;
-}
-
-template <typename DropHandler, typename ForwardHandler>
-unordered_set<string> PfcWdSwOrch<DropHandler, ForwardHandler>::filterPfcCounters(const unordered_set<string> &counters, set<uint8_t>& losslessTc)
-{
-    SWSS_LOG_ENTER();
-
-    unordered_set<string> filterCounters;
-
-    for (auto &counter : counters)
-    {
-        //auto &counter = it.first;
-        size_t index = 0;
-        index = counter.find(SAI_PORT_STAT_PFC_PREFIX);
-        if (index != 0)
-        {
-            filterCounters.emplace(counter);
-        }
-        else
-        {
-            uint8_t tc = (uint8_t)atoi(counter.substr(index + sizeof(SAI_PORT_STAT_PFC_PREFIX) - 1, 1).c_str());
-            if (losslessTc.count(tc))
-            {
-                filterCounters.emplace(counter);
-            }
-        }
-    }
-
-    return filterCounters;
-}
-
-template <typename DropHandler, typename ForwardHandler>
-string PfcWdSwOrch<DropHandler, ForwardHandler>::getFlexCounterTableKey(string key)
-{
-    SWSS_LOG_ENTER();
-
-    return string(PFC_WD_FLEX_COUNTER_GROUP) + ":" + key;
-}
-
-template <typename DropHandler, typename ForwardHandler>
-void PfcWdSwOrch<DropHandler, ForwardHandler>::unregisterFromWdDb(const Port& port)
-{
-    SWSS_LOG_ENTER();
-
-    this->m_pfcwdFlexCounterManager->clearCounterIdList(port.m_port_id, SAI_OBJECT_TYPE_PORT);
-
-    for (uint8_t i = 0; i < PFC_WD_TC_MAX; i++)
-    {
-        sai_object_id_t queueId = port.m_queue_ids[i];
-        this->m_pfcwdFlexCounterManager->clearCounterIdList(queueId, SAI_OBJECT_TYPE_QUEUE);
-
-        auto entry = m_entryMap.find(queueId);
-        if (entry != m_entryMap.end() && entry->second.handler != nullptr)
-        {
-            entry->second.handler->commitCounters();
-        }
-
-        m_entryMap.erase(queueId);
-
-        // Clean up
-        string countersKey = this->getCountersTable()->getTableName() + this->getCountersTable()->getTableNameSeparator() + sai_serialize_object_id(queueId);
-        this->getCountersDb()->hdel(countersKey, {"PFC_WD_DETECTION_TIME", "PFC_WD_RESTORATION_TIME", "PFC_WD_ACTION", "PFC_WD_STATUS"});
-    }
-
-}
-
-template <typename DropHandler, typename ForwardHandler>
-PfcWdSwOrch<DropHandler, ForwardHandler>::PfcWdSwOrch(
-        DBConnector *db,
-        vector<string> &tableNames,
-        const vector<sai_port_stat_t> &portStatIds,
-        const vector<sai_queue_stat_t> &queueStatIds,
-        const vector<sai_queue_attr_t> &queueAttrIds,
-        int pollInterval):
-    PfcWdOrch<DropHandler, ForwardHandler>(db, tableNames),
-    c_portStatIds(portStatIds),
-    c_queueStatIds(queueStatIds),
-    c_queueAttrIds(queueAttrIds),
-    m_pollInterval(pollInterval),
-    m_applDb(make_shared<DBConnector>("APPL_DB", 0)),
-    m_applTable(make_shared<Table>(m_applDb.get(), APP_PFC_WD_TABLE_NAME "_INSTORM"))
-{
-    SWSS_LOG_ENTER();
-
-    string detectSha, restoreSha;
-    string detectPluginName = "pfc_detect_" + this->m_platform + ".lua";
-    string restorePluginName;
-    string pollIntervalStr = to_string(m_pollInterval);
-    string plugins;
-    if (this->m_platform == CISCO_8000_PLATFORM_SUBSTRING) {
-        restorePluginName = "pfc_restore_" + this->m_platform + ".lua";
-    } else {
-        restorePluginName = "pfc_restore.lua";
-    }
-
-    try
-    {
-        string detectLuaScript = swss::loadLuaScript(detectPluginName);
-        detectSha = swss::loadRedisScript(
-                this->getCountersDb().get(),
-                detectLuaScript);
-
-        string restoreLuaScript = swss::loadLuaScript(restorePluginName);
-        restoreSha = swss::loadRedisScript(
-                this->getCountersDb().get(),
-                restoreLuaScript);
-        plugins = detectSha + "," + restoreSha;
-    }
-    catch (...)
-    {
-        SWSS_LOG_WARN("Lua scripts and polling interval for PFC watchdog were not set successfully");
-    }
-
-    this->m_pfcwdFlexCounterManager = make_shared<FlexCounterTaggedCachedManager<sai_object_type_t>>(
-        "PFC_WD", StatsMode::READ, m_pollInterval, true, make_pair(QUEUE_PLUGIN_FIELD, plugins));
-
-    auto consumer = new swss::NotificationConsumer(
-            this->getCountersDb().get(),
-            "PFC_WD_ACTION");
-    auto wdNotification = new Notifier(consumer, this, "PFC_WD_ACTION");
-    Orch::addExecutor(wdNotification);
-
-    auto interv = timespec { .tv_sec = COUNTER_CHECK_POLL_TIMEOUT_SEC, .tv_nsec = 0 };
-    auto timer = new SelectableTimer(interv);
-    auto executor = new ExecutableTimer(timer, this, "PFC_WD_COUNTERS_POLL");
-    Orch::addExecutor(executor);
-    timer->start();
-
-    auto ssTable = new swss::SubscriberStateTable(
-            m_applDb.get(), APP_PFC_WD_TABLE_NAME, TableConsumable::DEFAULT_POP_BATCH_SIZE, default_orch_pri);
-    auto ssConsumer = new Consumer(ssTable, this, APP_PFC_WD_TABLE_NAME);
-    Orch::addExecutor(ssConsumer);
-}
-
-template <typename DropHandler, typename ForwardHandler>
-PfcWdSwOrch<DropHandler, ForwardHandler>::~PfcWdSwOrch(void)
-{
-    SWSS_LOG_ENTER();
-}
-
-template <typename DropHandler, typename ForwardHandler>
-PfcWdSwOrch<DropHandler, ForwardHandler>::PfcWdQueueEntry::PfcWdQueueEntry(
-        PfcWdAction action, sai_object_id_t port, uint8_t idx, string alias):
-    action(action),
-    portId(port),
-    index(idx),
-    portAlias(alias)
-{
-    SWSS_LOG_ENTER();
-}
-
-template <typename DropHandler, typename ForwardHandler>
-bool PfcWdSwOrch<DropHandler, ForwardHandler>::startWdOnPort(const Port& port,
-        uint32_t detectionTime, uint32_t restorationTime, PfcWdAction action)
-{
-    SWSS_LOG_ENTER();
-
-    return registerInWdDb(port, detectionTime, restorationTime, action);
-}
-
-template <typename DropHandler, typename ForwardHandler>
-bool PfcWdSwOrch<DropHandler, ForwardHandler>::stopWdOnPort(const Port& port)
-{
-    SWSS_LOG_ENTER();
-
-    unregisterFromWdDb(port);
-
-    return true;
-}
-
-template <typename DropHandler, typename ForwardHandler>
-void PfcWdSwOrch<DropHandler, ForwardHandler>::doTask(Consumer& consumer)
-{
-    PfcWdOrch<DropHandler, ForwardHandler>::doTask(consumer);
-
-    if (!gPortsOrch->allPortsReady())
-    {
-        return;
-    }
-
-    if ((consumer.getDbName() == "APPL_DB") && (consumer.getTableName() == APP_PFC_WD_TABLE_NAME))
-    {
-        auto it = consumer.m_toSync.begin();
-        while (it != consumer.m_toSync.end())
-        {
-            KeyOpFieldsValuesTuple &t = it->second;
-
-            string &key = kfvKey(t);
-            Port port;
-            if (!gPortsOrch->getPort(key, port))
-            {
-                SWSS_LOG_ERROR("Invalid port interface %s", key.c_str());
-                it = consumer.m_toSync.erase(it);
-                continue;
-            }
-            if (port.m_type != Port::PHY)
-            {
-                SWSS_LOG_ERROR("Interface %s is not physical port", key.c_str());
-                it = consumer.m_toSync.erase(it);
-                continue;
-            }
-
-            vector<FieldValueTuple> &fvTuples = kfvFieldsValues(t);
-            for (const auto &fv : fvTuples)
-            {
-                int qIdx = -1;
-                string q = fvField(fv);
-                try
-                {
-                    qIdx = stoi(q);
-                }
-                catch (const std::invalid_argument &e)
-                {
-                    SWSS_LOG_ERROR("Invalid argument %s to %s()", q.c_str(), e.what());
-                    continue;
-                }
-                catch (const std::out_of_range &e)
-                {
-                    SWSS_LOG_ERROR("Out of range argument %s to %s()", q.c_str(), e.what());
-                    continue;
-                }
-
-                if ((qIdx < 0) || (static_cast<unsigned int>(qIdx) >= port.m_queue_ids.size()))
-                {
-                    SWSS_LOG_ERROR("Invalid queue index %d on port %s", qIdx, key.c_str());
-                    continue;
-                }
-
-                string status = fvValue(fv);
-                if (status != PFC_WD_IN_STORM)
-                {
-                    SWSS_LOG_ERROR("Port %s queue %s not in %s", key.c_str(), q.c_str(), PFC_WD_IN_STORM);
-                    continue;
-                }
-
-                SWSS_LOG_INFO("Port %s queue %s in status %s ", key.c_str(), q.c_str(), status.c_str());
-                if (!startWdActionOnQueue(PFC_WD_IN_STORM, port.m_queue_ids[qIdx]))
-                {
-                    SWSS_LOG_ERROR("Failed to start PFC watchdog %s action on port %s queue %d", PFC_WD_IN_STORM, key.c_str(), qIdx);
-                    continue;
-                }
-            }
-
-            it = consumer.m_toSync.erase(it);
-        }
-    }
-}
-
-template <typename DropHandler, typename ForwardHandler>
-void PfcWdSwOrch<DropHandler, ForwardHandler>::doTask()
-{
-    SWSS_LOG_ENTER();
-
-    // In the warm-reboot case with ongoing PFC storm,
-    // we care about dependency.
-    // PFC watchdog should be started on a port queue before
-    // a storm action can be taken in effect. The PFC watchdog
-    // configuration is stored in CONFIG_DB CFG_PFC_WD_TABLE_NAME,
-    // while the ongoing storming port queue is recorded
-    // in APPL_DB APP_PFC_WD_TABLE_NAME. We thus invoke the Executor
-    // in this order.
-    // In the cold-boot case, APP_PFC_WD_TABLE_NAME will not
-    // be populated. No dependency is introduced in this case.
-    auto *cfg_exec = this->getExecutor(CFG_PFC_WD_TABLE_NAME);
-    cfg_exec->drain();
-
-    auto *appl_exec = this->getExecutor(APP_PFC_WD_TABLE_NAME);
-    appl_exec->drain();
-
-    for (const auto &it : this->m_consumerMap)
-    {
-        auto *exec = it.second.get();
-
-        if ((exec == cfg_exec) || (exec == appl_exec))
-        {
-            continue;
-        }
-        exec->drain();
-    }
-}
-
-template <typename DropHandler, typename ForwardHandler>
-void PfcWdSwOrch<DropHandler, ForwardHandler>::doTask(swss::NotificationConsumer& wdNotification)
-{
-    SWSS_LOG_ENTER();
-
-    string queueIdStr;
-    string event;
-    vector<swss::FieldValueTuple> values;
-
-    wdNotification.pop(queueIdStr, event, values);
-
-    string info;
-    for (auto &fv : values)
-    {
-        info += fvField(fv) + ":" + fvValue(fv) + "|";
-    }
-    if (!info.empty())
-    {
-        info.pop_back();
-    }
-
-    sai_object_id_t queueId = SAI_NULL_OBJECT_ID;
-    sai_deserialize_object_id(queueIdStr, queueId);
-
-    if (!startWdActionOnQueue(event, queueId, info))
-    {
-        SWSS_LOG_ERROR("Failed to start PFC watchdog %s event action on queue %s", event.c_str(), queueIdStr.c_str());
-    }
-}
-
-template <typename DropHandler, typename ForwardHandler>
-void PfcWdSwOrch<DropHandler, ForwardHandler>::doTask(SelectableTimer &timer)
-{
-    SWSS_LOG_ENTER();
-
-    for (auto& handlerPair : m_entryMap)
-    {
-        if (handlerPair.second.handler != nullptr)
-        {
-            handlerPair.second.handler->commitCounters(true);
-        }
-    }
-
-}
-
-template <typename DropHandler, typename ForwardHandler>
-void PfcWdSwOrch<DropHandler, ForwardHandler>::report_pfc_storm(
-        sai_object_id_t id, const PfcWdQueueEntry *entry, const string &info)
+void PfcWdBaseOrch::report_pfc_storm(sai_object_id_t queueId, sai_object_id_t portId,
+                                     uint8_t queueIndex, const string& portAlias,
+                                     const string& info)
 {
     event_params_t params = {
-        { "ifname", entry->portAlias },
-        { "queue_index", to_string(entry->index) },
-        { "queue_id", to_string(id) },
-        { "port_id", to_string(entry->portId) }};
+        { "ifname", portAlias },
+        { "queue_index", to_string(queueIndex) },
+        { "queue_id", to_string(queueId) },
+        { "port_id", to_string(portId) }};
 
     if (info.empty())
     {
         SWSS_LOG_NOTICE(
             "PFC Watchdog detected PFC storm on port %s, queue index %d, queue id 0x%" PRIx64 " and port id 0x%" PRIx64,
-            entry->portAlias.c_str(),
-            entry->index,
-            id,
-            entry->portId);
+            portAlias.c_str(),
+            queueIndex,
+            queueId,
+            portId);
     }
     else
     {
         SWSS_LOG_NOTICE(
             "PFC Watchdog detected PFC storm on port %s, queue index %d, queue id 0x%" PRIx64 " and port id 0x%" PRIx64 ", additional info: %s.",
-            entry->portAlias.c_str(),
-            entry->index,
-            id,
-            entry->portId,
+            portAlias.c_str(),
+            queueIndex,
+            queueId,
+            portId,
             info.c_str());
         params["additional_info"] = info;
     }
 
     event_publish(g_events_handle, "pfc-storm", &params);
+
+    recordStormDetected(portAlias, queueIndex);
 }
 
-template <typename DropHandler, typename ForwardHandler>
-bool PfcWdSwOrch<DropHandler, ForwardHandler>::startWdActionOnQueue(const string &event, sai_object_id_t queueId, const string &info)
+void PfcWdBaseOrch::report_pfc_restored(sai_object_id_t queueId, sai_object_id_t portId,
+                                        uint8_t queueIndex, const string& portAlias)
 {
-    auto entry = m_entryMap.find(queueId);
-    if (entry == m_entryMap.end())
+    SWSS_LOG_NOTICE(
+        "PFC Watchdog storm restored on port %s, queue index %d, queue id 0x%" PRIx64 " and port id 0x%" PRIx64 ".",
+        portAlias.c_str(),
+        queueIndex,
+        queueId,
+        portId);
+
+    recordStormRestored(portAlias, queueIndex, queueId);
+}
+
+// A malformed value reads as zero instead of throwing out of the watchdog
+// timer.
+static uint64_t parseQueueStat(const string& field, const string& value)
+{
+    try
     {
-        SWSS_LOG_ERROR("Queue 0x%" PRIx64 " is not registered", queueId);
+        return stoull(value);
+    }
+    catch (const logic_error&)
+    {
+        SWSS_LOG_ERROR("Bad PFC WD counter value %s=%s", field.c_str(), value.c_str());
+        return 0;
+    }
+}
+
+bool PfcWdBaseOrch::readQueueSaiStats(sai_object_id_t queueId, PfcWdHwStats& counters)
+{
+    SWSS_LOG_ENTER();
+
+    // Zeroed up front so a failed read leaves no stale value behind.
+    counters = {};
+
+    static const vector<sai_stat_id_t> queueStatIds =
+    {
+        SAI_QUEUE_STAT_PACKETS,
+        SAI_QUEUE_STAT_DROPPED_PACKETS,
+    };
+    vector<uint64_t> queueStats(queueStatIds.size());
+
+    sai_status_t status = sai_queue_api->get_queue_stats(
+            queueId, static_cast<uint32_t>(queueStatIds.size()), queueStatIds.data(), queueStats.data());
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("Failed to fetch queue 0x%" PRIx64 " stats: %d", queueId, status);
         return false;
     }
 
-    SWSS_LOG_NOTICE("Receive notification, %s", event.c_str());
-
-    if (m_bigRedSwitchFlag)
-    {
-        SWSS_LOG_NOTICE("Big_RED_SWITCH mode is on, ignore syncd pfc watchdog notification");
-    }
-    else if (event == "storm")
-    {
-        if (entry->second.action == PfcWdAction::PFC_WD_ACTION_ALERT)
-        {
-            if (entry->second.handler == nullptr)
-            {
-                report_pfc_storm(entry->first, &entry->second, info);
-
-                entry->second.handler = make_shared<PfcWdActionHandler>(
-                        entry->second.portId,
-                        entry->first,
-                        entry->second.index,
-                        this->getCountersTable());
-                entry->second.handler->initCounters();
-                // Log storm event to APPL_DB for warm-reboot purpose
-                string key = m_applTable->getTableName() + m_applTable->getTableNameSeparator() + entry->second.portAlias;
-                m_applDb->hset(key, to_string(entry->second.index), PFC_WD_IN_STORM);
-            }
-        }
-        else if (entry->second.action == PfcWdAction::PFC_WD_ACTION_DROP)
-        {
-            if (entry->second.handler == nullptr)
-            {
-                report_pfc_storm(entry->first, &entry->second, info);
-
-                entry->second.handler = make_shared<DropHandler>(
-                        entry->second.portId,
-                        entry->first,
-                        entry->second.index,
-                        this->getCountersTable());
-                entry->second.handler->initCounters();
-                // Log storm event to APPL_DB for warm-reboot purpose
-                string key = m_applTable->getTableName() + m_applTable->getTableNameSeparator() + entry->second.portAlias;
-                m_applDb->hset(key, to_string(entry->second.index), PFC_WD_IN_STORM);
-            }
-        }
-        else if (entry->second.action == PfcWdAction::PFC_WD_ACTION_FORWARD)
-        {
-            if (entry->second.handler == nullptr)
-            {
-                report_pfc_storm(entry->first, &entry->second, info);
-
-                entry->second.handler = make_shared<ForwardHandler>(
-                        entry->second.portId,
-                        entry->first,
-                        entry->second.index,
-                        this->getCountersTable());
-                entry->second.handler->initCounters();
-                // Log storm event to APPL_DB for warm-reboot purpose
-                string key = m_applTable->getTableName() + m_applTable->getTableNameSeparator() + entry->second.portAlias;
-                m_applDb->hset(key, to_string(entry->second.index), PFC_WD_IN_STORM);
-            }
-        }
-        else
-        {
-            SWSS_LOG_ERROR("Unknown PFC WD action");
-            return false;
-        }
-    }
-    else if (event == "restore")
-    {
-        if (entry->second.handler != nullptr)
-        {
-            SWSS_LOG_NOTICE(
-                    "PFC Watchdog storm restored on port %s, queue index %d, queue id 0x%" PRIx64 " and port id 0x%" PRIx64 ".",
-                        entry->second.portAlias.c_str(),
-                        entry->second.index,
-                        entry->first,
-                        entry->second.portId);
-
-            entry->second.handler->commitCounters();
-            entry->second.handler = nullptr;
-            // Remove storm status in APPL_DB for warm-reboot purpose
-            string key = m_applTable->getTableName() + m_applTable->getTableNameSeparator() + entry->second.portAlias;
-            m_applDb->hdel(key, to_string(entry->second.index));
-        }
-    }
-    else
-    {
-        SWSS_LOG_ERROR("Received unknown event from plugin, %s", event.c_str());
-        return false;
-    }
+    counters.txPkt = queueStats[0];
+    counters.txDropPkt = queueStats[1];
 
     return true;
 }
 
-template <typename DropHandler, typename ForwardHandler>
-bool PfcWdSwOrch<DropHandler, ForwardHandler>::bake()
+PfcWdQueueStats PfcWdBaseOrch::getQueueStats(const shared_ptr<Table>& countersTable,
+                                             const string& queueIdStr)
 {
-    // clean all *_last and *_LEFT fields in COUNTERS_TABLE
-    // to allow warm-reboot pfc detect & restore state machine to enter the same init state as cold-reboot
-    vector<string> cKeys;
-    this->getCountersTable()->getKeys(cKeys);
-    for (const auto &key : cKeys)
+    SWSS_LOG_ENTER();
+
+    PfcWdQueueStats stats;
+    memset(&stats, 0, sizeof(PfcWdQueueStats));
+    stats.operational = true;
+    vector<FieldValueTuple> fieldValues;
+
+    if (!countersTable->get(queueIdStr, fieldValues))
     {
-        vector<FieldValueTuple> fvTuples;
-        this->getCountersTable()->get(key, fvTuples);
-        vector<string> wLasts;
-        for (const auto &fv : fvTuples)
+        return stats;
+    }
+
+    for (const auto& fv : fieldValues)
+    {
+        const auto field = fvField(fv);
+        const auto value = fvValue(fv);
+
+        if (field == PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED)
         {
-            if ((fvField(fv).find("_last") != string::npos) || (fvField(fv).find("_LEFT") != string::npos))
-            {
-                wLasts.push_back(fvField(fv));
-            }
+            stats.detectCount = parseQueueStat(field, value);
         }
-        if (!wLasts.empty())
+        else if (field == PFC_WD_QUEUE_STATS_DEADLOCK_RESTORED)
         {
-            this->getCountersDb()->hdel(
-                this->getCountersTable()->getTableName()
-                + this->getCountersTable()->getTableNameSeparator()
-                + key,
-                wLasts);
+            stats.restoreCount = parseQueueStat(field, value);
+        }
+        else if (field == PFC_WD_QUEUE_STATUS)
+        {
+            stats.operational = value == PFC_WD_QUEUE_STATUS_OPERATIONAL ? true : false;
+        }
+        else if (field == PFC_WD_QUEUE_STATS_TX_PACKETS)
+        {
+            stats.txPkt = parseQueueStat(field, value);
+        }
+        else if (field == PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS)
+        {
+            stats.txDropPkt = parseQueueStat(field, value);
+        }
+        else if (field == PFC_WD_QUEUE_STATS_RX_PACKETS)
+        {
+            stats.rxPkt = parseQueueStat(field, value);
+        }
+        else if (field == PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS)
+        {
+            stats.rxDropPkt = parseQueueStat(field, value);
+        }
+        else if (field == PFC_WD_QUEUE_STATS_TX_PACKETS_LAST)
+        {
+            stats.txPktLast = parseQueueStat(field, value);
+        }
+        else if (field == PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS_LAST)
+        {
+            stats.txDropPktLast = parseQueueStat(field, value);
+        }
+        else if (field == PFC_WD_QUEUE_STATS_RX_PACKETS_LAST)
+        {
+            stats.rxPktLast = parseQueueStat(field, value);
+        }
+        else if (field == PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS_LAST)
+        {
+            stats.rxDropPktLast = parseQueueStat(field, value);
         }
     }
 
-    Orch::bake();
+    return stats;
+}
 
-    Consumer *consumer = dynamic_cast<Consumer *>(this->getExecutor(APP_PFC_WD_TABLE_NAME));
-    if (consumer == NULL)
+void PfcWdBaseOrch::updateQueueStats(const shared_ptr<Table>& countersTable,
+                                     const string& queueIdStr,
+                                     const PfcWdQueueStats& stats)
+{
+    SWSS_LOG_ENTER();
+
+    vector<FieldValueTuple> resultFvValues;
+
+    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED, to_string(stats.detectCount));
+    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_DEADLOCK_RESTORED, to_string(stats.restoreCount));
+
+    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_TX_PACKETS, to_string(stats.txPkt));
+    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS, to_string(stats.txDropPkt));
+    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_RX_PACKETS, to_string(stats.rxPkt));
+    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS, to_string(stats.rxDropPkt));
+
+    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_TX_PACKETS_LAST, to_string(stats.txPktLast));
+    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_TX_DROPPED_PACKETS_LAST, to_string(stats.txDropPktLast));
+    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_RX_PACKETS_LAST, to_string(stats.rxPktLast));
+    resultFvValues.emplace_back(PFC_WD_QUEUE_STATS_RX_DROPPED_PACKETS_LAST, to_string(stats.rxDropPktLast));
+
+    resultFvValues.emplace_back(PFC_WD_QUEUE_STATUS, stats.operational ?
+                                                     PFC_WD_QUEUE_STATUS_OPERATIONAL :
+                                                     PFC_WD_QUEUE_STATUS_STORMED);
+
+    countersTable->set(queueIdStr, resultFvValues);
+}
+
+static bool parseDecimal(const string& text, uint64_t& number)
+{
+    if (text.empty() || text.size() > 19 || text.find_first_not_of("0123456789") != string::npos)
     {
-        SWSS_LOG_ERROR("No consumer %s in Orch", APP_PFC_WD_TABLE_NAME);
         return false;
     }
-
-    size_t refilled = consumer->refillToSync(m_applTable.get());
-    SWSS_LOG_NOTICE("Add warm input PFC watchdog State: %s, %zd", APP_PFC_WD_TABLE_NAME, refilled);
-
+    number = stoull(text);
     return true;
 }
 
-// Trick to keep member functions in a separate file
-template class PfcWdSwOrch<PfcWdZeroBufferHandler, PfcWdLossyHandler>;
-template class PfcWdSwOrch<PfcWdAclHandler, PfcWdLossyHandler>;
-template class PfcWdSwOrch<PfcWdDlrHandler, PfcWdDlrHandler>;
-template class PfcWdSwOrch<PfcWdSaiDlrInitHandler, PfcWdActionHandler>;
+static string stormKey(const string& portAlias, uint8_t queueIndex)
+{
+    return portAlias + "|" + to_string(static_cast<unsigned>(queueIndex));
+}
+
+static string stormField(uint64_t number, const char* suffix)
+{
+    return "storm_" + to_string(number) + "_" + suffix;
+}
+
+static uint64_t nowMicroseconds()
+{
+    struct timeval tv;
+    gettimeofday(&tv, nullptr);
+    return static_cast<uint64_t>(tv.tv_sec) * 1000000ULL + static_cast<uint64_t>(tv.tv_usec);
+}
+
+// Storm last_storm is detected and neither restored nor interrupted.
+static bool openStorm(const shared_ptr<Table>& history, const string& key,
+                      uint64_t& number, string& detected)
+{
+    string last, ignored;
+    return history->hget(key, PFC_WD_STORM_HISTORY_LAST_STORM, last) &&
+           parseDecimal(last, number) &&
+           history->hget(key, stormField(number, PFC_WD_STORM_HISTORY_DETECTED), detected) &&
+           !history->hget(key, stormField(number, PFC_WD_STORM_HISTORY_RESTORED), ignored) &&
+           !history->hget(key, stormField(number, PFC_WD_STORM_HISTORY_INTERRUPTED), ignored);
+}
+
+static uint64_t storedCount(const shared_ptr<Table>& state, const string& key, const char* field)
+{
+    string text;
+    uint64_t count = 0;
+    if (!state->hget(key, field, text) || !parseDecimal(text, count))
+    {
+        return 0;
+    }
+    return count;
+}
+
+void PfcWdBaseOrch::clearStormLog(const string& portAlias)
+{
+    SWSS_LOG_ENTER();
+
+    try
+    {
+        for (uint8_t i = 0; i < PFC_WD_TC_MAX; i++)
+        {
+            m_queueStateTable->del(stormKey(portAlias, i));
+            m_stormHistoryTable->del(stormKey(portAlias, i));
+        }
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_WARN("Failed to clear PFC watchdog storm records for %s: %s",
+                      portAlias.c_str(), e.what());
+    }
+}
+
+void PfcWdBaseOrch::closeStormsOnColdStart()
+{
+    SWSS_LOG_ENTER();
+
+    try
+    {
+        vector<string> keys;
+        m_queueStateTable->getKeys(keys);
+        for (const auto& key : keys)
+        {
+            m_queueStateTable->del(key);
+        }
+
+        const string now = to_string(nowMicroseconds());
+        keys.clear();
+        m_stormHistoryTable->getKeys(keys);
+        for (const auto& key : keys)
+        {
+            uint64_t n = 0;
+            string detected;
+            if (openStorm(m_stormHistoryTable, key, n, detected))
+            {
+                m_stormHistoryTable->hset(key, stormField(n, PFC_WD_STORM_HISTORY_INTERRUPTED), now);
+            }
+        }
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_WARN("Failed to close PFC watchdog storm records on cold start: %s", e.what());
+    }
+}
+
+void PfcWdBaseOrch::interruptStorm(const string& portAlias, uint8_t queueIndex)
+{
+    SWSS_LOG_ENTER();
+
+    const string key = stormKey(portAlias, queueIndex);
+    try
+    {
+        uint64_t n = 0;
+        string detected;
+        if (openStorm(m_stormHistoryTable, key, n, detected))
+        {
+            m_stormHistoryTable->hset(key, stormField(n, PFC_WD_STORM_HISTORY_INTERRUPTED),
+                                      to_string(nowMicroseconds()));
+        }
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_WARN("Failed to interrupt PFC watchdog storm record for %s: %s",
+                      key.c_str(), e.what());
+    }
+}
+
+void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIndex)
+{
+    SWSS_LOG_ENTER();
+
+    const string key = stormKey(portAlias, queueIndex);
+    try
+    {
+        uint64_t n = 0;
+        string detected;
+        if (openStorm(m_stormHistoryTable, key, n, detected))
+        {
+            // Still open, e.g. replayed after a warm restart: same storm.
+            return;
+        }
+
+        const string now = to_string(nowMicroseconds());
+
+        m_queueStateTable->set(key, {
+            {PFC_WD_QUEUE_STATE_STATUS, PFC_WD_QUEUE_STATE_STATUS_DETECTED},
+            {PFC_WD_QUEUE_STATE_DETECTION_COUNT,
+             to_string(storedCount(m_queueStateTable, key, PFC_WD_QUEUE_STATE_DETECTION_COUNT) + 1)},
+            {PFC_WD_QUEUE_STATE_RESTORATION_COUNT,
+             to_string(storedCount(m_queueStateTable, key, PFC_WD_QUEUE_STATE_RESTORATION_COUNT))},
+            {PFC_WD_QUEUE_STATE_LAST_DETECTION_TIME, now},
+        });
+
+        string last;
+        if (!m_stormHistoryTable->hget(key, PFC_WD_STORM_HISTORY_LAST_STORM, last) ||
+            !parseDecimal(last, n))
+        {
+            n = 0;
+        }
+        n++;
+
+        m_stormHistoryTable->set(key, {
+            {PFC_WD_STORM_HISTORY_LAST_STORM, to_string(n)},
+            {stormField(n, PFC_WD_STORM_HISTORY_DETECTED), now},
+            {stormField(n, PFC_WD_STORM_HISTORY_MECHANISM), recoveryMechanism()},
+        });
+
+        if (n > PFC_WD_STORM_HISTORY_DEPTH)
+        {
+            const uint64_t old = n - PFC_WD_STORM_HISTORY_DEPTH;
+            for (const char* suffix : {PFC_WD_STORM_HISTORY_DETECTED, PFC_WD_STORM_HISTORY_RESTORED,
+                                       PFC_WD_STORM_HISTORY_DURATION_MS, PFC_WD_STORM_HISTORY_TX_PACKETS,
+                                       PFC_WD_STORM_HISTORY_TX_DROPPED, PFC_WD_STORM_HISTORY_RX_PACKETS,
+                                       PFC_WD_STORM_HISTORY_RX_DROPPED, PFC_WD_STORM_HISTORY_MECHANISM,
+                                       PFC_WD_STORM_HISTORY_INTERRUPTED})
+            {
+                m_stormHistoryTable->hdel(key, stormField(old, suffix));
+            }
+        }
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_WARN("Failed to record PFC watchdog storm detection for %s: %s",
+                      key.c_str(), e.what());
+    }
+}
+
+void PfcWdBaseOrch::recordStormRestored(const string& portAlias, uint8_t queueIndex,
+                                        sai_object_id_t queueId)
+{
+    SWSS_LOG_ENTER();
+
+    const string key = stormKey(portAlias, queueIndex);
+    try
+    {
+        const uint64_t nowUs = nowMicroseconds();
+        const string now = to_string(nowUs);
+
+        vector<FieldValueTuple> state = {
+            {PFC_WD_QUEUE_STATE_STATUS, PFC_WD_QUEUE_STATE_STATUS_RESTORED},
+            {PFC_WD_QUEUE_STATE_RESTORATION_COUNT,
+             to_string(storedCount(m_queueStateTable, key, PFC_WD_QUEUE_STATE_RESTORATION_COUNT) + 1)},
+            {PFC_WD_QUEUE_STATE_LAST_RESTORATION_TIME, now},
+        };
+
+        uint64_t n = 0;
+        string detected;
+        if (openStorm(m_stormHistoryTable, key, n, detected))
+        {
+            uint64_t detectUs = 0;
+            const string durationMs = to_string((parseDecimal(detected, detectUs) && nowUs >= detectUs)
+                                                ? (nowUs - detectUs) / 1000 : 0);
+            const auto stats = getQueueStats(m_countersTable, sai_serialize_object_id(queueId));
+
+            m_stormHistoryTable->set(key, {
+                {stormField(n, PFC_WD_STORM_HISTORY_RESTORED), now},
+                {stormField(n, PFC_WD_STORM_HISTORY_DURATION_MS), durationMs},
+                {stormField(n, PFC_WD_STORM_HISTORY_TX_PACKETS), to_string(stats.txPktLast)},
+                {stormField(n, PFC_WD_STORM_HISTORY_TX_DROPPED), to_string(stats.txDropPktLast)},
+                {stormField(n, PFC_WD_STORM_HISTORY_RX_PACKETS), to_string(stats.rxPktLast)},
+                {stormField(n, PFC_WD_STORM_HISTORY_RX_DROPPED), to_string(stats.rxDropPktLast)},
+            });
+            state.emplace_back(PFC_WD_QUEUE_STATE_STORM_DURATION_MS, durationMs);
+        }
+
+        m_queueStateTable->set(key, state);
+    }
+    catch (const std::exception& e)
+    {
+        SWSS_LOG_WARN("Failed to record PFC watchdog storm restoration for %s: %s",
+                      key.c_str(), e.what());
+    }
+}
+
+void PfcWdBaseOrch::beginStormCounters(const shared_ptr<Table>& countersTable,
+                                       const string& queueIdStr,
+                                       PfcWdHwStats hwStats,
+                                       PfcWdHwStats& baseline)
+{
+    SWSS_LOG_ENTER();
+
+    auto stats = getQueueStats(countersTable, queueIdStr);
+
+    // Only a genuinely new storm bumps the detect count. If a storm was already
+    // in progress we are resuming it, so the counters carry over untouched.
+    if (!(stats.detectCount > stats.restoreCount))
+    {
+        stats.detectCount++;
+
+        stats.txPktLast = 0;
+        stats.txDropPktLast = 0;
+        stats.rxPktLast = 0;
+        stats.rxDropPktLast = 0;
+    }
+    stats.operational = false;
+
+    baseline = hwStats;
+
+    updateQueueStats(countersTable, queueIdStr, stats);
+}
+
+void PfcWdBaseOrch::accumulateStormCounters(const shared_ptr<Table>& countersTable,
+                                            const string& queueIdStr,
+                                            PfcWdHwStats hwStats,
+                                            PfcWdHwStats& baseline,
+                                            bool periodic,
+                                            bool baselineValid)
+{
+    SWSS_LOG_ENTER();
+
+    auto stats = getQueueStats(countersTable, queueIdStr);
+
+    if (!periodic)
+    {
+        stats.restoreCount++;
+    }
+    stats.operational = !periodic;
+
+    if (baselineValid)
+    {
+        // A backward jump is read as a counter reset rather than wrapping the
+        // subtraction: the storm gets what the counter has reached since.
+        auto delta = [&](uint64_t cur, uint64_t base, const char *name) -> uint64_t
+        {
+            if (cur >= base)
+            {
+                return cur - base;
+            }
+
+            SWSS_LOG_WARN("PFC WD counter reset on queue %s: %s went from %" PRIu64 " to %" PRIu64,
+                          queueIdStr.c_str(), name, base, cur);
+            return cur;
+        };
+
+        const uint64_t dTxPkt     = delta(hwStats.txPkt,     baseline.txPkt,     "txPkt");
+        const uint64_t dTxDropPkt = delta(hwStats.txDropPkt, baseline.txDropPkt, "txDropPkt");
+        const uint64_t dRxPkt     = delta(hwStats.rxPkt,     baseline.rxPkt,     "rxPkt");
+        const uint64_t dRxDropPkt = delta(hwStats.rxDropPkt, baseline.rxDropPkt, "rxDropPkt");
+
+        stats.txPktLast     += dTxPkt;
+        stats.txDropPktLast += dTxDropPkt;
+        stats.rxPktLast     += dRxPkt;
+        stats.rxDropPktLast += dRxDropPkt;
+
+        stats.txPkt     += dTxPkt;
+        stats.txDropPkt += dTxDropPkt;
+        stats.rxPkt     += dRxPkt;
+        stats.rxDropPkt += dRxDropPkt;
+    }
+
+    baseline = hwStats;
+
+    updateQueueStats(countersTable, queueIdStr, stats);
+}

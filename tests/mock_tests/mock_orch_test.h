@@ -6,6 +6,7 @@
 #undef protected
 #include "ut_helper.h"
 #include "mock_orchagent_main.h"
+#include "gmock/gmock.h"
 #include "gtest/gtest.h"
 #include <string>
 
@@ -60,6 +61,7 @@ namespace mock_orch_test
         DashRouteOrch *m_DashRouteOrch;
         DashTunnelOrch *m_DashTunnelOrch;
         DashPortMapOrch *m_dashPortMapOrch;
+        DashMeterOrch *m_DashMeterOrch;
 
         void PrepareSai();
         void SetUp();
@@ -68,5 +70,7 @@ namespace mock_orch_test
         virtual void PostSetUp();
         virtual void PreTearDown();
         virtual void ApplySaiMock();
+        void initTestLogger(const std::string &appName = "mock_tests", int minPrio = swss::Logger::SWSS_INFO);
+        virtual DashOrch* CreateDashOrch(swss::DBConnector* app_db, const std::vector<std::string>& dash_tables, swss::DBConnector* state_db, swss::ZmqServer* zmq);
     };
 }

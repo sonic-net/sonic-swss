@@ -1,21 +1,28 @@
 #include <iostream>
+#include <memory>
 #include <inttypes.h>
+#include <poll.h>
+#include <sys/stat.h>
+#include <jemalloc/jemalloc.h>
 #include "logger.h"
+#include "routesync.h"
 #include "select.h"
 #include "selectabletimer.h"
 #include "netdispatcher.h"
 #include "netlink.h"
 #include "notificationconsumer.h"
-#include "subscriberstatetable.h"
 #include "warmRestartHelper.h"
 #include "fpmsyncd/fpmlink.h"
 #include "fpmsyncd/fpmsyncd.h"
 #include "fpmsyncd/routesync.h"
+#include "fpmsyncd/macsync.h"
 
 #include <netlink/route/route.h>
 
 using namespace std;
 using namespace swss;
+
+const char *malloc_conf = "background_thread:true";
 
 // gSelectTimeout specifies the maximum wait time in milliseconds (-1 == infinite)
 static int gSelectTimeout;
@@ -48,6 +55,18 @@ const uint32_t DEFAULT_ROUTING_RESTART_INTERVAL = 120;
 // TODO: support eoiu hold interval config
 const uint32_t DEFAULT_EOIU_HOLD_INTERVAL = 3;
 
+/* Kernel nexthop messages for MacSync; zebra's FPM nexthops reach RouteSync directly. */
+class KernelNexthopMsg : public NetMsg
+{
+public:
+    explicit KernelNexthopMsg(MacSync& macsync) : m_macsync(macsync) {}
+    void onMsg(int, struct nl_object *) override {}
+    void onMsgRaw(struct nlmsghdr *h) override { m_macsync.onKernelNexthop(h); }
+
+private:
+    MacSync& m_macsync;
+};
+
 // Check if eoiu state reached by both ipv4 and ipv6
 static bool eoiuFlagsSet(Table &bgpStateTable)
 {
@@ -77,7 +96,6 @@ int main(int argc, char **argv)
 
     DBConnector db("APPL_DB", 0);
     DBConnector cfgDb("CONFIG_DB", 0);
-    SubscriberStateTable deviceMetadataTableSubscriber(&cfgDb, CFG_DEVICE_METADATA_TABLE_NAME);
     Table deviceMetadataTable(&cfgDb, CFG_DEVICE_METADATA_TABLE_NAME);
     DBConnector applStateDb("APPL_STATE_DB", 0);
     std::unique_ptr<NotificationConsumer> routeResponseChannel;
@@ -88,16 +106,55 @@ int main(int argc, char **argv)
     DBConnector stateDb("STATE_DB", 0);
     Table bgpStateTable(&stateDb, STATE_BGP_TABLE_NAME);
 
+    MacSync macsync(&pipeline, &stateDb, &cfgDb);
+    sync.setMacSync(&macsync);
+
     NetLink netlink;
 
     netlink.registerGroup(RTNLGRP_LINK);
+    macsync.setLinkReader([&netlink]() {
+        struct pollfd pfd = {netlink.getFd(), POLLIN, 0};
+        while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
+        {
+            netlink.readData();
+        }
+    });
+
+    /* Its own socket, so routing nexthop churn does not delay link events;
+     * only fpm mode reads it. NetDispatcher runs a raw handler only for a
+     * type with no parsed one. */
+    std::unique_ptr<NetLink> nexthopNetlink;
+    KernelNexthopMsg kernelNexthop(macsync);
+    if (macsync.isFpmMode())
+    {
+        nexthopNetlink = std::make_unique<NetLink>();
+        nexthopNetlink->registerGroup(RTNLGRP_NEXTHOP);
+        NetDispatcher::getInstance().registerRawMessageHandler(RTM_NEWNEXTHOP, &kernelNexthop);
+        NetDispatcher::getInstance().registerRawMessageHandler(RTM_DELNEXTHOP, &kernelNexthop);
+        macsync.setKernelNexthopReader([&nexthopNetlink]() {
+            struct pollfd pfd = {nexthopNetlink->getFd(), POLLIN, 0};
+            while (poll(&pfd, 1, 0) > 0 && (pfd.revents & POLLIN))
+            {
+                nexthopNetlink->readData();
+            }
+        });
+    }
 
     NetDispatcher::getInstance().registerMessageHandler(RTM_NEWROUTE, &sync);
     NetDispatcher::getInstance().registerMessageHandler(RTM_DELROUTE, &sync);
     NetDispatcher::getInstance().registerMessageHandler(RTM_NEWLINK, &sync);
     NetDispatcher::getInstance().registerMessageHandler(RTM_DELLINK, &sync);
+    NetDispatcher::getInstance().registerMessageHandler(RTM_NEWTFILTER, &sync);
+    NetDispatcher::getInstance().registerMessageHandler(RTM_DELTFILTER, &sync);
 
-    rtnl_route_read_protocol_names(DefaultRtProtoPath);
+    struct stat st;
+    auto routeProtoFilePath = DefaultRtProtoPath;
+
+    if (stat(OverrideRtProtoPath, &st) == 0) {
+        routeProtoFilePath = OverrideRtProtoPath;
+    }
+
+    rtnl_route_read_protocol_names(routeProtoFilePath);
     nlmsg_set_default_size(FPM_MAX_MSG_LEN);
 
     std::string suppressionEnabledStr;
@@ -107,6 +164,7 @@ int main(int argc, char **argv)
         routeResponseChannel = std::make_unique<NotificationConsumer>(&applStateDb, routeResponseChannelName);
         sync.setSuppressionEnabled(true);
     }
+    SWSS_LOG_NOTICE("FIB suppression state: %s", suppressionEnabledStr.c_str());
 
     while (true)
     {
@@ -120,6 +178,9 @@ int main(int argc, char **argv)
             SelectableTimer eoiuCheckTimer(timespec{0, 0});
             // After eoiu flags are detected, start a hold timer before starting reconciliation.
             SelectableTimer eoiuHoldTimer(timespec{0, 0});
+            SelectableTimer macStaleTimer(timespec{0, 0});
+            SelectableTimer esDfWarmTimer(timespec{0, 0});
+            SelectableTimer esDfExpiryTimer(timespec{0, 0});
            
             /*
              * Pipeline should be flushed right away to deal with state pending
@@ -131,9 +192,17 @@ int main(int argc, char **argv)
             fpm.accept();
             cout << "Connected!" << endl;
 
+            macsync.onFpmConnected(fpm);
+
             s.addSelectable(&fpm);
             s.addSelectable(&netlink);
-            s.addSelectable(&deviceMetadataTableSubscriber);
+            if (nexthopNetlink)
+            {
+                s.addSelectable(nexthopNetlink.get());
+            }
+            s.addSelectable(macsync.getStateFdbTable());
+            s.addSelectable(macsync.getEsReAddTimer());
+            s.addSelectable(macsync.getNhgFlushTimer());
 
             if (sync.isSuppressionEnabled())
             {
@@ -142,8 +211,12 @@ int main(int argc, char **argv)
 
             /* If warm-restart feature is enabled, execute 'restoration' logic */
             bool warmStartEnabled = sync.getWarmStartHelper().checkAndStart();
+            time_t macWarmRestartTimer = 0;
             if (warmStartEnabled)
             {
+                // Reconcile writes the route tables directly on this thread.
+                sync.retireRouteCoalescer();
+
                 /* Obtain warm-restart timer defined for routing application */
                 time_t warmRestartIval = sync.getWarmStartHelper().getRestartTimer();
                 if (!warmRestartIval)
@@ -154,6 +227,7 @@ int main(int argc, char **argv)
                 {
                     warmStartTimer.setInterval(timespec{warmRestartIval, 0});
                 }
+                macWarmRestartTimer = warmRestartIval ? warmRestartIval : DEFAULT_ROUTING_RESTART_INTERVAL;
 
                 /* Execute restoration instruction and kick off warm-restart timer */
                 if (sync.getWarmStartHelper().runRestoration())
@@ -161,6 +235,14 @@ int main(int argc, char **argv)
                     warmStartTimer.start();
                     s.addSelectable(&warmStartTimer);
                     SWSS_LOG_NOTICE("Warm-Restart timer started.");
+                }
+                else
+                {
+                    /* No routes to reconcile, but the EVPN_DF_TABLE keys read at
+                     * start still wait for zebra until the timer. */
+                    esDfWarmTimer.setInterval(timespec{macWarmRestartTimer, 0});
+                    esDfWarmTimer.start();
+                    s.addSelectable(&esDfWarmTimer);
                 }
 
                 // Also start periodic eoiu check timer, first wait 5 seconds, then check every 1 second
@@ -171,17 +253,79 @@ int main(int argc, char **argv)
             }
             else
             {
+                sync.startRouteCoalescer();
                 sync.getWarmStartHelper().setState(WarmStart::WSDISABLED);
+
+                /* The EVPN_DF_TABLE keys read at start go once zebra's DF
+                 * entries have settled, as remote MACs do; see MacSync. */
+                time_t dfWait = macsync.startDfKeyExpiry();
+                if (dfWait)
+                {
+                    esDfExpiryTimer.setInterval(timespec{dfWait, 0});
+                    esDfExpiryTimer.start();
+                    s.addSelectable(&esDfExpiryTimer);
+                }
+            }
+
+            /* In a warm start MacSync's stale rows go at the warm restart timer,
+             * not at the EOIU hold, which waits only for the unicast EORs. */
+            time_t macStaleWait = macsync.markRemoteMacsStale(macWarmRestartTimer);
+            if (macStaleWait)
+            {
+                macStaleTimer.setInterval(timespec{macStaleWait, 0});
+                macStaleTimer.start();
+                s.addSelectable(&macStaleTimer);
             }
 
             gSelectTimeout = INFINITE;
+
+            /* A warm restart holds the shared pipeline until the reconcile;
+             * MacSync's writes go through its own pipeline, which is not held. */
+            auto flushWrites = [&]() {
+                if (!warmStartEnabled || sync.getWarmStartHelper().isReconciled())
+                {
+                    flushPipeline(pipeline);
+                }
+                macsync.flush();
+            };
 
             while (true)
             {
                 Selectable *temps;
 
-                /* Reading FPM messages forever (and calling "readMe" to read them) */
+                /*
+                 * Wait on every selectable: the FPM connection (whose "readMe" reads the
+                 * FPM messages), netlink, and MacSync's STATE_DB FDB_TABLE for the local
+                 * MACs to send to zebra.
+                 */
                 s.select(&temps, gSelectTimeout);
+
+                if (temps == (Selectable *)&fpm)
+                {
+                    macsync.noteFpmMessage();
+                }
+
+                /* MacSync's handlers write VXLAN_FDB_TABLE too. */
+                if (temps == (Selectable *)macsync.getStateFdbTable())
+                {
+                    macsync.processStateFdb();
+                    flushWrites();
+                    continue;
+                }
+
+                if (temps == (Selectable *)macsync.getEsReAddTimer())
+                {
+                    macsync.processEsReAdd();
+                    flushWrites();
+                    continue;
+                }
+
+                if (temps == (Selectable *)macsync.getNhgFlushTimer())
+                {
+                    macsync.processNhgFlush();
+                    flushWrites();
+                    continue;
+                }
 
                 /*
                  * Upon expiration of the warm-restart timer or eoiu Hold Timer, proceed to run the
@@ -201,11 +345,50 @@ int main(int argc, char **argv)
                     }
 
                     sync.onWarmStartEnd(applStateDb);
+                    /* The EOIU covers only the unicast families; zebra can still
+                     * send EVPN DF entries until the warm restart timer, which
+                     * stays armed when the EOIU hold fires first. */
+                    if (temps == &warmStartTimer)
+                    {
+                        macsync.onWarmStartEnd();
+                    }
 
                     // remove the one-shot timer.
                     s.removeSelectable(temps);
                     pipeline.flush();
                     SWSS_LOG_DEBUG("Pipeline flushed");
+                }
+                else if (temps == &esDfWarmTimer)
+                {
+                    macsync.onWarmStartEnd();
+                    s.removeSelectable(&esDfWarmTimer);
+                }
+                else if (temps == &esDfExpiryTimer)
+                {
+                    time_t wait = macsync.onDfKeyExpiryTimer();
+
+                    if (wait)
+                    {
+                        restartTimer(esDfExpiryTimer, timespec{wait, 0});
+                    }
+                    else
+                    {
+                        s.removeSelectable(&esDfExpiryTimer);
+                    }
+                }
+                else if (temps == &macStaleTimer)
+                {
+                    time_t wait = macsync.onStaleSweepTimer();
+
+                    if (wait)
+                    {
+                        restartTimer(macStaleTimer, timespec{wait, 0});
+                    }
+                    else
+                    {
+                        s.removeSelectable(&macStaleTimer);
+                        macsync.flush();
+                    }
                 }
                 else if (temps == &eoiuCheckTimer)
                 {
@@ -230,70 +413,13 @@ int main(int argc, char **argv)
                             s.removeSelectable(&eoiuCheckTimer);
                             continue;
                         }
-                        eoiuCheckTimer.setInterval(timespec{1, 0});
-                        // re-start eoiu check timer
-                        eoiuCheckTimer.start();
+                        restartTimer(eoiuCheckTimer, timespec{1, 0});
                         SWSS_LOG_DEBUG("Warm-Restart eoiuCheckTimer restarted");
                     }
                     else
                     {
                         s.removeSelectable(&eoiuCheckTimer);
                     }
-                }
-                else if (temps == &deviceMetadataTableSubscriber)
-                {
-                    std::deque<KeyOpFieldsValuesTuple> keyOpFvsQueue;
-                    deviceMetadataTableSubscriber.pops(keyOpFvsQueue);
-
-                    for (const auto& keyOpFvs: keyOpFvsQueue)
-                    {
-                        const auto& key = kfvKey(keyOpFvs);
-                        const auto& op = kfvOp(keyOpFvs);
-                        const auto& fvs = kfvFieldsValues(keyOpFvs);
-
-                        if (op != SET_COMMAND)
-                        {
-                            continue;
-                        }
-
-                        if (key != "localhost")
-                        {
-                            continue;
-                        }
-
-                        for (const auto& fv: fvs)
-                        {
-                            const auto& field = fvField(fv);
-                            const auto& value = fvValue(fv);
-
-                            if (field != "suppress-fib-pending")
-                            {
-                                continue;
-                            }
-
-                            bool shouldEnable = (value == "enabled");
-
-                            if (shouldEnable && !sync.isSuppressionEnabled())
-                            {
-                                routeResponseChannel = std::make_unique<NotificationConsumer>(&applStateDb, routeResponseChannelName);
-                                sync.setSuppressionEnabled(true);
-                                s.addSelectable(routeResponseChannel.get());
-                            }
-                            else if (!shouldEnable && sync.isSuppressionEnabled())
-                            {
-                                /* When disabling suppression we mark all existing routes offloaded in zebra
-                                 * as there could be some transient routes which are pending response from
-                                 * orchagent, thus such updates might be missing. Since we are disabling suppression
-                                 * we no longer care about real HW offload status and can mark all routes as offloaded
-                                 * to avoid routes stuck in suppressed state after transition. */
-                                sync.markRoutesOffloaded(db);
-
-                                sync.setSuppressionEnabled(false);
-                                s.removeSelectable(routeResponseChannel.get());
-                                routeResponseChannel.reset();
-                            }
-                        } // end for fvs
-                    } // end for keyOpFvsQueue
                 }
                 else if (routeResponseChannel && (temps == routeResponseChannel.get()))
                 {
@@ -308,14 +434,17 @@ int main(int argc, char **argv)
                         sync.onRouteResponse(key, fieldValues);
                     }
                 }
-                else if (!warmStartEnabled || sync.getWarmStartHelper().isReconciled())
+                else
                 {
-                    flushPipeline(pipeline);
+                    flushWrites();
                 }
             }
         }
         catch (FpmLink::FpmConnectionClosedException &e)
         {
+            macsync.onFpmDisconnected();
+            /* the loop does not flush MacSync's pipeline again until an event after the reconnect */
+            macsync.flush();
             cout << "Connection lost, reconnecting..." << endl;
         }
     }

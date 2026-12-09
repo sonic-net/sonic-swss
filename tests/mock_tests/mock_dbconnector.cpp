@@ -11,6 +11,10 @@
 
 namespace swss
 {
+
+    DBConnector::DBConnector(const DBConnector& other) : DBConnector(other.m_dbName, 0, false)
+    {}
+
     DBConnector::DBConnector(int dbId, const std::string &hostname, int port, unsigned int timeout) :
         m_dbId(dbId)
     {
@@ -55,6 +59,13 @@ namespace swss
             conn->fd = socket(AF_UNIX, SOCK_DGRAM, 0);
             setContext(conn);
         }
+    }
+
+    // libswsscommon's Logger and WarmStart use this overload; keep them inside the mock.
+    DBConnector::DBConnector(const std::string& dbName, unsigned int timeout, bool isTcpConn,
+                             const std::string& netns, bool authenticate)
+        : DBConnector(dbName, timeout, isTcpConn)
+    {
     }
 
     int DBConnector::getDbId() const

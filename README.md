@@ -21,6 +21,9 @@ The SWitch State Service (SWSS) is a collection of software that provides a data
 
 ## Getting Started
 
+For Bazel build commands and instructions for maintaining component targets,
+see [Building and maintaining SWSS with Bazel](tools/bazel/README.md).
+
 ### Prerequisites
 
 Install the following dependencies:
@@ -41,7 +44,7 @@ Download the folder `sonic-buildimage.vs/target/debs/{your host machine's Debian
 <img width="1022" alt="image" src="https://github.com/user-attachments/assets/1ad750eb-252c-4913-b14f-91b5533a1295">
 Extract the downloaded zip file using `unzip sonic-buildimage.vs.zip`. Then navigate to `sonic-buildimage.vs/target/debs/{Debian code name}/` and install the following Debian packages:
 ```
-sudo dpkg -i libdashapi_1.0.0_amd64.deb libnl-3-200_3.5.0-1_amd64.deb libnl-3-dev_3.5.0-1_amd64.deb libnl-cli-3-200_3.5.0-1_amd64.deb libnl-cli-3-dev_3.5.0-1_amd64.deb libnl-genl-3-200_3.5.0-1_amd64.deb libnl-genl-3-dev_3.5.0-1_amd64.deb libnl-nf-3-200_3.5.0-1_amd64.deb libnl-nf-3-dev_3.5.0-1_amd64.deb libnl-route-3-200_3.5.0-1_amd64.deb libnl-route-3-dev_3.5.0-1_amd64.deb libprotobuf32_3.21.12-3_amd64.deb libsaimetadata_1.0.0_amd64.deb  libsaimetadata-dev_1.0.0_amd64.deb libsairedis_1.0.0_amd64.deb libsairedis-dev_1.0.0_amd64.deb libsaivs_1.0.0_amd64.deb libsaivs-dev_1.0.0_amd64.deb  libswsscommon_1.0.0_amd64.deb libswsscommon-dev_1.0.0_amd64.deb libteam5_1.31-1_amd64.deb libteamdctl0_1.31-1_amd64.deb libyang_1.0.73_amd64.deb libyang-dev_1.0.73_amd64.deb python3-swsscommon_1.0.0_amd64.deb
+sudo dpkg -i libdashapi_1.0.0_amd64.deb libnl-3-200_3.5.0-1_amd64.deb libnl-3-dev_3.5.0-1_amd64.deb libnl-cli-3-200_3.5.0-1_amd64.deb libnl-cli-3-dev_3.5.0-1_amd64.deb libnl-genl-3-200_3.5.0-1_amd64.deb libnl-genl-3-dev_3.5.0-1_amd64.deb libnl-nf-3-200_3.5.0-1_amd64.deb libnl-nf-3-dev_3.5.0-1_amd64.deb libnl-route-3-200_3.5.0-1_amd64.deb libnl-route-3-dev_3.5.0-1_amd64.deb libprotobuf32_3.21.12-3_amd64.deb libsaimetadata_1.0.0_amd64.deb  libsaimetadata-dev_1.0.0_amd64.deb libsairedis_1.0.0_amd64.deb libsairedis-dev_1.0.0_amd64.deb libsaivs_1.0.0_amd64.deb libsaivs-dev_1.0.0_amd64.deb  libswsscommon_1.0.0_amd64.deb libswsscommon-dev_1.0.0_amd64.deb libteam5_1.31-1_amd64.deb libteamdctl0_1.31-1_amd64.deb libyang3_*_amd64.deb libyang-dev_3*_amd64.deb python3-swsscommon_1.0.0_amd64.deb
 ```
 **Note:** You can also [build these packages yourself (for the VS platform)](https://github.com/sonic-net/sonic-buildimage/blob/master/README.md).
 
@@ -78,6 +81,57 @@ You can also build a debian package using:
 ./autogen.sh
 fakeroot debian/rules binary
 ```
+## Direct ACL DSCP rewrite
+
+Custom ACL table types can include `DSCP_ACTION` in their `actions` list.
+Rules in those tables accept `DSCP_ACTION` values from `0` to `63`, independently
+of `PACKET_ACTION`. The action rewrites the DSCP field directly at the table's
+ingress or egress stage; it does not allocate metadata or create an additional
+egress table. The ASIC/SAI must support `SET_DSCP` at the selected stage.
+
+DSCP rewriting alone does not reclassify the packet's internal traffic class.
+To select the queue associated with the rewritten DSCP, also declare `TC_ACTION`
+in the custom table type and set it on the rule to the corresponding traffic
+class from the ingress port's effective `DSCP_TO_TC_MAP`. The egress port's
+`TC_TO_QUEUE_MAP` then determines the queue. `TC_ACTION` accepts values from `0`
+to `255`, may be used independently or with `DSCP_ACTION` and `PACKET_ACTION`,
+and requires SAI `SET_TC` support at the selected stage. Usable traffic classes
+and whether a stage can affect queue selection are platform-dependent. SWSS
+does not infer `TC_ACTION` or update it automatically when QoS maps change.
+
+For example, the following CONFIG_DB entries classify IPv4 packets by destination
+and rewrite their DSCP to 46 at ingress:
+
+```json
+{
+    "ACL_TABLE_TYPE": {
+        "DSCP_REWRITE": {
+            "matches": ["DST_IP"],
+            "bind_points": ["PORT"],
+            "actions": ["DSCP_ACTION"]
+        }
+    },
+    "ACL_TABLE": {
+        "DSCP_REWRITE": {
+            "type": "DSCP_REWRITE",
+            "stage": "ingress",
+            "ports": ["Ethernet0"]
+        }
+    },
+    "ACL_RULE": {
+        "DSCP_REWRITE|RULE1": {
+            "PRIORITY": "1000",
+            "DST_IP": "192.0.2.0/24",
+            "DSCP_ACTION": "46"
+        }
+    }
+}
+```
+
+Use IPv6 match fields such as `DST_IPV6` in the custom table type and rule for
+IPv6 traffic. Existing `UNDERLAY_SET_DSCP` and `UNDERLAY_SET_DSCPV6` tables retain
+their metadata-based ingress-to-egress behavior.
+
 ## Common issues
 
 #### Cannot find `libboost-serialization1.74.0`
@@ -156,4 +210,3 @@ For example:
 * Push your changes to your private fork and do "pull-request" to this repository
 * Use a pull request to do code review
 * Use issues to keep track of what is going on
-
