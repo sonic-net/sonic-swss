@@ -549,9 +549,9 @@ bool NeighOrch::hasSyncdNextHop(const NextHopKey &nexthop)
 
 // Check-before-use: the caller is about to use the next hop and needs it to
 // exist. Returns whether a usable next hop is available for the key (including
-// a MuxOrch tunnel override). When on-demand creation is enabled this also
-// creates the neighbor's own next hop if it is missing; creation is wired in a
-// later change, so for now this matches the legacy hasNextHop() behavior.
+// a MuxOrch tunnel override). When on-demand creation is enabled and the
+// neighbor's own next hop is missing, create it now. With the gate off this is
+// a read-only check, identical to the legacy hasNextHop() behavior.
 bool NeighOrch::ensureNextHop(const NextHopKey &nexthop)
 {
     // First check if mux has NH
@@ -562,16 +562,61 @@ bool NeighOrch::ensureNextHop(const NextHopKey &nexthop)
         return true;
     }
 
-    return m_syncdNextHops.find(nexthop) != m_syncdNextHops.end();
+    if (m_syncdNextHops.find(nexthop) != m_syncdNextHops.end())
+    {
+        return true;
+    }
+
+    // Gate off: returns false without creating (read-only).
+    return createDelayedNextHop(nexthop);
 }
 
 // Like ensureNextHop(), but concerns only the neighbor's own next hop and
 // ignores any MuxOrch tunnel override. Used by call sites that then read the
-// local next-hop id (getLocalNextHopId()). Creation is wired in a later change,
-// so for now this is a read-only existence check of the neighbor's own object.
+// local next-hop id (getLocalNextHopId()). When on-demand creation is enabled
+// and the neighbor's own next hop is missing, create it now; read-only with the
+// gate off.
 bool NeighOrch::ensureLocalNextHop(const NextHopKey &nexthop)
 {
-    return m_syncdNextHops.find(nexthop) != m_syncdNextHops.end();
+    if (m_syncdNextHops.find(nexthop) != m_syncdNextHops.end())
+    {
+        return true;
+    }
+
+    return createDelayedNextHop(nexthop);
+}
+
+// Create a resolved neighbor's own next hop on first use. On-demand creation is
+// opt-in (boot-time gate): with the gate off this does nothing and returns
+// false, so the enclosing ensure*NextHop() stays a read-only check. Only a
+// neighbor already resolved in hardware is eligible; the next hop itself is
+// built by the shared addNextHop() path (CRM, router-interface ref count,
+// pending-resolution cleanup, port-down flag replay).
+bool NeighOrch::createDelayedNextHop(const NextHopKey &nexthop)
+{
+    if (!m_delayedNextHopCreation)
+    {
+        return false;
+    }
+
+    // The neighbor table is keyed by IP and interface; any MPLS label on the
+    // next hop key is not part of the neighbor lookup.
+    NeighborEntry entry = { nexthop.ip_address, nexthop.alias };
+    if (!isHwConfigured(entry))
+    {
+        return false;
+    }
+
+    NeighborContext ctx(nexthop);
+    if (!addNextHop(ctx))
+    {
+        SWSS_LOG_WARN("On-demand next hop creation failed for %s",
+                      nexthop.to_string().c_str());
+        return false;
+    }
+
+    SWSS_LOG_INFO("Created next hop %s on demand", nexthop.to_string().c_str());
+    return true;
 }
 
 // Check if the underlying neighbor is resolved for a given next hop key.
@@ -1819,7 +1864,24 @@ bool NeighOrch::addNeighbor(NeighborContext& ctx)
 
         auto nhKey = NextHopKey(ip_address, alias);
 
-        if (!addNextHop(ctx))
+        // On-demand creation (gate on): a resolved non-prefix neighbor does not
+        // get its own next hop here. The next hop is built the first time a
+        // route or group references it (ensureNextHop/ensureLocalNextHop). Still
+        // clear the pending ARP-resolution request that addNextHop() would have
+        // cleared. prefix_route neighbors always create eagerly (the prefix
+        // route below needs the next-hop id). FgNhgOrch notification and the
+        // BFD down-flag replay happen when the next hop is actually created.
+        if (m_delayedNextHopCreation && !prefix_route)
+        {
+            if (m_neighborToResolve.find(nhKey) != m_neighborToResolve.end())
+            {
+                clearResolvedNeighborEntry(nhKey);
+                m_neighborToResolve.erase(nhKey);
+                SWSS_LOG_INFO("Resolved neighbor %s; next hop deferred (on-demand)",
+                              nhKey.to_string().c_str());
+            }
+        }
+        else if (!addNextHop(ctx))
         {
             status = sai_neighbor_api->remove_neighbor_entry(&neighbor_entry);
             if (status != SAI_STATUS_SUCCESS)

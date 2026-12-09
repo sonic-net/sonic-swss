@@ -198,6 +198,12 @@ private:
     // hasSyncdNextHop (read-only teardown), or isNeighborResolved.
     bool hasNextHop(const NextHopKey&);
 
+    // On-demand creation (gate on): create a resolved neighbor's own next hop
+    // the first time a route or group references it. Returns false (and does
+    // nothing) when the gate is off or the neighbor is not yet resolved in
+    // hardware.
+    bool createDelayedNextHop(const NextHopKey&);
+
     bool removeNextHop(const IpAddress&, const string&);
     bool processBulkAddNextHop(NeighborContext&);
 
