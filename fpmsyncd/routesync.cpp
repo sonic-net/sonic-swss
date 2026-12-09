@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <linux/pkt_cls.h>
 #include <linux/nexthop.h>
+#include <yaml-cpp/yaml.h>
 #include <linux/lwtunnel.h>
 #include <linux/rtnetlink.h>
 #include <linux/seg6_iptunnel.h>
@@ -189,9 +190,25 @@ RouteSync::RouteSync(RedisPipeline *pipeline) :
     m_warmStartHelper.registerTable(pipeline, &m_evpn_shlTable, m_evpn_shlTable.getTableName());
     m_warmStartHelper.registerTable(pipeline, &m_evpn_dfTable, m_evpn_dfTable.getTableName());
     m_warmStartHelper.registerTable(pipeline, &m_evpn_esBackupNhgTable, m_evpn_esBackupNhgTable.getTableName());
+    /* Label routes are reconciled into LABEL_ROUTE_TABLE, not ROUTE_TABLE */
+    m_warmStartHelper.registerTable(pipeline, m_label_routeTable.get(), APP_LABEL_ROUTE_TABLE_NAME);
     m_nl_sock = nl_socket_alloc();
     nl_connect(m_nl_sock, NETLINK_ROUTE);
     rtnl_link_alloc_cache(m_nl_sock, AF_UNSPEC, &m_link_cache);
+
+    YAML::Node root;
+    try
+    {
+        root = YAML::LoadFile("/etc/sonic/constants.yml");
+        route_tag_not_to_appdb = root["constants"]["bgp"]["route_do_not_send_appdb_tag"].as<int>();
+        route_tag_fallback_to_default_route = root["constants"]["bgp"]["route_eligible_for_fallback_to_default_tag"].as<int>();
+    }
+    catch (const exception &e)
+    {
+        cout << "Exception \"" << e.what() << "\" had been thrown in daemon in loading constants.yml" << endl;
+        route_tag_not_to_appdb = 0xffffffff;
+        route_tag_fallback_to_default_route = 0xffffffff;
+    }
 
     // On the ZMQ route path, steady-state route/label-route writes are coalesced
     // and drained in batches by a dedicated send thread, so ingest never blocks
@@ -1267,6 +1284,9 @@ RouteTableFieldValueTupleWrapper::fieldValueTupleVector() {
     }
     if (nbZmqEnabled || includeEmptyFields || seg_src != string()) {
         fvVector.push_back(FieldValueTuple("seg_src", seg_src.c_str()));
+    }
+    if (nbZmqEnabled || includeEmptyFields || fallback_to_default_route != string("false")) {
+        fvVector.push_back(FieldValueTuple("fallback_to_default_route", fallback_to_default_route.c_str()));
     }
     // Return value optimization will avoid copy of the following vector
     return fvVector;
@@ -2429,6 +2449,11 @@ void RouteSync::onEvpnDfMsg(struct nlmsghdr *h, int len)
              df_msg->edm_vid,
              if_name);
 
+    if (m_macsync && strcmp(if_name, ifname_unknown) != 0)
+    {
+        m_macsync->onEsPortVlan(df_entry_key, h->nlmsg_type == RTM_FPM_ADD_EVPN_DF);
+    }
+
     if (h->nlmsg_type == RTM_FPM_DEL_EVPN_DF)
     {
         if (!warmRestartInProgress)
@@ -2672,6 +2697,15 @@ void RouteSync::onMsg(int nlmsg_type, struct nl_object *obj)
     if (nlmsg_type == RTM_NEWLINK || nlmsg_type == RTM_DELLINK)
     {
         nl_cache_refill(m_nl_sock, m_link_cache);
+
+        /* AF_BRIDGE carries a port leaving the bridge, not the netdev going away. */
+        struct rtnl_link *link = (struct rtnl_link *)obj;
+        const char *type = rtnl_link_get_type(link);
+        if (nlmsg_type == RTM_DELLINK && m_macsync && rtnl_link_get_family(link) != AF_BRIDGE &&
+            type && strcmp(type, "vxlan") == 0 && rtnl_link_get_name(link))
+        {
+            m_macsync->onVxlanLinkDel(rtnl_link_get_name(link));
+        }
         return;
     }
 
@@ -2730,6 +2764,8 @@ void RouteSync::onRouteMsg(int nlmsg_type, struct nl_object *obj, char *vrf)
     struct rtnl_route *route_obj = (struct rtnl_route *)obj;
     struct nl_addr *dip;
     char destipprefix[IFNAMSIZ + MAX_ADDR_SIZE + 2] = {0};
+    uint32_t tag = 0;
+    bool route_eligible_for_fallback_to_default_route = false;
 
     if (vrf)
     {
@@ -2755,6 +2791,13 @@ void RouteSync::onRouteMsg(int nlmsg_type, struct nl_object *obj, char *vrf)
         memcpy(destipprefix, vrf, strlen(vrf));
         destipprefix[strlen(vrf)] = ':';
     }
+
+    tag = rtnl_route_get_priority(route_obj);
+
+    if (tag == route_tag_not_to_appdb)
+        return;
+    else if (tag == route_tag_fallback_to_default_route)
+        route_eligible_for_fallback_to_default_route = true;
 
     dip = rtnl_route_get_dst(route_obj);
     nl_addr2str(dip, destipprefix + strlen(destipprefix), MAX_ADDR_SIZE);
@@ -2905,6 +2948,11 @@ void RouteSync::onRouteMsg(int nlmsg_type, struct nl_object *obj, char *vrf)
             SWSS_LOG_DEBUG("msgtype: %d, DestIP: %s, weights: %s", nlmsg_type, destipprefix, weights.c_str());
 
         }
+    }
+
+    if (route_eligible_for_fallback_to_default_route)
+    {
+        fvw.fallback_to_default_route = "true";
     }
 
     setRouteWithWarmRestart(fvw, *m_routeTable);
@@ -3276,9 +3324,9 @@ void RouteSync::onLabelRouteMsg(int nlmsg_type, struct nl_object *obj)
     if (nlmsg_type == RTM_DELROUTE)
     {
         SWSS_LOG_INFO("LabelRouteTable del msg: %s", destaddr);
-        delWithWarmRestart(
+        delTableWithWarmRestart(
             LabelRouteTableFieldValueTupleWrapper{std::move(destaddr), std::string(), isNbZmqEnabled()},
-            *m_label_routeTable);
+            *m_label_routeTable, APP_LABEL_ROUTE_TABLE_NAME);
         return;
     }
     else if (nlmsg_type != RTM_NEWROUTE)
@@ -3310,7 +3358,7 @@ void RouteSync::onLabelRouteMsg(int nlmsg_type, struct nl_object *obj)
             SWSS_LOG_INFO("LabelRouteTable set blackhole msg: %s", destaddr);
             LabelRouteTableFieldValueTupleWrapper fvw{std::move(destaddr), std::move(proto_str), isNbZmqEnabled()};
             fvw.blackhole = "true";
-            setRouteWithWarmRestart(fvw, *m_label_routeTable);
+            setTableWithWarmRestart(fvw, *m_label_routeTable, APP_LABEL_ROUTE_TABLE_NAME);
             return;
         }
         case RTN_UNICAST:
@@ -3350,7 +3398,7 @@ void RouteSync::onLabelRouteMsg(int nlmsg_type, struct nl_object *obj)
         fvw.mpls_nh = std::move(mpls_list);
     }
 
-    setRouteWithWarmRestart(fvw, *m_label_routeTable);
+    setTableWithWarmRestart(fvw, *m_label_routeTable, APP_LABEL_ROUTE_TABLE_NAME);
 }
 
 /*
@@ -4110,7 +4158,6 @@ void RouteSync::getNextHopGroupFields(const NextHopGroup& nhg, string& nexthops,
         }
     }
 }
-
 
 /*
  * generate the database fields.
