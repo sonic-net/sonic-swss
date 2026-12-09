@@ -38,6 +38,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 routeorch_ut.cpp \
                 nhgorch_replace_ut.cpp \
                 qosorch_ut.cpp \
+                bufferhelper_ut.cpp \
                 bufferorch_ut.cpp \
                 buffermgrdyn_ut.cpp \
                 fdborch/flush_syncd_notif_ut.cpp \
@@ -61,6 +62,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 mock_redisreply.cpp \
                 mock_sai_api.cpp \
                 bulker_ut.cpp \
+                bulker_failure_ut.cpp \
                 portmgr_ut.cpp \
                 sflowmgrd_ut.cpp \
                 policerorch_ut.cpp \
