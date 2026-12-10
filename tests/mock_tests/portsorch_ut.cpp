@@ -6003,6 +6003,238 @@ namespace portsorch_test
         ASSERT_FALSE(gPortsOrch->getPort("Vlan200", vlan));
     }
 
+    struct GearboxKeyTest : public PortsOrchTest
+    {
+        void loadGearboxMaps(Table &table)
+        {
+            GearboxUtils gearbox;
+            gPortsOrch->m_gearboxInterfaceMap = gearbox.loadInterfaceMap(&table);
+            gPortsOrch->m_gearboxPortMap = gearbox.loadPortMap(&table);
+        }
+    };
+
+    TEST_F(GearboxKeyTest, LoadedBreakoutPortsResolveThroughInterfaceName)
+    {
+        Table table(m_app_db.get(), "_GEARBOX_KEY_TEST_TABLE");
+        table.set("interface:Eth1/1", {
+            {"name", "Ethernet0"}, {"alias", "Eth1/1"}, {"index", "0"},
+            {"phy_id", "1"}, {"system_lanes", "38,39"}, {"line_lanes", "30,31"}});
+        table.set("interface:Eth1/2", {
+            {"name", "Ethernet4"}, {"alias", "Eth1/2"}, {"index", "0"},
+            {"phy_id", "1"}, {"system_lanes", "40,41"}, {"line_lanes", "32,33"}});
+        // Match PhyParser output: PHY ports have an alias but no name field.
+        table.set("phy:1:ports:Eth1/1", {
+            {"alias", "Eth1/1"}, {"index", "0"},
+            {"system_speed", "25000"}, {"system_fec", "fc"},
+            {"line_speed", "25000"}, {"line_fec", "fc"}});
+        table.set("phy:1:ports:Eth1/2", {
+            {"alias", "Eth1/2"}, {"index", "0"},
+            {"system_speed", "50000"}, {"system_fec", "rs"},
+            {"line_speed", "50000"}, {"line_fec", "rs"}});
+        loadGearboxMaps(table);
+
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap.size(), 2u);
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.size(), 2u);
+        const vector<string> names = {"Ethernet0", "Ethernet4"};
+        const vector<string> aliases = {"Eth1/1", "Eth1/2"};
+        const vector<int> speeds = {25000, 50000};
+        const vector<string> fecs = {"fc", "rs"};
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            Port port = {};
+            port.m_alias = names[i];
+            port.m_index = 0;
+            ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), aliases[i]);
+            ASSERT_EQ(gPortsOrch->gearboxPortKey(port), aliases[i]);
+            const auto &phy_port = gPortsOrch->m_gearboxPortMap.at(
+                gPortsOrch->gearboxPortKey(port));
+            ASSERT_TRUE(phy_port.name.empty());
+            ASSERT_EQ(phy_port.system_speed, speeds[i]);
+            ASSERT_EQ(phy_port.line_speed, speeds[i]);
+            ASSERT_EQ(phy_port.system_fec, fecs[i]);
+            ASSERT_EQ(phy_port.line_fec, fecs[i]);
+        }
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.count("0"), 0u);
+    }
+
+    TEST_F(GearboxKeyTest, LoadedLegacyPortsRetainNumericFallback)
+    {
+        Table table(m_app_db.get(), "_GEARBOX_KEY_TEST_TABLE");
+        // CONFIG_DB forwarding may supply no alias, or an empty alias.
+        table.set("interface:0", {
+            {"name", "Ethernet0"}, {"index", "0"}, {"phy_id", "1"}});
+        table.set("interface:1", {
+            {"name", "Ethernet4"}, {"alias", ""}, {"index", "1"}, {"phy_id", "1"}});
+        table.set("phy:1:ports:0", {
+            {"index", "0"}, {"system_speed", "25000"}, {"system_fec", "fc"}});
+        table.set("phy:1:ports:1", {
+            {"alias", ""}, {"index", "1"}, {"system_speed", "50000"}, {"system_fec", "rs"}});
+        loadGearboxMaps(table);
+
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap.size(), 2u);
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.size(), 2u);
+        const vector<string> names = {"Ethernet0", "Ethernet4"};
+        const vector<int> speeds = {25000, 50000};
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            Port port = {};
+            port.m_alias = names[i];
+            port.m_index = static_cast<int>(i);
+            const string key = to_string(i);
+            ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), key);
+            ASSERT_EQ(gPortsOrch->gearboxPortKey(port), key);
+            ASSERT_EQ(gPortsOrch->m_gearboxPortMap.at(key).system_speed, speeds[i]);
+        }
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap.count(""), 0u);
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.count(""), 0u);
+    }
+
+    TEST_F(GearboxKeyTest, LoadedLegacyPhyPortFallsBackAfterInterfaceAlias)
+    {
+        Table table(m_app_db.get(), "_GEARBOX_KEY_TEST_TABLE");
+        table.set("interface:Eth1/1", {
+            {"name", "Ethernet0"}, {"alias", "Eth1/1"}, {"index", "0"}, {"phy_id", "1"}});
+        table.set("phy:1:ports:0", {
+            {"index", "0"}, {"system_speed", "25000"}, {"system_fec", "rs"}});
+        loadGearboxMaps(table);
+
+        Port port = {};
+        port.m_alias = "Ethernet0";
+        port.m_index = 0;
+        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), "Eth1/1");
+        ASSERT_EQ(gPortsOrch->gearboxPortKey(port), "0");
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.at("0").system_speed, 25000);
+    }
+
+    TEST_F(GearboxKeyTest, InterfaceKeyUsesAliasWhenPresent)
+    {
+        gearbox_interface_t intf = {};
+        intf.alias = "Eth1/1";
+        intf.index = 0;
+        intf.phy_id = 1;
+        gPortsOrch->m_gearboxInterfaceMap["Eth1/1"] = intf;
+
+        Port port = {};
+        port.m_alias = "Eth1/1";
+        port.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), "Eth1/1");
+
+        gPortsOrch->m_gearboxInterfaceMap.clear();
+    }
+
+    TEST_F(GearboxKeyTest, InterfaceKeyFallsBackToIndex)
+    {
+        gearbox_interface_t intf = {};
+        intf.alias = "0";
+        intf.index = 0;
+        intf.phy_id = 1;
+        gPortsOrch->m_gearboxInterfaceMap["0"] = intf;
+
+        Port port = {};
+        port.m_alias = "Ethernet0";
+        port.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), "0");
+
+        gPortsOrch->m_gearboxInterfaceMap.clear();
+    }
+
+    TEST_F(GearboxKeyTest, PortKeyUsesAliasWhenPresent)
+    {
+        gearbox_port_t gport = {};
+        gport.alias = "Eth1/1";
+        gport.index = 0;
+        gPortsOrch->m_gearboxPortMap["Eth1/1"] = gport;
+
+        Port port = {};
+        port.m_alias = "Eth1/1";
+        port.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxPortKey(port), "Eth1/1");
+
+        gPortsOrch->m_gearboxPortMap.clear();
+    }
+
+    TEST_F(GearboxKeyTest, PortKeyFallsBackToIndex)
+    {
+        gearbox_port_t gport = {};
+        gport.alias = "0";
+        gport.index = 0;
+        gPortsOrch->m_gearboxPortMap["0"] = gport;
+
+        Port port = {};
+        port.m_alias = "Ethernet0";
+        port.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxPortKey(port), "0");
+
+        gPortsOrch->m_gearboxPortMap.clear();
+    }
+
+    TEST_F(GearboxKeyTest, BreakoutTwoInterfacesSameIndexDistinctAlias)
+    {
+        gearbox_interface_t intf1 = {};
+        intf1.alias = "Eth1/1";
+        intf1.index = 0;
+        intf1.phy_id = 1;
+
+        gearbox_interface_t intf2 = {};
+        intf2.alias = "Eth1/2";
+        intf2.index = 0;
+        intf2.phy_id = 1;
+
+        gPortsOrch->m_gearboxInterfaceMap["Eth1/1"] = intf1;
+        gPortsOrch->m_gearboxInterfaceMap["Eth1/2"] = intf2;
+
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap.size(), 2u);
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap["Eth1/1"].index, 0);
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap["Eth1/2"].index, 0);
+
+        Port port1 = {};
+        port1.m_alias = "Eth1/1";
+        port1.m_index = 0;
+
+        Port port2 = {};
+        port2.m_alias = "Eth1/2";
+        port2.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port1), "Eth1/1");
+        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port2), "Eth1/2");
+
+        gPortsOrch->m_gearboxInterfaceMap.clear();
+    }
+
+    TEST_F(GearboxKeyTest, BreakoutTwoPortsSameIndexDistinctAlias)
+    {
+        gearbox_port_t gport1 = {};
+        gport1.alias = "Eth1/1";
+        gport1.index = 0;
+
+        gearbox_port_t gport2 = {};
+        gport2.alias = "Eth1/2";
+        gport2.index = 0;
+
+        gPortsOrch->m_gearboxPortMap["Eth1/1"] = gport1;
+        gPortsOrch->m_gearboxPortMap["Eth1/2"] = gport2;
+
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.size(), 2u);
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap["Eth1/1"].index, 0);
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap["Eth1/2"].index, 0);
+
+        Port port1 = {};
+        port1.m_alias = "Eth1/1";
+        port1.m_index = 0;
+
+        Port port2 = {};
+        port2.m_alias = "Eth1/2";
+        port2.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxPortKey(port1), "Eth1/1");
+        ASSERT_EQ(gPortsOrch->gearboxPortKey(port2), "Eth1/2");
+
+        gPortsOrch->m_gearboxPortMap.clear();
+    }
 // ============================================================================
 // PFC Hardware Watchdog Tests
 // ============================================================================
@@ -7056,136 +7288,4 @@ TEST_F(PfcWdHwOrchTest, SAIFailureQueueDldr)
     resetPfcWdFailureFlags();
 }
 
-
-    struct GearboxKeyTest : public PortsOrchTest {};
-
-    TEST_F(GearboxKeyTest, InterfaceKeyUsesAliasWhenPresent)
-    {
-        gearbox_interface_t intf = {};
-        intf.alias = "Eth1/1";
-        intf.index = 0;
-        intf.phy_id = 1;
-        gPortsOrch->m_gearboxInterfaceMap["Eth1/1"] = intf;
-
-        Port port = {};
-        port.m_alias = "Eth1/1";
-        port.m_index = 0;
-
-        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), "Eth1/1");
-
-        gPortsOrch->m_gearboxInterfaceMap.clear();
-    }
-
-    TEST_F(GearboxKeyTest, InterfaceKeyFallsBackToIndex)
-    {
-        gearbox_interface_t intf = {};
-        intf.alias = "0";
-        intf.index = 0;
-        intf.phy_id = 1;
-        gPortsOrch->m_gearboxInterfaceMap["0"] = intf;
-
-        Port port = {};
-        port.m_alias = "Ethernet0";
-        port.m_index = 0;
-
-        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), "0");
-
-        gPortsOrch->m_gearboxInterfaceMap.clear();
-    }
-
-    TEST_F(GearboxKeyTest, PortKeyUsesAliasWhenPresent)
-    {
-        gearbox_port_t gport = {};
-        gport.alias = "Eth1/1";
-        gport.index = 0;
-        gPortsOrch->m_gearboxPortMap["Eth1/1"] = gport;
-
-        Port port = {};
-        port.m_alias = "Eth1/1";
-        port.m_index = 0;
-
-        ASSERT_EQ(gPortsOrch->gearboxPortKey(port), "Eth1/1");
-
-        gPortsOrch->m_gearboxPortMap.clear();
-    }
-
-    TEST_F(GearboxKeyTest, PortKeyFallsBackToIndex)
-    {
-        gearbox_port_t gport = {};
-        gport.alias = "0";
-        gport.index = 0;
-        gPortsOrch->m_gearboxPortMap["0"] = gport;
-
-        Port port = {};
-        port.m_alias = "Ethernet0";
-        port.m_index = 0;
-
-        ASSERT_EQ(gPortsOrch->gearboxPortKey(port), "0");
-
-        gPortsOrch->m_gearboxPortMap.clear();
-    }
-
-    TEST_F(GearboxKeyTest, BreakoutTwoInterfacesSameIndexDistinctAlias)
-    {
-        gearbox_interface_t intf1 = {};
-        intf1.alias = "Eth1/1";
-        intf1.index = 0;
-        intf1.phy_id = 1;
-
-        gearbox_interface_t intf2 = {};
-        intf2.alias = "Eth1/2";
-        intf2.index = 0;
-        intf2.phy_id = 1;
-
-        gPortsOrch->m_gearboxInterfaceMap["Eth1/1"] = intf1;
-        gPortsOrch->m_gearboxInterfaceMap["Eth1/2"] = intf2;
-
-        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap.size(), 2u);
-        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap["Eth1/1"].index, 0);
-        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap["Eth1/2"].index, 0);
-
-        Port port1 = {};
-        port1.m_alias = "Eth1/1";
-        port1.m_index = 0;
-
-        Port port2 = {};
-        port2.m_alias = "Eth1/2";
-        port2.m_index = 0;
-
-        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port1), "Eth1/1");
-        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port2), "Eth1/2");
-
-        gPortsOrch->m_gearboxInterfaceMap.clear();
-    }
-
-    TEST_F(GearboxKeyTest, BreakoutTwoPortsSameIndexDistinctAlias)
-    {
-        gearbox_port_t gport1 = {};
-        gport1.alias = "Eth1/1";
-        gport1.index = 0;
-
-        gearbox_port_t gport2 = {};
-        gport2.alias = "Eth1/2";
-        gport2.index = 0;
-
-        gPortsOrch->m_gearboxPortMap["Eth1/1"] = gport1;
-        gPortsOrch->m_gearboxPortMap["Eth1/2"] = gport2;
-
-        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.size(), 2u);
-        ASSERT_EQ(gPortsOrch->m_gearboxPortMap["Eth1/1"].index, 0);
-        ASSERT_EQ(gPortsOrch->m_gearboxPortMap["Eth1/2"].index, 0);
-
-        Port port1 = {};
-        port1.m_alias = "Eth1/1";
-        port1.m_index = 0;
-
-        Port port2 = {};
-        port2.m_alias = "Eth1/2";
-        port2.m_index = 0;
-
-        ASSERT_EQ(gPortsOrch->gearboxPortKey(port1), "Eth1/1");
-        ASSERT_EQ(gPortsOrch->gearboxPortKey(port2), "Eth1/2");
-
-        gPortsOrch->m_gearboxPortMap.clear();
-    }
 }

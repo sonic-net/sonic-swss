@@ -11109,6 +11109,16 @@ std::string PortsOrch::gearboxPortKey(const Port &port) const
             return entry.first;
         }
     }
+
+    // PHY JSON records do not carry the canonical port name. Resolve it
+    // through the interface map, which uses the same alias as the PHY port.
+    const auto intf = m_gearboxInterfaceMap.find(gearboxInterfaceKey(port));
+    if (intf != m_gearboxInterfaceMap.end() &&
+        m_gearboxPortMap.find(intf->first) != m_gearboxPortMap.end())
+    {
+        return intf->first;
+    }
+
     return std::to_string(port.m_index);
 }
 
