@@ -896,6 +896,43 @@ namespace shlorch_test
         EXPECT_EQ(gShlOrch->getIsolationGroupCount(), 0);
     }
 
+    /*
+     * A SET that changes an applied entry's list, taken in one batch with a DEL of the key, arrives as the DEL
+     * alone: the DEL releases only the vteps that were applied, and the SET's new vtep never gets a group.
+     */
+    TEST_F(ShlOrchTest, ShlSetDelOfAppliedEntryTest)
+    {
+        Table shlTable = Table(m_app_db.get(), APP_EVPN_SPLIT_HORIZON_TABLE_NAME);
+        auto consumer = dynamic_cast<Consumer *>(gShlOrch->getExecutor(APP_EVPN_SPLIT_HORIZON_TABLE_NAME));
+
+        shlTable.set("Vlan10:Ethernet4", {
+            {"vteps", "2.2.2.2"}
+        });
+
+        alloc_index = 0;
+        oid_values[0] = isolation_group_ids[VTEP_REMOTE_IP_2];
+        oid_values[1] = isolation_group_ids[VTEP_REMOTE_IP_3];
+
+        gShlOrch->addExistingData(&shlTable);
+        static_cast<Orch *>(gShlOrch)->doTask();
+
+        ASSERT_EQ(gShlOrch->getVtepsListCount(), 1);
+        ASSERT_EQ(gShlOrch->getIsolationGroupCount(), 1);
+        ASSERT_EQ(gShlOrch->getIsolationGroup(VTEP_REMOTE_IP_2)->getNumOfMembers(), 1);
+
+        consumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{
+            {"Vlan10:Ethernet4", "SET", {{"vteps", "2.2.2.2,3.3.3.3"}}},
+            {"Vlan10:Ethernet4", "DEL", {}}
+        });
+        static_cast<Orch *>(gShlOrch)->doTask();
+
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        EXPECT_EQ(gShlOrch->getIsolationGroupCount(), 0);
+        EXPECT_EQ(gShlOrch->getIsolationGroup(VTEP_REMOTE_IP_3), nullptr);
+        EXPECT_EQ(gShlOrch->getVtepsListCount(), 0);
+        EXPECT_EQ(live_isolation_groups, 0);
+    }
+
     TEST_F(ShlOrchTest, ShlPortNotReadyTest)
     {
         // Clean up any existing isolation groups first
