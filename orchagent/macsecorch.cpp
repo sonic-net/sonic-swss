@@ -2202,10 +2202,16 @@ task_process_status MACsecOrch::deleteMACsecSC(
         deleteMACsecSA(port_sci_an, direction);
     }
 
-    // Release the flow even if the SC was left attached without SAs; a flow still
-    // bound to an ACL entry can't be removed.
-    setMACsecFlowActive(ctx.get_macsec_sc()->m_entry_id, ctx.get_macsec_sc()->m_flow_id, false);
-    deleteMACsecACLEntry(ctx.get_macsec_sc()->m_entry_id);
+    // Detach the flow from the ACL even if the SC was left attached without SAs.
+    // A flow still bound to an ACL entry can't be removed.
+    if (!setMACsecFlowActive(ctx.get_macsec_sc()->m_entry_id, ctx.get_macsec_sc()->m_flow_id, false))
+    {
+        SWSS_LOG_WARN("Cannot detach the MACsec flow of SC %s from its ACL entry", port_sci.c_str());
+    }
+    if (!deleteMACsecACLEntry(ctx.get_macsec_sc()->m_entry_id))
+    {
+        SWSS_LOG_WARN("Cannot delete the ACL entry of MACsec SC %s", port_sci.c_str());
+    }
     ctx.get_acl_table()->m_available_acl_priorities.insert(ctx.get_macsec_sc()->m_acl_priority);
 
     if (!deleteMACsecSC(ctx.get_macsec_sc()->m_sc_id))
