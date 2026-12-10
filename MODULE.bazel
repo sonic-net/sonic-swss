@@ -43,14 +43,16 @@ bazel_dep(
     repo_name = "sonic_sairedis",
 )
 bazel_dep(
-    name = "sonic-rust-deps",
-    version = "0.0.5-4064a814e8530300a7acbad4a9aff0621e2fb98e",
-    repo_name = "sonic_rust_deps",
-)
-bazel_dep(
     name = "sonic-swss-common",
     version = "0.0.8-2a4ddd070edb719f2e969a880a5cfff711e64e72",
     repo_name = "sonic_swss_common",
+)
+
+# TODO(sonic-net/SONiC#2714 R3): replace with the sonic-swss-common release that has #1348.
+git_override(
+    module_name = "sonic-swss-common",
+    commit = "4030922f776e6c431525fc81c656fb14531f3198",
+    remote = "https://github.com/sonic-net/sonic-swss-common.git",
 )
 
 # Imported module overrides do not propagate to this root. Keep the patched
@@ -127,6 +129,31 @@ rust.toolchain(
 use_repo(rust, "rust_toolchains")
 
 register_toolchains("@rust_toolchains//:all")
+
+# Rust crates come from this repository's Cargo.lock; Common's crate is compiled
+# here with the bindings from the sonic-swss-common module.
+crate = use_extension("@rules_rs//rs:extensions.bzl", "crate")
+crate.from_cargo(
+    name = "swss_crates",
+    cargo_lock = "//:Cargo.lock",
+    cargo_toml = "//:Cargo.toml",
+    platform_triples = [
+        "aarch64-unknown-linux-gnu",
+        "x86_64-unknown-linux-gnu",
+    ],
+    use_legacy_rules_rust_platforms = True,
+)
+crate.annotation(
+    build_script_data = ["@sonic_swss_common//crates/swss-common:bindings.rs"],
+    build_script_env = {
+        # buildifier: disable=canonical-repository
+        "SWSS_COMMON_BINDINGS": "$(execpath @@sonic-swss-common+//crates/swss-common:bindings.rs)",
+    },
+    crate = "swss-common",
+    link_deps = ["@sonic_swss_common//:libswsscommon_shared"],
+    repositories = ["swss_crates"],
+)
+use_repo(crate, sonic_rust_deps = "swss_crates")
 
 bindgen = use_extension("@rules_rs//rs:rules_rust_bindgen.bzl", "rules_rust_bindgen")
 use_repo(bindgen, "rules_rust_bindgen")
