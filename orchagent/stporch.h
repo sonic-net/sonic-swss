@@ -33,6 +33,9 @@ public:
     bool updateMaxStpInstance(uint32_t max_stp_instance);
     bool removeStpPorts(Port &port);
     bool removeVlanFromStpInstance(string vlan, sai_uint16_t stp_instance);
+    // Ensure the STP port for this bridge-port incarnation and instance.
+    // Return its SAI OID, or NULL on a failed create; existing owners are kept.
+    sai_object_id_t addStpPort(Port &port, sai_uint16_t stp_instance);
 
 private:
     unique_ptr<Table> m_stpTable;
@@ -54,7 +57,6 @@ private:
     bool addVlanToStpInstance(string vlan, sai_uint16_t stp_instance);
     sai_object_id_t getStpInstanceOid(sai_uint16_t stp_instance);
     
-    sai_object_id_t addStpPort(Port &port, sai_uint16_t stp_instance);
     bool removeStpPort(Port &port, sai_uint16_t stp_instance);
     sai_stp_port_state_t getStpSaiState(sai_uint8_t stp_state);
     bool updateStpPortState(Port &port, sai_uint16_t stp_instance, sai_uint8_t stp_state);

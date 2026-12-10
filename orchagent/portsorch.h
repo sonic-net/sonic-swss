@@ -2,6 +2,8 @@
 #define SWSS_PORTSORCH_H
 
 #include <map>
+#include <functional>
+#include <memory>
 #include <unordered_set>
 
 #include "acltable.h"
@@ -89,6 +91,15 @@ struct PortUpdate
 {
     Port port;
     bool add;
+    sai_object_id_t removedBridgePortId = SAI_NULL_OBJECT_ID;
+};
+
+// Observers may set ready=false to defer removal. They must not reset a veto.
+// Sent before admin-down, FDB flushing, STP cleanup or SAI removal.
+struct BridgePortRemovalUpdate
+{
+    Port port;
+    bool ready = true;
 };
 
 struct PortOperStateUpdate
@@ -266,6 +277,13 @@ public:
     bool addL2NexthopGroup(string nhg_alias, sai_object_id_t nhg_oid);
     bool removeL2NexthopGroup(Port nhgPort);
     bool addBridgePort(Port &port);
+    // Retire this bridge-port incarnation in ordered stages: observer veto,
+    // SAI admin-down, hostif tags, STP, FDB flush, and SAI remove. True means
+    // SAI confirms absence and the Port cache/observers have been updated.
+    // False leaves the original OID owned, possibly partly disabled. A
+    // transient SAI failure schedules bounded backoff; unsupported failures
+    // retain intent until a new add demand. After PRE_REMOVE, failure emits
+    // REMOVE_FAILED so observers can restore only this live incarnation.
     bool removeBridgePort(Port &port);
     bool addVlanMember(Port &vlan, Port &port, string& tagging_mode, string end_point_ip = "");
     bool removeVlanMember(Port &vlan, Port &port, string end_point_ip = "");
@@ -408,6 +426,23 @@ private:
     set<sai_vlan_flood_control_type_t> uuc_sup_flood_control_type;
     set<sai_vlan_flood_control_type_t> bc_sup_flood_control_type;
     map<string, uint32_t> m_bridge_port_ref_count;
+    struct BridgePortRemovalState
+    {
+        enum class Stage { ADMIN_DOWN, STRIP_TAGS, STP, FDB_FLUSH, REMOVE };
+        sai_object_id_t oid = SAI_NULL_OBJECT_ID;
+        Stage stage = Stage::ADMIN_DOWN;
+        unsigned attempts = 0;
+        uint64_t retryAt = 0;
+        bool blocked = false;
+        bool inProgress = false;
+        sai_status_t lastReportedStatus = SAI_STATUS_SUCCESS;
+        std::string lastReportedOperation;
+        bool stpSnapshotTaken = false;
+        std::map<sai_uint16_t, sai_stp_port_state_t> stpStates;
+    };
+    map<string, std::shared_ptr<BridgePortRemovalState>> m_bridgePortRemovalPending;
+    static uint64_t bridgePortRemovalClock();
+    std::function<uint64_t()> m_bridgePortRemovalNow = bridgePortRemovalClock;
 
     NotificationConsumer* m_portStatusNotificationConsumer;
     NotificationConsumer* m_portHostTxReadyNotificationConsumer;
@@ -454,7 +489,7 @@ private:
     void initializeVoqs(Port &port);
 
     bool addHostIntfs(Port &port, string alias, sai_object_id_t &host_intfs_id, bool isUp);
-    bool setHostIntfsStripTag(Port &port, sai_hostif_vlan_tag_t strip);
+    bool setHostIntfsStripTag(Port &port, sai_hostif_vlan_tag_t strip, sai_status_t *failure = nullptr);
 
     bool setBridgePortLearnMode(Port &port, sai_bridge_port_fdb_learning_mode_t learn_mode);
 
