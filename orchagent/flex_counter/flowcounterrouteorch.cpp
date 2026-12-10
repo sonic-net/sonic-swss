@@ -417,6 +417,7 @@ void FlowCounterRouteOrch::onAddVR(sai_object_id_t vrf_id)
     if (vrf_name == "")
     {
         SWSS_LOG_WARN("Failed to get VRF name for vrf id %s", sai_serialize_object_id(vrf_id).c_str());
+        return;
     }
 
     for (auto &route_pattern : mRoutePatternSet)
@@ -426,7 +427,6 @@ void FlowCounterRouteOrch::onAddVR(sai_object_id_t vrf_id)
             RoutePattern &existing = const_cast<RoutePattern &>(route_pattern);
             existing.vrf_id = vrf_id;
             createRouteFlowCounterByPattern(existing, 0);
-            break;
         }
     }
 }
