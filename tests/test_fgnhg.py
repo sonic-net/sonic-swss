@@ -1368,6 +1368,96 @@ def fine_grained_ecmp_member_count_exceeds_bucket_size_test(dvs):
     remove_interface_n_fg_ecmp_config(dvs, 0, NUM_NHs, fg_nhg_name)
     remove_entry(config_db, FG_NHG_PREFIX, fg_nhg_prefix)
 
+def fine_grained_ecmp_inactive_bank_link_down_test(dvs):
+    app_db = dvs.get_app_db()
+    asic_db = dvs.get_asic_db()
+    config_db = dvs.get_config_db()
+    state_db = dvs.get_state_db()
+    fvs_nul = {"NULL": "NULL"}
+    NUM_NHs = 3
+    fg_nhg_name = "fgnhg_inactive_bank_v4"
+    fg_nhg_prefix = "7.7.7.0/24"
+    bucket_size = 128
+    nh_banks = {"10.0.0.1": 0, "10.0.0.3": 0, "10.0.0.5": 2}
+    ip_to_if_map = {}
+
+    fvs = {"bucket_size": str(bucket_size)}
+    create_entry(config_db, FG_NHG, fg_nhg_name, fvs)
+    fvs = {"FG_NHG": fg_nhg_name}
+    create_entry(config_db, FG_NHG_PREFIX, fg_nhg_prefix, fvs)
+
+    # Bank 1 has no members, so it gets a single bucket (85) and is mapped to bank 0
+    for i in range(0, NUM_NHs):
+        if_name_key = "Ethernet" + str(i*4)
+        vlan_name_key = "Vlan" + str((i+1)*4)
+        ip_pref_key = vlan_name_key + "|10.0.0." + str(i*2) + "/31"
+        nh_ip = "10.0.0." + str(1 + i*2)
+        fvs = {"vlanid": str((i+1)*4)}
+        create_entry(config_db, VLAN_TB, vlan_name_key, fvs)
+        fvs = {"tagging_mode": "untagged"}
+        create_entry(config_db, VLAN_MEMB_TB, vlan_name_key + "|" + if_name_key, fvs)
+        create_entry(config_db, VLAN_IF_TB, vlan_name_key, fvs_nul)
+        create_entry(config_db, VLAN_IF_TB, ip_pref_key, fvs_nul)
+        dvs.port_admin_set(if_name_key, "up")
+        shutdown_link(dvs, app_db, i)
+        startup_link(dvs, app_db, i)
+        fvs = {"FG_NHG": fg_nhg_name, "bank": str(nh_banks[nh_ip]), "link": if_name_key}
+        create_entry(config_db, FG_NHG_MEMBER, nh_ip, fvs)
+        ip_to_if_map[nh_ip] = vlan_name_key
+
+    asic_nh_count = len(asic_db.get_keys(ASIC_NH_TB))
+    for i in range(0, NUM_NHs):
+        dvs.runcmd("arp -s 10.0.0." + str(1 + i*2) + " 00:00:00:00:00:0" + str(1 + i))
+    asic_db.wait_for_n_keys(ASIC_NH_TB, asic_nh_count + NUM_NHs)
+
+    ps = swsscommon.ProducerStateTable(app_db.db_connection, ROUTE_TB)
+    fvs = swsscommon.FieldValuePairs([("nexthop", "10.0.0.1,10.0.0.3,10.0.0.5"),
+        ("ifname", "Vlan4,Vlan8,Vlan12")])
+    ps.set(fg_nhg_prefix, fvs)
+
+    asic_db.wait_for_n_keys(ASIC_NHG_MEMB, bucket_size)
+    nhgid = validate_asic_nhg_fine_grained_ecmp(asic_db, fg_nhg_prefix, bucket_size)
+    nh_oid_map = get_nh_oid_map(asic_db)
+
+    # Bank 1's only bucket holds 10.0.0.3, so its map has no entry for 10.0.0.1
+    nh_memb_exp_count = {"10.0.0.1":43, "10.0.0.3":43, "10.0.0.5":42}
+    memb_dict = validate_fine_grained_asic_n_state_db_entries(asic_db, state_db, ip_to_if_map,
+                            {}, bucket_size, fg_nhg_prefix, nh_memb_exp_count, nh_oid_map, nhgid, bucket_size)
+    assert memb_dict[85] == "10.0.0.3"
+
+    # Removing 10.0.0.1 from bank 0 must not look it up in bank 1's map
+    shutdown_link(dvs, app_db, 0)
+    nh_memb_exp_count = {"10.0.0.3":86, "10.0.0.5":42}
+    memb_dict = validate_fine_grained_asic_n_state_db_entries(asic_db, state_db, ip_to_if_map,
+                            memb_dict, 43, fg_nhg_prefix, nh_memb_exp_count, nh_oid_map, nhgid, bucket_size)
+
+    # Bank 1's map now holds every active next-hop, so adding 10.0.0.1 leaves its bucket alone
+    startup_link(dvs, app_db, 0)
+    nh_memb_exp_count = {"10.0.0.1":42, "10.0.0.3":44, "10.0.0.5":42}
+    memb_dict = validate_fine_grained_asic_n_state_db_entries(asic_db, state_db, ip_to_if_map,
+                            memb_dict, 42, fg_nhg_prefix, nh_memb_exp_count, nh_oid_map, nhgid, bucket_size)
+    assert memb_dict[85] == "10.0.0.3"
+
+    asic_rt_key = get_asic_route_key(asic_db, fg_nhg_prefix)
+    ps._del(fg_nhg_prefix)
+    asic_db.wait_for_deleted_entry(ASIC_ROUTE_TB, asic_rt_key)
+    asic_db.wait_for_n_keys(ASIC_NHG_MEMB, 0)
+    state_db.wait_for_n_keys("FG_ROUTE_TABLE", 0)
+
+    remove_entry(config_db, FG_NHG_PREFIX, fg_nhg_prefix)
+    remove_entry(config_db, FG_NHG, fg_nhg_name)
+    for i in range(0, NUM_NHs):
+        if_name_key = "Ethernet" + str(i*4)
+        vlan_name_key = "Vlan" + str((i+1)*4)
+        ip_pref_key = vlan_name_key + "|10.0.0." + str(i*2) + "/31"
+        remove_entry(config_db, VLAN_IF_TB, ip_pref_key)
+        remove_entry(config_db, VLAN_IF_TB, vlan_name_key)
+        remove_entry(config_db, VLAN_MEMB_TB, vlan_name_key + "|" + if_name_key)
+        remove_entry(config_db, VLAN_TB, vlan_name_key)
+        dvs.port_admin_set(if_name_key, "down")
+        shutdown_link(dvs, app_db, i)
+        remove_entry(config_db, FG_NHG_MEMBER, "10.0.0." + str(1 + i*2))
+
 
 class TestFineGrainedNextHopGroup(object):
     def test_fgnhg_matchmode_route(self, dvs, testlog):
@@ -1647,6 +1737,14 @@ class TestFineGrainedNextHopGroup(object):
         count exceeds the configured bucket_size
         '''
         fine_grained_ecmp_member_count_exceeds_bucket_size_test(dvs)
+
+    def test_fgnhg_inactive_bank_link_down(self, dvs, testlog):
+        '''
+        Test that a link down on a member of the active bank that an inactive
+        bank is mapped to updates the inactive bank without crashing orchagent,
+        when the inactive bank's buckets hold only some of the active bank's next-hops
+        '''
+        fine_grained_ecmp_inactive_bank_link_down_test(dvs)
 
 # Add Dummy always-pass test at end as workaroud
 # for issue when Flaky fail on final test it invokes module tear-down before retrying
