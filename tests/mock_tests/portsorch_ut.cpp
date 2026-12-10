@@ -6079,7 +6079,7 @@ namespace portsorch_test
         {
             Port port = {};
             port.m_alias = names[i];
-            port.m_index = static_cast<int>(i);
+            port.m_index = static_cast<decltype(port.m_index)>(i);
             const string key = to_string(i);
             ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), key);
             ASSERT_EQ(gPortsOrch->gearboxPortKey(port), key);
