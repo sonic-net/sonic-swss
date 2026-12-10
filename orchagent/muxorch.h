@@ -102,6 +102,8 @@ public:
     MuxNeighbor getNeighbors() const { return neighbors_; };
     string getAlias() const { return alias_; };
     void clearBulkers() { gRouteBulker.clear(); };
+    virtual void removeTunnelRouteEntry(const IpPrefix &pfx);
+    virtual void restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t tunnel_nh_id);
 
 protected:
     bool removeRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list);
@@ -112,6 +114,7 @@ protected:
 
 protected:
     MuxNeighbor neighbors_;
+    std::set<IpPrefix> tunnel_routes_;
     string alias_;
     EntityBulker<sai_route_api_t> gRouteBulker;
 };
@@ -126,6 +129,8 @@ public:
     bool enable(bool update_rt) override;
     bool disable(sai_object_id_t) override;
     void update(NextHopKey nh, sai_object_id_t, bool = true, MuxState = MuxState::MUX_STATE_INIT) override;
+    void removeTunnelRouteEntry(const IpPrefix &) override {}
+    void restoreTunnelRouteEntry(const IpPrefix &, sai_object_id_t) override {}
 };
 
 // Mux Cable object
@@ -137,6 +142,24 @@ public:
     bool isActive() const
     {
         return (state_ == MuxState::MUX_STATE_ACTIVE);
+    }
+
+    bool isStandby() const
+    {
+        return (state_ == MuxState::MUX_STATE_STANDBY);
+    }
+
+    void removeTunnelRouteEntry(const IpPrefix &pfx)
+    {
+        nbr_handler_->removeTunnelRouteEntry(pfx);
+    }
+
+    void restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t tunnel_nh_id)
+    {
+        if (isStandby())
+        {
+            nbr_handler_->restoreTunnelRouteEntry(pfx, tunnel_nh_id);
+        }
     }
 
     using handler_pair = pair<MuxStateChange, bool (MuxCable::*)()>;
@@ -311,6 +334,7 @@ public:
     sai_object_id_t getTunnelNextHopId();
 
     void updateRoute(const IpPrefix &pfx);
+    void updateMuxTunnelRoute(const IpPrefix &pfx, bool route_added);
     bool isStandaloneTunnelRouteInstalled(const IpAddress& neighborIp);
 
     void enableCachingNeighborUpdate()

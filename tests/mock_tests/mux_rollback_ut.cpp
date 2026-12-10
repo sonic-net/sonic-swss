@@ -15,6 +15,7 @@
 #include "mock_orchagent_main.h"
 #include "mock_sai_api.h"
 #include "mock_orch_test.h"
+#include "saihelper.h"
 #include "nexthopkey.h"
 #include "ipaddress.h"
 #include "gtest/gtest.h"
@@ -978,5 +979,163 @@ namespace mux_rollback_test
 
         SetRouteViaServer(SLB_ROUTE, false);
         EXPECT_EQ(base, gNeighOrch->getNextHopRefCount(nh));
+    }
+
+    class MuxVipRouteCoexistenceTest : public MuxRollbackTest
+    {
+    protected:
+        static constexpr const char *BACKUP_NH_IP = "192.168.0.99";
+        static constexpr const char *BACKUP_NH_MAC = "aa:bb:cc:dd:ee:99";
+
+        void InjectMuxPortFdb(const MacAddress &mac)
+        {
+            Port vlan_port, eth_port;
+            ASSERT_TRUE(gPortsOrch->getVlanByVlanId(1000, vlan_port));
+            ASSERT_TRUE(gPortsOrch->getPort(TEST_INTERFACE, eth_port));
+            FdbEntry fdb_entry;
+            fdb_entry.mac = mac;
+            fdb_entry.bv_id = vlan_port.m_vlan_info.vlan_oid;
+            fdb_entry.port_name = TEST_INTERFACE;
+            FdbData fdb_data{};
+            fdb_data.bridge_port_id = eth_port.m_bridge_port_id;
+            fdb_data.type = "dynamic";
+            fdb_data.origin = FDB_ORIGIN_LEARN;
+            gFdbOrch->m_entries[fdb_entry] = fdb_data;
+        }
+
+        void AddVlanNeighbor(const string &ip, const string &mac)
+        {
+            Table neigh_table = Table(m_app_db.get(), APP_NEIGH_TABLE_NAME);
+            string key = VLAN_1000 + neigh_table.getTableNameSeparator() + ip;
+            neigh_table.set(key, { { "neigh", mac }, { "family", "IPv4" } });
+            gNeighOrch->addExistingData(&neigh_table);
+            static_cast<Orch *>(gNeighOrch)->doTask();
+        }
+
+        void ProgramRoute(const string &prefix, const string &nexthop, bool add)
+        {
+            auto *consumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+            ASSERT_NE(consumer, nullptr);
+
+            std::deque<KeyOpFieldsValuesTuple> entries;
+            if (add)
+            {
+                entries.push_back({ prefix, SET_COMMAND, { { "nexthop", nexthop }, { "ifname", VLAN_1000 } } });
+            }
+            else
+            {
+                entries.push_back({ prefix, DEL_COMMAND, {} });
+            }
+            consumer->addToSync(entries);
+
+            auto *saved_tunnel_decap_orch = gTunneldecapOrch;
+            gTunneldecapOrch = m_TunnelDecapOrch;
+            static_cast<Orch *>(gRouteOrch)->doTask();
+            gTunneldecapOrch = saved_tunnel_decap_orch;
+        }
+    };
+
+    // When a /32 BGP VIP route owned by RouteOrch is also learned as an ARP
+    // neighbor on a host-route MUX port, transitioning Standby -> Active must
+    // not remove RouteOrch's SAI_OBJECT_TYPE_ROUTE_ENTRY; otherwise a later
+    // RouteOrch nexthop SET fails Meta validation with SAI_STATUS_NOT_EXECUTED.
+    TEST_F(MuxVipRouteCoexistenceTest, StandbyToActivePreservesRouteOrchVipRouteForSubsequentSet)
+    {
+        if (IsPrefixBasedMuxNeighbor())
+        {
+            GTEST_SKIP() << "Host-route mux neighbor test";
+        }
+
+        const string vip_ip = "10.100.0.10";
+        const string vip_prefix = "10.100.0.10/32";
+        setSaiFailureStatus(false);
+
+        InjectMuxPortFdb(MacAddress(MAC4));
+        AddVlanNeighbor(BACKUP_NH_IP, BACKUP_NH_MAC);
+
+        ProgramRoute(vip_prefix, SERVER_IP1, true);
+        ASSERT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
+
+        AddVlanNeighbor(vip_ip, MAC4);
+        ASSERT_EQ(m_MuxCable->nbr_handler_->neighbors_.count(IpAddress(vip_ip)), 1u);
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 0u);
+
+        SetAndAssertMuxState(ACTIVE_STATE);
+
+        ProgramRoute(vip_prefix, BACKUP_NH_IP, true);
+        string sai_err;
+        EXPECT_FALSE(getSaiFailureStatus(sai_err)) << sai_err;
+        EXPECT_EQ(gRouteOrch->getSyncdRouteNhgKey(gVirtualRouterId, IpPrefix(vip_prefix)),
+                  NextHopGroupKey(string(BACKUP_NH_IP) + "@" + VLAN_1000));
+
+        SetAndAssertMuxState(STANDBY_STATE);
+        EXPECT_FALSE(getSaiFailureStatus(sai_err)) << sai_err;
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 0u);
+
+        ProgramRoute(vip_prefix, "", false);
+    }
+
+    // If a standby MUX neighbor already owns a tunnel route when RouteOrch adds
+    // the /32 route, MuxOrch must step aside cleanly, and restore the standby
+    // tunnel route if RouteOrch withdraws the route while still standby.
+    TEST_F(MuxVipRouteCoexistenceTest, RouteOrchAddAndWithdrawOnStandbyHandsOffMuxTunnelRoute)
+    {
+        if (IsPrefixBasedMuxNeighbor())
+        {
+            GTEST_SKIP() << "Host-route mux neighbor test";
+        }
+
+        const string vip_ip = "10.100.0.11";
+        const string vip_prefix = "10.100.0.11/32";
+        setSaiFailureStatus(false);
+
+        InjectMuxPortFdb(MacAddress(MAC4));
+        AddVlanNeighbor(BACKUP_NH_IP, BACKUP_NH_MAC);
+
+        AddVlanNeighbor(vip_ip, MAC4);
+        ASSERT_EQ(m_MuxCable->nbr_handler_->neighbors_.count(IpAddress(vip_ip)), 1u);
+        ASSERT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 1u);
+
+        ProgramRoute(vip_prefix, BACKUP_NH_IP, true);
+        string sai_err;
+        EXPECT_FALSE(getSaiFailureStatus(sai_err)) << sai_err;
+        EXPECT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 0u);
+
+        ProgramRoute(vip_prefix, "", false);
+        EXPECT_FALSE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 1u);
+
+        SetAndAssertMuxState(ACTIVE_STATE);
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 0u);
+    }
+
+    // Zero-MAC standalone neighbor updates must not create or delete a SAI
+    // route entry that is currently owned by RouteOrch.
+    TEST_F(MuxVipRouteCoexistenceTest, StandaloneTunnelRouteSkipsRouteOrchOwnedPrefix)
+    {
+        const string vip_ip = "10.100.0.12";
+        const string vip_prefix = "10.100.0.12/32";
+        setSaiFailureStatus(false);
+
+        AddVlanNeighbor(BACKUP_NH_IP, BACKUP_NH_MAC);
+        ProgramRoute(vip_prefix, SERVER_IP1, true);
+        ASSERT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
+
+        NeighborEntry entry(IpAddress(vip_ip), VLAN_1000);
+        NeighborUpdate add_zero{ entry, MacAddress(), true };
+        m_MuxOrch->updateNeighbor(add_zero);
+        EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(vip_ip)));
+
+        NeighborUpdate del_zero{ entry, MacAddress(), false };
+        m_MuxOrch->updateNeighbor(del_zero);
+
+        ProgramRoute(vip_prefix, BACKUP_NH_IP, true);
+        string sai_err;
+        EXPECT_FALSE(getSaiFailureStatus(sai_err)) << sai_err;
+        EXPECT_EQ(gRouteOrch->getSyncdRouteNhgKey(gVirtualRouterId, IpPrefix(vip_prefix)),
+                  NextHopGroupKey(string(BACKUP_NH_IP) + "@" + VLAN_1000));
+
+        ProgramRoute(vip_prefix, "", false);
     }
 }
