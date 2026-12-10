@@ -1540,6 +1540,30 @@ def test_l3vni_only_protection_shares_peer_without_an_l2vni(bpp, vrf_count):
         bpp.link(False)
         bpp.path('PROTECTION')
         assert peer(bpp) == (nh, tunnel)
+        # Read the actual backup encap objects after switchover. libVS cannot
+        # prove packet delivery, but these attributes must still be usable.
+        next_hop = bpp.asic.get_entry(NH, nh)
+        assert next_hop['SAI_NEXT_HOP_ATTR_TYPE'] == 'SAI_NEXT_HOP_TYPE_BRIDGE_PORT'
+        assert next_hop['SAI_NEXT_HOP_ATTR_IP'] == bpp.ip
+        assert next_hop['SAI_NEXT_HOP_ATTR_TUNNEL_ID'] == tunnel
+        assert 'SAI_NEXT_HOP_ATTR_TUNNEL_VNI' not in next_hop
+        assert 'SAI_NEXT_HOP_ATTR_TUNNEL_MAC' not in next_hop
+        encap = bpp.asic.get_entry(TUNNEL, tunnel)
+        assert encap['SAI_TUNNEL_ATTR_TYPE'] == 'SAI_TUNNEL_TYPE_VXLAN'
+        assert encap['SAI_TUNNEL_ATTR_PEER_MODE'] == 'SAI_TUNNEL_PEER_MODE_P2P'
+        assert encap['SAI_TUNNEL_ATTR_ENCAP_SRC_IP'] == '10.10.10.1'
+        assert encap['SAI_TUNNEL_ATTR_ENCAP_DST_IP'] == bpp.ip
+        assert encap['SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC'] == bpp.mac
+        count, mapper_list = encap['SAI_TUNNEL_ATTR_ENCAP_MAPPERS'].split(':', 1)
+        mapper_ids = set(mapper_list.split(',')) if mapper_list else set()
+        assert len(mapper_ids) == int(count)
+        encap_entries = [entry for entry in vrf_maps()
+                         if entry['SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP_TYPE'] ==
+                         'SAI_TUNNEL_MAP_TYPE_VIRTUAL_ROUTER_ID_TO_VNI']
+        assert len(encap_entries) == vrf_count
+        assert all(entry['SAI_TUNNEL_MAP_ENTRY_ATTR_TUNNEL_MAP'] in mapper_ids
+                   for entry in encap_entries)
+        assert bpp.asic.get_entry(BP, bpp.bridge_oid())[GROUP_ATTR] == group_oid(bpp)
         assert len(vrf_maps()) == 2*vrf_count
     finally:
         # Release the backup's tunnel pin before removing the final VRF map.
