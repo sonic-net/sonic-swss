@@ -246,6 +246,7 @@ MacSync::MacSync(RedisPipeline *pipeline, DBConnector *stateDb, DBConnector *cfg
     m_vxlanFdbTable(&m_pipeline, APP_VXLAN_FDB_TABLE_NAME, true),
     m_vxlanFdbTableRead(&m_appDb, APP_VXLAN_FDB_TABLE_NAME),
     m_stateFdbTable(stateDb, STATE_FDB_TABLE_NAME),
+    m_stateFdbTableRead(stateDb, STATE_FDB_TABLE_NAME),
     m_stateFdbSyncTable(stateDb, STATE_FDB_SYNC_TABLE_NAME),
     m_cfgFdbSyncTableRead(cfgDb, CFG_FDB_SYNC_TABLE_NAME),
     m_cfgEvpnEsTable(cfgDb, "EVPN_ETHERNET_SEGMENT"),
@@ -297,15 +298,46 @@ bool MacSync::isEthernetSegmentInterface(const string& ifname)
     return m_cfgEvpnEsTable.get(ifname, values);
 }
 
-/*
- * Local MACs go to zebra as STATE_DB changes. The ones already in STATE_DB when
- * fpmsyncd starts reach zebra through the subscriber's initial read, which is
- * processed once the first connection is up. A zebra that reconnects is not
- * sent them again.
- */
 void MacSync::onFpmConnected(FpmInterface& fpm)
 {
     m_fpmInterface = &fpm;
+    if (m_fpmMode && m_hasConnectedBefore)
+    {
+        replayLocalMacs();
+    }
+    // The subscriber's initial read supplies the first connection.
+    m_hasConnectedBefore = true;
+}
+
+void MacSync::replayLocalMacs()
+{
+    // The peer may have restarted, or it may still hold MACs we advertised before
+    // the connection failed. Read STATE_DB so an interrupted batch is recovered
+    // even if SubscriberStateTable already popped its notifications.
+    std::vector<std::string> keys;
+    m_stateFdbTableRead.getKeys(keys);
+    std::sort(keys.begin(), keys.end());
+
+    std::vector<std::string> withdrawn;
+    for (const auto& local : m_localMacs)
+    {
+        if (!std::binary_search(keys.begin(), keys.end(), local.first))
+        {
+            withdrawn.push_back(local.first);
+        }
+    }
+
+    for (const auto& key : withdrawn)
+    {
+        processStateFdbEntry({key, DEL_COMMAND, {}});
+    }
+
+    for (const auto& key : keys)
+    {
+        std::vector<FieldValueTuple> values;
+        const bool exists = m_stateFdbTableRead.get(key, values);
+        processStateFdbEntry({key, exists ? SET_COMMAND : DEL_COMMAND, std::move(values)}, true);
+    }
 }
 
 void MacSync::onFpmDisconnected()
@@ -1027,13 +1059,23 @@ void MacSync::processStateFdb()
         return;
     }
 
-    for (auto& entry : entries)
+    for (const auto& entry : entries)
     {
+        if (kfvOp(entry) == DEL_COMMAND)
+        {
+            // A queued delete may predate a newer learn already sent by the replay.
+            std::vector<FieldValueTuple> current;
+            if (m_stateFdbTableRead.get(kfvKey(entry), current))
+            {
+                processStateFdbEntry({kfvKey(entry), SET_COMMAND, std::move(current)}, true);
+                continue;
+            }
+        }
         processStateFdbEntry(entry);
     }
 }
 
-void MacSync::processStateFdbEntry(const KeyOpFieldsValuesTuple& entry)
+void MacSync::processStateFdbEntry(const KeyOpFieldsValuesTuple& entry, bool replay)
 {
     const string& key = kfvKey(entry);
     bool add = (kfvOp(entry) == SET_COMMAND);
@@ -1056,9 +1098,12 @@ void MacSync::processStateFdbEntry(const KeyOpFieldsValuesTuple& entry)
         auto it = m_localMacs.find(key);
         if (it != m_localMacs.end())
         {
-            LocalMac local = it->second;
-            m_localMacs.erase(it);
-            sendLocalMac(vlanName, mac, local, false);
+            // Keep the last advertised ifindex until the withdrawal is sent.
+            // A connection failure throws and the next connect retries it.
+            if (!it->second.ifindex || sendLocalMac(vlanName, mac, it->second, false))
+            {
+                m_localMacs.erase(it);
+            }
         }
         releaseEsReAddDeferred(key);
         return;
@@ -1082,6 +1127,17 @@ void MacSync::processStateFdbEntry(const KeyOpFieldsValuesTuple& entry)
     {
         SWSS_LOG_ERROR("MacSync: STATE_DB FDB entry %s has no port", key.c_str());
         return;
+    }
+
+    if (replay && m_esReAddPending.count(key))
+    {
+        // Preserve a scheduled ES re-add when the port and type did not change.
+        auto previous = m_localMacs.find(key);
+        if (previous != m_localMacs.end() && previous->second.port == local.port &&
+            previous->second.isStatic == local.isStatic)
+        {
+            return;
+        }
     }
 
     m_esReAddPending.erase(key);
@@ -1201,9 +1257,10 @@ bool MacSync::sendLocalMac(const string& vlanName, const string& mac, LocalMac& 
 
     if (!m_fpmInterface->send(&req.n))
     {
+        // A partially written FPM frame cannot be retried on this socket.
         SWSS_LOG_ERROR("MacSync: failed to send local MAC %s:%s to zebra",
                        vlanName.c_str(), mac.c_str());
-        return false;
+        throw FpmInterface::FpmConnectionClosedException();
     }
     local.ifindex = ifindex;
 

@@ -19,6 +19,7 @@
 
 #include <cerrno>
 #include <cstring>
+#include <limits>
 #include <map>
 #include <set>
 #include <vector>
@@ -457,6 +458,10 @@ class RecordingFpm : public FpmInterface
 public:
     bool send(nlmsghdr *hdr) override
     {
+        if (count() >= m_failAfter)
+        {
+            return false;
+        }
         size_t len = hdr->nlmsg_len ? hdr->nlmsg_len : NLMSG_LENGTH(0);
         std::vector<uint8_t> copy(len);
         memcpy(copy.data(), hdr, len);
@@ -468,6 +473,7 @@ public:
     uint64_t readData() override { return 0; }
 
     size_t count() const { return m_sent.size(); }
+    void failAfter(size_t sent) { m_failAfter = sent; }
 
     const nlmsghdr *at(size_t i) const
     {
@@ -476,6 +482,7 @@ public:
 
 private:
     std::vector<std::vector<uint8_t>> m_sent;
+    size_t m_failAfter = std::numeric_limits<size_t>::max();
 };
 
 /*
@@ -498,6 +505,179 @@ static const struct rtattr *findAttr(const nlmsghdr *hdr, int type)
             return rta;
     }
     return nullptr;
+}
+
+TEST_F(MacSyncTest, ReconnectReplaysCurrentStateAndWithdrawsMissingMacs)
+{
+    const std::string unchanged = "Vlan100:00:11:22:33:44:01";
+    const std::string moved = "Vlan100:00:11:22:33:44:02";
+    const std::string removed = "Vlan100:00:11:22:33:44:03";
+    const std::string added = "Vlan100:00:11:22:33:44:04";
+    const std::vector<FieldValueTuple> originalPort{{"port", "Ethernet0"}, {"type", "dynamic"}};
+    const std::vector<FieldValueTuple> newPort{{"port", "Ethernet4"}, {"type", "static"}};
+    Table stateFdb(m_stateDb.get(), STATE_FDB_TABLE_NAME);
+
+    m_macSync->m_ifNameToIndex = [](const std::string& port) {
+        return port == "Ethernet0" ? 77u : 88u;
+    };
+
+    RecordingFpm first;
+    m_macSync->onFpmConnected(first);
+    for (const auto& key : {unchanged, moved, removed})
+    {
+        stateFdb.set(key, originalPort);
+        m_macSync->processStateFdbEntry({key, SET_COMMAND, originalPort});
+    }
+    ASSERT_EQ(first.count(), 3u);
+    m_macSync->onFpmDisconnected();
+
+    stateFdb.set(moved, newPort);
+    stateFdb.del(removed);
+    stateFdb.set(added, originalPort);
+
+    RecordingFpm reconnected;
+    m_macSync->onFpmConnected(reconnected);
+    ASSERT_EQ(reconnected.count(), 4u);
+    const uint8_t expectedMacs[] = {0x03, 0x01, 0x02, 0x04};
+    for (size_t i = 0; i < reconnected.count(); ++i)
+    {
+        const auto *attr = findAttr(reconnected.at(i), NDA_LLADDR);
+        ASSERT_NE(attr, nullptr);
+        EXPECT_EQ(static_cast<const uint8_t *>(RTA_DATA(attr))[ETH_ALEN - 1], expectedMacs[i]);
+    }
+    EXPECT_EQ(reconnected.at(0)->nlmsg_type, RTM_DELNEIGH);
+    for (size_t i = 1; i < reconnected.count(); ++i)
+    {
+        EXPECT_EQ(reconnected.at(i)->nlmsg_type, RTM_NEWNEIGH);
+    }
+    EXPECT_EQ(static_cast<const struct ndmsg *>(NLMSG_DATA(reconnected.at(0)))->ndm_ifindex, 77);
+    const auto *movedMsg = static_cast<const struct ndmsg *>(NLMSG_DATA(reconnected.at(2)));
+    EXPECT_EQ(movedMsg->ndm_ifindex, 88);
+    EXPECT_TRUE(movedMsg->ndm_flags & NTF_STICKY);
+}
+
+// Seed the subscriber's initial batch without changing the STATE_DB rows.
+class FdbSubscriberBuffer : public SubscriberStateTable
+{
+public:
+    static void push(SubscriberStateTable& table, KeyOpFieldsValuesTuple entry)
+    {
+        (table.*&FdbSubscriberBuffer::m_buffer).push_back(std::move(entry));
+    }
+};
+
+TEST_F(MacSyncTest, ReconnectRecoversEntriesFromAnInterruptedSubscriberBatch)
+{
+    Table stateFdb(m_stateDb.get(), STATE_FDB_TABLE_NAME);
+    const std::vector<FieldValueTuple> fields{{"port", "Ethernet0"}, {"type", "dynamic"}};
+    const std::string keys[] = {TEST_KEY, "Vlan100:00:11:22:33:44:66", "Vlan100:00:11:22:33:44:77"};
+    for (const auto& key : keys)
+    {
+        stateFdb.set(key, fields);
+        FdbSubscriberBuffer::push(*m_macSync->getStateFdbTable(), {key, SET_COMMAND, fields});
+    }
+    m_macSync->m_ifNameToIndex = [](const std::string&) { return 77u; };
+
+    RecordingFpm first;
+    first.failAfter(1);
+    m_macSync->onFpmConnected(first);
+    EXPECT_THROW(m_macSync->processStateFdb(), FpmInterface::FpmConnectionClosedException);
+    ASSERT_EQ(first.count(), 1u);
+    EXPECT_EQ(m_macSync->m_localMacs.count(keys[2]), 0u);
+    m_macSync->onFpmDisconnected();
+
+    RecordingFpm reconnected;
+    m_macSync->onFpmConnected(reconnected);
+    ASSERT_EQ(reconnected.count(), 3u);
+    const uint8_t expectedMacs[] = {0x55, 0x66, 0x77};
+    for (size_t i = 0; i < reconnected.count(); ++i)
+    {
+        EXPECT_EQ(reconnected.at(i)->nlmsg_type, RTM_NEWNEIGH);
+        const auto *attr = findAttr(reconnected.at(i), NDA_LLADDR);
+        ASSERT_NE(attr, nullptr);
+        EXPECT_EQ(static_cast<const uint8_t *>(RTA_DATA(attr))[ETH_ALEN - 1], expectedMacs[i]);
+    }
+}
+
+TEST_F(MacSyncTest, QueuedDeleteDoesNotWithdrawRelearnedMacOnReconnect)
+{
+    Table stateFdb(m_stateDb.get(), STATE_FDB_TABLE_NAME);
+    stateFdb.set(TEST_KEY, std::vector<FieldValueTuple>{{"port", "Ethernet0"}, {"type", "dynamic"}});
+    m_macSync->m_ifNameToIndex = [](const std::string&) { return 77u; };
+
+    RecordingFpm first;
+    m_macSync->onFpmConnected(first);
+    m_macSync->onFpmDisconnected();
+    FdbSubscriberBuffer::push(*m_macSync->getStateFdbTable(), {TEST_KEY, DEL_COMMAND, {}});
+
+    RecordingFpm reconnected;
+    m_macSync->onFpmConnected(reconnected);
+    ASSERT_EQ(reconnected.count(), 1u);
+    m_macSync->processStateFdb();
+    ASSERT_EQ(reconnected.count(), 2u);
+    EXPECT_EQ(reconnected.at(0)->nlmsg_type, RTM_NEWNEIGH);
+    EXPECT_EQ(reconnected.at(1)->nlmsg_type, RTM_NEWNEIGH);
+}
+
+TEST_F(MacSyncTest, ReconnectRetriesAnInterruptedReplay)
+{
+    Table stateFdb(m_stateDb.get(), STATE_FDB_TABLE_NAME);
+    const std::vector<FieldValueTuple> fields{{"port", "Ethernet0"}, {"type", "dynamic"}};
+    stateFdb.set(TEST_KEY, fields);
+    stateFdb.set("Vlan100:00:11:22:33:44:66", fields);
+    m_macSync->m_ifNameToIndex = [](const std::string&) { return 77u; };
+
+    RecordingFpm first;
+    m_macSync->onFpmConnected(first);
+    m_macSync->onFpmDisconnected();
+
+    RecordingFpm interrupted;
+    interrupted.failAfter(1);
+    EXPECT_THROW(m_macSync->onFpmConnected(interrupted), FpmInterface::FpmConnectionClosedException);
+    ASSERT_EQ(interrupted.count(), 1u);
+    m_macSync->onFpmDisconnected();
+
+    RecordingFpm reconnected;
+    m_macSync->onFpmConnected(reconnected);
+    ASSERT_EQ(reconnected.count(), 2u);
+    EXPECT_EQ(reconnected.at(0)->nlmsg_type, RTM_NEWNEIGH);
+    EXPECT_EQ(reconnected.at(1)->nlmsg_type, RTM_NEWNEIGH);
+}
+
+TEST_F(MacSyncTest, FailedWithdrawalIsRetriedOnReconnect)
+{
+    m_macSync->m_ifNameToIndex = [](const std::string&) { return 77u; };
+    RecordingFpm first;
+    first.failAfter(1);
+    m_macSync->onFpmConnected(first);
+    m_macSync->processStateFdbEntry({TEST_KEY, SET_COMMAND, {{"port", "Ethernet0"}, {"type", "dynamic"}}});
+    ASSERT_EQ(first.count(), 1u);
+
+    EXPECT_THROW(m_macSync->processStateFdbEntry({TEST_KEY, DEL_COMMAND, {}}),
+                 FpmInterface::FpmConnectionClosedException);
+    ASSERT_EQ(m_macSync->m_localMacs.count(TEST_KEY), 1u);
+    m_macSync->onFpmDisconnected();
+
+    RecordingFpm reconnected;
+    m_macSync->onFpmConnected(reconnected);
+    ASSERT_EQ(reconnected.count(), 1u);
+    EXPECT_EQ(reconnected.at(0)->nlmsg_type, RTM_DELNEIGH);
+    EXPECT_EQ(static_cast<const struct ndmsg *>(NLMSG_DATA(reconnected.at(0)))->ndm_ifindex, 77);
+    EXPECT_EQ(m_macSync->m_localMacs.count(TEST_KEY), 0u);
+}
+
+TEST_F(MacSyncTest, ReconnectDoesNotReplayLocalMacsInKernelMode)
+{
+    Table stateFdb(m_stateDb.get(), STATE_FDB_TABLE_NAME);
+    stateFdb.set(TEST_KEY, std::vector<FieldValueTuple>{{"port", "Ethernet0"}, {"type", "dynamic"}});
+    m_macSync->m_fpmMode = false;
+    m_macSync->m_ifNameToIndex = [](const std::string&) { return 77u; };
+
+    RecordingFpm fpm;
+    m_macSync->onFpmConnected(fpm);
+    m_macSync->onFpmDisconnected();
+    m_macSync->onFpmConnected(fpm);
+    EXPECT_EQ(fpm.count(), 0u);
 }
 
 TEST_F(MacSyncTest, LocalDynamicMacIsNotSticky)
@@ -1897,9 +2077,17 @@ TEST_F(MacSyncEsReReportTest, ReAddWaitsForTheConnection)
     EXPECT_EQ(sent().size(), 2u);
     EXPECT_EQ(m_macSync->m_esReAddPending.size(), 2u);
 
+    Table stateFdb(m_stateDb.get(), STATE_FDB_TABLE_NAME);
+    for (const auto& local : m_macSync->m_localMacs)
+    {
+        stateFdb.set(local.first, std::vector<FieldValueTuple>{
+            {"port", local.second.port}, {"type", "dynamic"}});
+    }
     m_macSync->onFpmConnected(m_fpm);
+    EXPECT_EQ(sent(), (std::vector<std::string>{"del 01", "del 02", "add 03", "add 04"}));
+    EXPECT_EQ(m_macSync->m_esReAddPending.size(), 2u);
     m_macSync->processEsReAdd(due() + std::chrono::seconds(1));
-    EXPECT_EQ(sent(), (std::vector<std::string>{"del 01", "del 02", "add 01", "add 02"}));
+    EXPECT_EQ(sent(), (std::vector<std::string>{"del 01", "del 02", "add 03", "add 04", "add 01", "add 02"}));
 }
 
 /* fdbsyncd reports the local MACs in kernel mode. */

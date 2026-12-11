@@ -1,5 +1,7 @@
 #pragma once
 
+#include <exception>
+
 #include <swss/selectable.h>
 #include <libnl3/netlink/netlink.h>
 
@@ -14,6 +16,11 @@ namespace swss
 class FpmInterface : public Selectable
 {
 public:
+    /* A frame can no longer be sent or read on the current socket. */
+    class FpmConnectionClosedException : public std::exception
+    {
+    };
+
     virtual ~FpmInterface() = default;
 
     /**
