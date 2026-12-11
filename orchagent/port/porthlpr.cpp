@@ -1018,6 +1018,36 @@ bool PortHelper::parsePortMediaType(PortConfig &port, const std::string &field, 
     return true;
 }
 
+bool PortHelper::parsePortSiSyncStatus(
+    PortConfig &port,
+    const std::string &field,
+    const std::string &value) const
+{
+    SWSS_LOG_ENTER();
+
+    if (value.empty())
+    {
+        SWSS_LOG_ERROR("Failed to parse field(%s): empty value is prohibited", field.c_str());
+        return false;
+    }
+
+    // Counterless: the value is one of the three strings, no ":<N>".
+    if (value != PORT_SI_SETTINGS_NOTIFIED &&
+        value != PORT_SI_SETTINGS_UNAVAIL &&
+        value != PORT_SI_SETTINGS_DEFAULT)
+    {
+        SWSS_LOG_ERROR("Failed to parse field(%s): invalid value(%s), expected "
+                       "SI_SETTINGS_NOTIFIED, SI_SETTINGS_UNAVAIL or SI_SETTINGS_DEFAULT",
+                       field.c_str(), value.c_str());
+        return false;
+    }
+
+    port.serdes_settings_sync_status.type = value;
+    port.serdes_settings_sync_status.is_set = true;
+
+    return true;
+}
+
 bool PortHelper::parsePortConfig(PortConfig &port) const
 {
     SWSS_LOG_ENTER();
@@ -1390,6 +1420,12 @@ bool PortHelper::parsePortConfig(PortConfig &port) const
             {
                 return false;
             }
+        }
+        else if (field == PORT_SI_SYNC_SETTINGS)
+        {
+            /* Best-effort: an unparsable/future SI value leaves the status unset and must not
+             * fail the whole port config (which would drop other fields / block port creation). */
+            this->parsePortSiSyncStatus(port, field, value);
         }
         else if (field == PORT_MODE)
         {

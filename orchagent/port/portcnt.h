@@ -227,6 +227,12 @@ public:
 
     } serdes, serdes_gb_line, serdes_gb_system; // Port serdes (ASIC port, gearbox line-side, gearbox system-side)
 
+    // SI settings sync (counterless): type is one of PORT_SI_SETTINGS_NOTIFIED/UNAVAIL/DEFAULT.
+    struct {
+        std::string type;
+        bool is_set = false;
+    } serdes_settings_sync_status;
+
     struct {
         swss::Port::Role value = swss::Port::Role::Ext;
         bool is_set = false;
