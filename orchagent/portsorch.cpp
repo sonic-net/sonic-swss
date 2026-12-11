@@ -7535,6 +7535,42 @@ bool PortsOrch::removeBridgePort(Port &port)
     {
         return true;
     }
+    const sai_object_id_t removedBridgePortId = port.m_bridge_port_id;
+    const bool notifyProtection = port.m_type == Port::LAG;
+    // A synchronous observer can reenter removal. Orchagent has one PortsOrch
+    // per thread; keep this guard local so it does not alter the class ABI.
+    static thread_local unordered_set<string> bppRemovalInProgress;
+    if (notifyProtection && !bppRemovalInProgress.insert(port.m_alias).second)
+    {
+        return false;
+    }
+    struct RemovalGuard
+    {
+        unordered_set<string> &active;
+        string alias;
+        bool engaged;
+        ~RemovalGuard()
+        {
+            if (engaged)
+            {
+                active.erase(alias);
+            }
+        }
+    } guard{bppRemovalInProgress, port.m_alias, notifyProtection};
+    bool protectedRemoval = false;
+    if (notifyProtection)
+    {
+        PortUpdate preRemove = { port, false };
+        notify(SUBJECT_TYPE_BRIDGE_PORT_PRE_REMOVE, &preRemove);
+        protectedRemoval = preRemove.protectionActive;
+    }
+    auto restoreProtection = [&]() {
+        if (notifyProtection)
+        {
+            PortUpdate failed = { port, true };
+            notify(SUBJECT_TYPE_BRIDGE_PORT_REMOVE_FAILED, &failed);
+        }
+    };
     /* Set bridge port admin status to DOWN */
     sai_attribute_t attr;
     attr.id = SAI_BRIDGE_PORT_ATTR_ADMIN_STATE;
@@ -7546,9 +7582,10 @@ bool PortsOrch::removeBridgePort(Port &port)
         SWSS_LOG_ERROR("Failed to set bridge port %s admin status to DOWN, rv:%d",
             port.m_alias.c_str(), status);
         task_process_status handle_status = handleSaiSetStatus(SAI_API_BRIDGE, status);
-        if (handle_status != task_success)
+        if (protectedRemoval || handle_status != task_success)
         {
-            return parseHandleSaiStatusFailure(handle_status);
+            restoreProtection();
+            return protectedRemoval ? false : parseHandleSaiStatusFailure(handle_status);
         }
     }
 
@@ -7556,6 +7593,7 @@ bool PortsOrch::removeBridgePort(Port &port)
     {
         SWSS_LOG_ERROR("Failed to set %s for hostif of port %s",
                 hostif_vlan_tag[SAI_HOSTIF_VLAN_TAG_STRIP], port.m_alias.c_str());
+        restoreProtection();
         return false;
     }
     
@@ -7573,21 +7611,23 @@ bool PortsOrch::removeBridgePort(Port &port)
         SWSS_LOG_ERROR("Failed to remove bridge port %s from default 1Q bridge, rv:%d",
             port.m_alias.c_str(), status);
         task_process_status handle_status = handleSaiRemoveStatus(SAI_API_BRIDGE, status);
-        if (handle_status != task_success)
+        const bool absent = status == SAI_STATUS_ITEM_NOT_FOUND || status == SAI_STATUS_ADDR_NOT_FOUND;
+        if ((protectedRemoval && !absent) || handle_status != task_success)
         {
-            return parseHandleSaiStatusFailure(handle_status);
+            restoreProtection();
+            return protectedRemoval ? false : parseHandleSaiStatusFailure(handle_status);
         }
     }
-    saiOidToAlias.erase(port.m_bridge_port_id);
+    saiOidToAlias.erase(removedBridgePortId);
     port.m_bridge_port_id = SAI_NULL_OBJECT_ID;
+    m_portList[port.m_alias] = port;
 
     /* Remove bridge port */
-    PortUpdate update = { port, false };
+    PortUpdate update = { port, false, removedBridgePortId };
     notify(SUBJECT_TYPE_BRIDGE_PORT_CHANGE, static_cast<void *>(&update));
 
     SWSS_LOG_NOTICE("Remove bridge port %s from default 1Q bridge", port.m_alias.c_str());
 
-    m_portList[port.m_alias] = port;
     return true;
 }
 
@@ -8686,6 +8726,7 @@ bool PortsOrch::addTunnel(string tunnel_alias, sai_object_id_t tunnel_id, bool h
     }
     tunnel.m_oper_status = SAI_PORT_OPER_STATUS_DOWN;
     m_portList[tunnel_alias] = tunnel;
+    m_bridge_port_ref_count.emplace(tunnel_alias, 0);
     saiOidToAlias[tunnel_id] = tunnel_alias;
 
     SWSS_LOG_INFO("addTunnel:: %" PRIx64, tunnel_id);
@@ -8699,6 +8740,7 @@ bool PortsOrch::removeTunnel(Port tunnel)
 
     saiOidToAlias.erase(tunnel.m_tunnel_id);
     m_portList.erase(tunnel.m_alias);
+    m_bridge_port_ref_count.erase(tunnel.m_alias);
 
     return true;
 }
@@ -8711,6 +8753,7 @@ bool PortsOrch::addL2NexthopGroup(string nhg_alias, sai_object_id_t nhg_oid)
     nhgPort.m_nexthop_group_id = nhg_oid;
     nhgPort.m_learn_mode = SAI_BRIDGE_PORT_FDB_LEARNING_MODE_DISABLE;
     m_portList[nhg_alias] = nhgPort;
+    m_bridge_port_ref_count.emplace(nhg_alias, 0);
 
     SWSS_LOG_INFO("Created a l2 nhg port %s with oid: 0x%" PRIx64, nhg_alias.c_str(), nhg_oid);
     return true;
@@ -8721,6 +8764,7 @@ bool PortsOrch::removeL2NexthopGroup(Port nhgPort)
     SWSS_LOG_ENTER();
 
     m_portList.erase(nhgPort.m_alias);
+    m_bridge_port_ref_count.erase(nhgPort.m_alias);
 
     return true;
 }

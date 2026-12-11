@@ -114,7 +114,8 @@ struct nh_tunnel_t
 typedef enum {
     TUNNEL_USER_IMR,
     TUNNEL_USER_MAC,
-    TUNNEL_USER_IP
+    TUNNEL_USER_IP,
+    TUNNEL_USER_PROTECTION
 } tunnel_user_t;
 
 class VxlanTunnel;
@@ -126,6 +127,7 @@ typedef struct tunnel_refcnts_s
    uint32_t      ip_refcnt;
    uint32_t      spurious_add_imr_refcnt;
    uint32_t      spurious_del_imr_refcnt;
+   uint32_t      protection_refcnt;
 } tunnel_refcnt_t;
 
 typedef struct tunnel_map_entry_s
@@ -206,6 +208,28 @@ public:
     bool createMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src);
     bool createTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src, bool with_term = true, sai_uint8_t encap_ttl=DEFAULT_TUNNEL_ENCAP_TTL);
     bool deleteTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src, bool with_term = true);
+    // Claim the requested RMAC for one FRR Member ID on an active DIP tunnel.
+    // Return false on a conflicting owner or failed SAI SET, leaving ownership
+    // unchanged for reconciliation to retry. The first owner programs SAI.
+    bool setProtectionRmac(uint32_t owner, const MacAddress &mac);
+    // Migrate only the full current owner set to a new RMAC. Return false if
+    // owners changed or the SAI SET fails; retain old ownership and RMAC so
+    // the next protection reconciliation may retry without losing the pin.
+    bool updateProtectionRmac(const std::set<uint32_t> &owners, const MacAddress &mac);
+    // Release one Member ID after no NHG member refers to its next hop. The
+    // final owner restores the switch default RMAC in SAI before dropping
+    // ownership. False retains the record for the caller's retry pass.
+    bool releaseProtectionRmac(uint32_t owner);
+    bool hasProtectionTunnelUsers() const
+    {
+        for (const auto &user : tnl_users_)
+            if (user.second.protection_refcnt)
+            {
+                return true;
+            }
+        return false;
+    }
+    bool hasProtectionRmacUsers() const { return !protection_rmac_users_.empty(); }
     void deletePendingSIPTunnel();
     void increment_spurious_imr_add(const std::string remote_vtep);
     void increment_spurious_imr_del(const std::string remote_vtep);
@@ -218,6 +242,14 @@ public:
     int getDipTunnelCnt();
     bool createDynamicDIPTunnel(const string dip, tunnel_user_t usr);
     bool deleteDynamicDIPTunnel(const string dip, tunnel_user_t usr, bool update_refcnt = true);
+    enum class DipCleanupMode { RetryWithUser, DeferHardwareCleanup };
+    // Drop one logical tunnel user. RetryWithUser restores the count if final
+    // SAI deletion fails, so the caller still owns the tunnel. DeferHardwareCleanup
+    // records zero users and queues failed SAI deletion in VxlanTunnelOrch;
+    // callers must choose it only after their logical owner has been retired.
+    // False reports incomplete cleanup, not successful hardware removal.
+    bool deleteDynamicDIPTunnel(const string dip, tunnel_user_t usr, bool update_refcnt,
+                               DipCleanupMode cleanupMode);
     void cleanupDynamicDIPTunnel(const std::string remote_vtep);
     bool isTunnelReferenced(void);
     void updateRemoteEndPointIpRef(const std::string remote_vtep, bool inc);
@@ -239,6 +271,7 @@ private:
     IpAddress dst_ip_ = 0x0;
 
     TunnelUsers tnl_users_;
+    std::map<uint32_t, MacAddress> protection_rmac_users_;
     VxlanTunnel* vtep_ptr=NULL;
     tunnel_creation_src_t src_creation_;
     VxlanTunnelTTLMode decap_ttl_mode_; // Decap TTL mode: NOT_SET, PIPE, or UNIFORM (default is NOT_SET)
@@ -370,6 +403,10 @@ public:
 
     unordered_set<string> generateTunnelCounterStats();
     void generateTunnelCounterMap();
+    // Queue failed last-user DIP tunnel removal and arm the cleanup timer once.
+    // This must follow a logical last-user release; it does not add a synthetic
+    // user or replace the caller's ownership. The timer retries SAI cleanup.
+    void deferDIPTunnelCleanup(const std::string &source, const std::string &dip);
     void addTunnelToFlexCounter(sai_object_id_t oid, const std::string &name);
     void removeTunnelFromFlexCounter(sai_object_id_t oid, const std::string &name);
     bool isDipTunnelsSupported(void)
@@ -399,6 +436,7 @@ private:
     shared_ptr<DBConnector> m_asic_db;
     SelectableTimer* m_FlexCounterUpdTimer = nullptr;
     bool is_dip_tunnel_supported;
+    std::set<std::pair<std::string, std::string>> m_pendingDIPCleanup;
 };
 
 const request_description_t vxlan_tunnel_map_request_description = {

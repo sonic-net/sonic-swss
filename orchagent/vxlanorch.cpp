@@ -26,6 +26,7 @@ extern "C" {
 extern sai_object_id_t gSwitchId;
 extern sai_object_id_t gVirtualRouterId;
 extern sai_tunnel_api_t *sai_tunnel_api;
+extern sai_switch_api_t *sai_switch_api;
 extern sai_next_hop_api_t *sai_next_hop_api;
 extern Directory<Orch*> gDirectory;
 extern PortsOrch*       gPortsOrch;
@@ -427,7 +428,7 @@ create_tunnel(
         tunnel_attrs.push_back(attr);
     }
 
-    sai_object_id_t tunnel_id;
+    sai_object_id_t tunnel_id = SAI_NULL_OBJECT_ID;
     sai_status_t status = sai_tunnel_api->create_tunnel(
                                 &tunnel_id,
                                 gSwitchId,
@@ -436,12 +437,11 @@ create_tunnel(
                           );
     if (status != SAI_STATUS_SUCCESS)
     {
-        task_process_status handle_status = handleSaiCreateStatus(SAI_API_TUNNEL, status);
-        if (handle_status != task_success)
-        {
-            SWSS_LOG_ERROR("Can't create a tunnel object");
-            return SAI_NULL_OBJECT_ID;
-        }
+        handleSaiCreateStatus(SAI_API_TUNNEL, status);
+        // sairedis releases the allocated OID on failure but can leave it in
+        // the output parameter. A handled status does not make that OID valid.
+        SWSS_LOG_ERROR("Can't create a tunnel object");
+        return SAI_NULL_OBJECT_ID;
     }
 
     return tunnel_id;
@@ -459,6 +459,9 @@ remove_tunnel(sai_object_id_t tunnel_id)
             if (handle_status != task_success)
             {
                 SWSS_LOG_ERROR("Can't remove a tunnel object");
+            }
+            if (status != SAI_STATUS_ITEM_NOT_FOUND)
+            {
                 return false;
             }
         }
@@ -904,9 +907,106 @@ bool VxlanTunnel::createMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src)
     return true;
 }
 
+bool VxlanTunnel::setProtectionRmac(uint32_t owner, const MacAddress &mac)
+{
+    if (!owner || !active_ || ids_.tunnel_id == SAI_NULL_OBJECT_ID ||
+        src_creation_ != TNL_CREATION_SRC_EVPN || dst_ip_.isZero())
+        return false;
+    const auto *bytes = mac.getMac();
+    if (!mac || (bytes[0] & 1))
+    {
+        return false;
+    }
+    for (const auto &user : protection_rmac_users_)
+    {
+        if (user.first != owner && user.second != mac)
+        {
+            SWSS_LOG_WARN("Conflicting protection RMAC on tunnel %s", tunnel_name_.c_str());
+            return false;
+        }
+    }
+    if (protection_rmac_users_.empty() || protection_rmac_users_.begin()->second != mac)
+    {
+        sai_attribute_t attr{};
+        attr.id = SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC;
+        memcpy(attr.value.mac, bytes, sizeof(sai_mac_t));
+        const auto status = sai_tunnel_api->set_tunnel_attribute(ids_.tunnel_id, &attr);
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_WARN("Failed protection tunnel RMAC set: %d", status);
+            return false;
+        }
+    }
+    protection_rmac_users_[owner] = mac;
+    return true;
+}
+
+bool VxlanTunnel::updateProtectionRmac(const std::set<uint32_t> &owners, const MacAddress &mac)
+{
+    // Only the complete existing owner set may migrate a shared tunnel. Adding
+    // a new context still goes through setProtectionRmac's conflict checks.
+    if (owners.empty() || owners.size() != protection_rmac_users_.size() ||
+        !active_ || ids_.tunnel_id == SAI_NULL_OBJECT_ID ||
+        src_creation_ != TNL_CREATION_SRC_EVPN || dst_ip_.isZero() ||
+        !mac || (mac.getMac()[0] & 1)) return false;
+    for (const auto owner : owners)
+        if (!protection_rmac_users_.count(owner))
+        {
+            return false;
+        }
+    if (protection_rmac_users_.begin()->second != mac)
+    {
+        sai_attribute_t attr{};
+        attr.id = SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC;
+        memcpy(attr.value.mac, mac.getMac(), sizeof(sai_mac_t));
+        const auto status = sai_tunnel_api->set_tunnel_attribute(ids_.tunnel_id, &attr);
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("event=protection_rmac_update_failed tunnel=%s tunnel_oid=0x%" PRIx64
+                " requested_rmac=%s owners=%zu status=%d action=retain_and_retry",
+                tunnel_name_.c_str(), ids_.tunnel_id, mac.to_string().c_str(), owners.size(), status);
+            return false;
+        }
+    }
+    // A failed SET cannot partially migrate the software ownership records.
+    for (auto &user : protection_rmac_users_) user.second = mac;
+    return true;
+}
+
+bool VxlanTunnel::releaseProtectionRmac(uint32_t owner)
+{
+    auto user = protection_rmac_users_.find(owner);
+    if (user == protection_rmac_users_.end())
+    {
+        return true;
+    }
+    if (protection_rmac_users_.size() == 1)
+    {
+        sai_attribute_t attr{};
+        attr.id = SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC;
+        auto status = sai_switch_api->get_switch_attribute(gSwitchId, 1, &attr);
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            return false;
+        }
+        attr.id = SAI_TUNNEL_ATTR_VXLAN_TUNNEL_MAC;
+        status = sai_tunnel_api->set_tunnel_attribute(ids_.tunnel_id, &attr);
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            return false;
+        }
+    }
+    protection_rmac_users_.erase(user);
+    return true;
+}
+
 bool VxlanTunnel::deleteTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src, 
                                                                   bool with_term)
 {
+    if (!protection_rmac_users_.empty())
+    {
+        return false;
+    }
     bool success = true;
     try
     {
@@ -937,7 +1037,9 @@ bool VxlanTunnel::deleteTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src,
             }
         }
 
-        if (!deleteMapperHw(mapper_list, map_src))
+        // A surviving tunnel still owns its mapper dependencies. Keep those
+        // until tunnel removal succeeds on a later cleanup attempt.
+        if (ids_.tunnel_id == SAI_NULL_OBJECT_ID && !deleteMapperHw(mapper_list, map_src))
         {
             success = false;
         }
@@ -1034,6 +1136,20 @@ void VxlanTunnel::deletePendingSIPTunnel()
         return;
     }
 
+    auto tunnel_orch = gDirectory.get<VxlanTunnelOrch*>();
+    if (!tunnel_orch->isDipTunnelsSupported())
+    {
+        Port port;
+        auto name = tunnel_orch->getTunnelPortName(getSrcIP().to_string(), true);
+        if (gPortsOrch->getPort(name, port))
+        {
+            if (!gPortsOrch->removeBridgePort(port))
+            {
+                return;
+            }
+            gPortsOrch->removeTunnel(port);
+        }
+    }
     uint8_t mapper_list = 0;
     TUNNELMAP_SET_VLAN(mapper_list);
     TUNNELMAP_SET_VRF(mapper_list);
@@ -1101,7 +1217,7 @@ int VxlanTunnel::getRemoteEndPointRefCnt(const std::string remote_vtep)
     else
     {
         tnl_refcnts = it->second;
-        return (tnl_refcnts.imr_refcnt + tnl_refcnts.mac_refcnt + tnl_refcnts.ip_refcnt);
+        return (tnl_refcnts.imr_refcnt + tnl_refcnts.mac_refcnt + tnl_refcnts.ip_refcnt + tnl_refcnts.protection_refcnt);
     }
 }
 
@@ -1181,6 +1297,18 @@ void VxlanTunnel::updateRemoteEndPointRefCnt(bool inc, tunnel_refcnt_t& tnl_refc
     
             break;
         }
+        case TUNNEL_USER_PROTECTION:
+        {
+            if (inc)
+            {
+                ++tnl_refcnts.protection_refcnt;
+            }
+            else if (tnl_refcnts.protection_refcnt)
+            {
+                --tnl_refcnts.protection_refcnt;
+            }
+            break;
+        }
         default : break;
     }
 }
@@ -1243,6 +1371,12 @@ bool VxlanTunnel::createDynamicDIPTunnel(const std::string dip, tunnel_user_t us
     if (it == tnl_users_.end())
     {
         tunnel_orch->getTunnelNameFromDIP(dip, tunnel_name);
+        // The global DIP name may still belong to another source VTEP.
+        // Its existing users must complete withdrawal before we can reuse it.
+        if (tunnel_orch->isTunnelExists(tunnel_name))
+        {
+            return false;
+        }
         auto dipaddr = IpAddress(dip);
         dip_tunnel = (new VxlanTunnel(tunnel_name, src_ip_, dipaddr, TNL_CREATION_SRC_EVPN));
         tunnel_orch->addTunnel(tunnel_name,dip_tunnel);
@@ -1271,8 +1405,14 @@ bool VxlanTunnel::createDynamicDIPTunnel(const std::string dip, tunnel_user_t us
     return true;
 }
 
-bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t usr, 
-                                                                bool update_refcnt)
+bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t usr,
+                                       bool update_refcnt)
+{
+    return deleteDynamicDIPTunnel(dip, usr, update_refcnt, DipCleanupMode::RetryWithUser);
+}
+
+bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t usr,
+                                       bool update_refcnt, DipCleanupMode cleanupMode)
 {
     uint8_t mapper_list = 0;
     tunnel_refcnt_t tnl_refcnts;
@@ -1284,7 +1424,8 @@ bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t us
     auto it = tnl_users_.find(dip); 
     if (it != tnl_users_.end())
     {
-        tnl_refcnts = it->second;
+        const auto original_refcnts = it->second;
+        tnl_refcnts = original_refcnts;
  
         if (update_refcnt)
         {
@@ -1293,9 +1434,9 @@ bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t us
         }
  
         SWSS_LOG_INFO("diprefcnt = %d",
-                      tnl_refcnts.imr_refcnt + tnl_refcnts.mac_refcnt + tnl_refcnts.ip_refcnt);
+                      tnl_refcnts.imr_refcnt + tnl_refcnts.mac_refcnt + tnl_refcnts.ip_refcnt + tnl_refcnts.protection_refcnt);
         
-        if (tnl_refcnts.imr_refcnt + tnl_refcnts.mac_refcnt + tnl_refcnts.ip_refcnt)
+        if (tnl_refcnts.imr_refcnt + tnl_refcnts.mac_refcnt + tnl_refcnts.ip_refcnt + tnl_refcnts.protection_refcnt)
         {
             return true;
         }
@@ -1304,6 +1445,10 @@ bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t us
         {
             SWSS_LOG_NOTICE("DIP = %s Not deleting tunnel from HW as tunnelPort is not yet deleted. fdbcount = %d",
                            dip.c_str(),tunnelPort.m_fdb_count);
+            if (cleanupMode == DipCleanupMode::DeferHardwareCleanup)
+            {
+                tunnel_orch->deferDIPTunnelCleanup(tunnel_name_, dip);
+            }
             return true;
         }
  
@@ -1317,8 +1462,22 @@ bool VxlanTunnel::deleteDynamicDIPTunnel(const std::string dip, tunnel_user_t us
  
         TUNNELMAP_SET_VLAN(mapper_list);
         TUNNELMAP_SET_VRF(mapper_list);
-        dip_tunnel->deleteTunnelHw(mapper_list,TUNNEL_MAP_USE_COMMON_ENCAP_DECAP, false);
- 
+        if (!dip_tunnel->deleteTunnelHw(mapper_list,TUNNEL_MAP_USE_COMMON_ENCAP_DECAP, false))
+        {
+            if (cleanupMode == DipCleanupMode::DeferHardwareCleanup)
+            {
+                // Legacy callers have already retired their route/flood-list
+                // ownership. Keep zero logical users and retry HW cleanup
+                // independently instead of manufacturing a surviving user.
+                tunnel_orch->deferDIPTunnelCleanup(tunnel_name_, dip);
+                return true;
+            }
+            // A failed removal must retain the object and the original user
+            // count so retry does not decrement the same user twice.
+            tnl_users_[dip] = original_refcnts;
+            return false;
+        }
+
         tnl_users_.erase(dip);
  
         tunnel_orch->delTunnel(tunnel_name);
@@ -1431,6 +1590,44 @@ void VxlanTunnelOrch::doTask(SelectableTimer &timer)
 {
     SWSS_LOG_ENTER();
 
+    // Snapshot keys: cleanup may remove a DIP and its pending source tunnel.
+    const auto pending = m_pendingDIPCleanup;
+    for (const auto &key : pending)
+    {
+        m_pendingDIPCleanup.erase(key);
+        if (!isTunnelExists(key.first))
+        {
+            continue;
+        }
+        auto source = getVxlanTunnel(key.first);
+        // A new owner supersedes deferred deletion. Its later withdrawal
+        // will perform cleanup; never decrement its reference on this retry.
+        if (source->getRemoteEndPointRefCnt(key.second) != 0)
+        {
+            continue;
+        }
+        source->cleanupDynamicDIPTunnel(key.second);
+        if (!isTunnelExists(key.first))
+        {
+            continue;
+        }
+        source = getVxlanTunnel(key.first);
+        if (source->getRemoteEndPointRefCnt(key.second) == 0)
+        {
+            m_pendingDIPCleanup.insert(key);
+        }
+        source->deletePendingSIPTunnel();
+    }
+
+    if (!m_isTunnelCounterMapGenerated)
+    {
+        if (m_pendingDIPCleanup.empty())
+        {
+            m_FlexCounterUpdTimer->stop();
+        }
+        return;
+    }
+
     for (auto it = m_pendingAddToFlexCntr.begin(); it != m_pendingAddToFlexCntr.end(); )
     {
         string value;
@@ -1459,6 +1656,15 @@ void VxlanTunnelOrch::doTask(SelectableTimer &timer)
             ++it;
         }
     }
+}
+void VxlanTunnelOrch::deferDIPTunnelCleanup(const string &source, const string &dip)
+{
+    // Do not postpone an outstanding cleanup on every new withdrawal.
+    if (m_pendingDIPCleanup.empty())
+    {
+        m_FlexCounterUpdTimer->start();
+    }
+    m_pendingDIPCleanup.emplace(source, dip);
 }
 void VxlanTunnelOrch::addTunnelToFlexCounter(sai_object_id_t oid, const string &name)
 {
@@ -1864,9 +2070,9 @@ bool VxlanTunnelOrch::delOperation(const Request& request)
     }
 
     auto vtep_ptr = getVxlanTunnel(tunnel_name);
-    if (vtep_ptr && vtep_ptr->del_tnl_hw_pending)
+    if (vtep_ptr && (vtep_ptr->del_tnl_hw_pending || vtep_ptr->hasProtectionRmacUsers() || vtep_ptr->hasProtectionTunnelUsers()))
     {
-        SWSS_LOG_WARN("VTEP %s not deleted as hw delete is pending", tunnel_name.c_str());
+        SWSS_LOG_WARN("VTEP %s not deleted while hardware cleanup or protection users remain", tunnel_name.c_str());
         return false;
     }
 
@@ -1934,7 +2140,8 @@ bool  VxlanTunnelOrch::addTunnelUser(const std::string remote_vtep, uint32_t vni
         {
             SWSS_LOG_ERROR("Failed to add bridge port for remote VTEP %s", remote_vtep.c_str());
             gPortsOrch->removeTunnel(tunnelPort);
-            vtep_ptr->deleteDynamicDIPTunnel(remote_vtep, usr);
+            vtep_ptr->deleteDynamicDIPTunnel(remote_vtep, usr, true,
+                                            VxlanTunnel::DipCleanupMode::DeferHardwareCleanup);
             return false;
         }
     }
@@ -1997,13 +2204,15 @@ bool  VxlanTunnelOrch::delTunnelUser(const std::string remote_vtep, uint32_t vni
         {
             SWSS_LOG_ERROR("Remove Bridge port failed for remote = %s fdbcount = %d", 
                         remote_vtep.c_str(), tunnelPort.m_fdb_count);
-            return true;
         }
-    
-        gPortsOrch->removeTunnel(tunnelPort);
+        else
+        {
+            gPortsOrch->removeTunnel(tunnelPort);
+        }
     }
 
-    vtep_ptr->deleteDynamicDIPTunnel(remote_vtep, usr);
+    vtep_ptr->deleteDynamicDIPTunnel(remote_vtep, usr, true,
+                                    VxlanTunnel::DipCleanupMode::DeferHardwareCleanup);
     SWSS_LOG_NOTICE("diprefcnt for remote %s = %d",
                      remote_vtep.c_str(), vtep_ptr->getRemoteEndPointRefCnt(remote_vtep));
 

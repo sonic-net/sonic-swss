@@ -162,6 +162,15 @@ class GeneratorTest(unittest.TestCase):
         profile = link_change["programs"]["example"]["link_profile"]
         self.assertIn({"argument": "-lpthread", "classification": "library"}, link_change["link_profiles"][profile])
 
+    def test_fpmsyncd_yaml_link_has_module_provider(self) -> None:
+        makefile = self.fixture.configured / "app/Makefile"
+        makefile.write_text(makefile.read_text().replace("example_LDADD = -lm", "example_LDADD = -lyaml-cpp"))
+        contract = self.fixture.build_contract()
+        profile = contract["programs"]["example"]["link_profile"]
+        self.assertIn({"argument": "-lyaml-cpp", "classification": "library"}, contract["link_profiles"][profile])
+        self.assertEqual(native_build_contract.MODULE_BUILD_MAPPINGS["library_providers"]["yaml-cpp"],
+                         "@swss_debian//libyaml-cpp-dev:libyaml-cpp")
+
     def test_build_contract_requires_declared_path_and_library_mappings(self) -> None:
         makefile = self.fixture.configured / "app/Makefile"
         original = makefile.read_text()
