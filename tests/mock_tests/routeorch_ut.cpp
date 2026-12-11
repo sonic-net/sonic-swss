@@ -3209,4 +3209,49 @@ namespace routeorch_test
         EXPECT_TRUE(gNeighOrch->m_tunnelHostRoutes.empty());
         gNeighOrch->m_syncdNextHops.erase(tunnel_nh);
     }
+
+    TEST_F(RouteOrchTest, RouteOrchDefersNewNextHopOnRemovingInterface)
+    {
+        auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"Ethernet0", "DEL", {}});
+        intfConsumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        ASSERT_TRUE(gIntfsOrch->isIntfChangeInProgress("Ethernet0"));
+
+        auto routeConsumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        entries.clear();
+        entries.push_back({"2.2.2.0/24", "SET", { {"ifname", "Ethernet0"}, {"nexthop", "10.0.0.2"} }});
+        routeConsumer->addToSync(entries);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        ASSERT_EQ(routeConsumer->m_toSync.size(), static_cast<size_t>(1));
+        ASSERT_EQ(gRouteOrch->getSyncdRouteNhgKey(gVirtualRouterId, IpPrefix("2.2.2.0/24")), NextHopGroupKey());
+    }
+
+    TEST_F(RouteOrchTest, IntfsOrchKeepsRifOnSameVrfReAddAfterFoldedRoute)
+    {
+        auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        auto routeConsumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        auto rif = gIntfsOrch->getRouterIntfsId("Ethernet0");
+        ASSERT_NE(rif, SAI_NULL_OBJECT_ID);
+
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"Ethernet0", "DEL", {}});
+        intfConsumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        ASSERT_TRUE(gIntfsOrch->isIntfChangeInProgress("Ethernet0"));
+
+        entries.clear();
+        entries.push_back({"1.1.1.0/24", "SET", { {"ifname", "Ethernet0"}, {"nexthop", "10.0.0.2"} }});
+        routeConsumer->addToSync(entries);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        entries.clear();
+        entries.push_back({"Ethernet0", "SET", { {"NULL", "NULL"}, {"mac_addr", "00:00:00:00:00:00"} }});
+        intfConsumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+
+        ASSERT_FALSE(gIntfsOrch->isIntfChangeInProgress("Ethernet0"));
+        ASSERT_EQ(gIntfsOrch->getRouterIntfsId("Ethernet0"), rif);
+        ASSERT_EQ(intfConsumer->m_toSync.count("Ethernet0"), static_cast<size_t>(0));
+    }
 }
