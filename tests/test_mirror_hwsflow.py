@@ -30,11 +30,11 @@ class TestHwsflowMirror:
 
     def add_route(self):
         dvs = self.dvs
+        self.route_up = True
         dvs.set_interface_status('Ethernet16', 'up')
         dvs.add_ip_address('Ethernet16', '10.0.0.0/30')
         dvs.add_neighbor('Ethernet16', '10.0.0.1', '02:04:06:08:10:12')
         dvs.add_route('2.2.2.2', '10.0.0.1')
-        self.route_up = True
 
     def remove_route(self):
         dvs = self.dvs

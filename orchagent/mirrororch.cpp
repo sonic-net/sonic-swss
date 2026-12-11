@@ -38,7 +38,6 @@
 #define MIRROR_SESSION_UDP_DST_PORT         "udp_dst_port"
 #define MIRROR_SESSION_SAMPLE_RATE          "sample_rate"
 #define MIRROR_SESSION_TRUNCATE_SIZE        "truncate_size"
-#define MIRROR_SESSION_DEFAULT_TRUNCATE_SIZE 128
 #define PORT_MIRROR_SAMPLE_TABLE "PORT_MIRROR_SAMPLE"
 
 // PORT_MIRROR_SAMPLE.truncate_size, in bytes.
@@ -47,6 +46,7 @@ static constexpr uint32_t TRUNCATE_SIZE_MAX = 9216;
 
 #define MIRROR_SESSION_DEFAULT_VLAN_PRI 0
 #define MIRROR_SESSION_DEFAULT_VLAN_CFI 0
+#define MIRROR_SESSION_DEFAULT_TRUNCATE_SIZE 128
 #define MIRROR_SESSION_HWSFLOW_UDP_PORT 6343
 #define MIRROR_SESSION_IP_HDR_VER_4     4
 #define MIRROR_SESSION_IP_HDR_VER_6     6
@@ -551,7 +551,7 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
             }
             else if (fvField(i) == MIRROR_SESSION_TRUNCATE_SIZE)
             {
-                entry.truncateSize = to_uint<uint32_t>(fvValue(i), 64, 9216);
+                entry.truncateSize = to_uint<uint32_t>(fvValue(i), TRUNCATE_SIZE_MIN, TRUNCATE_SIZE_MAX);
                 hwsflow_field_initialized = true;
             }
             else
