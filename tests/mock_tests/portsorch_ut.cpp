@@ -5770,6 +5770,23 @@ namespace portsorch_test
         }
 
         ASSERT_FALSE(bridgePortCalledBeforeLagMember); // bridge port created on lag before lag member was created
+
+        // Clean up VLAN/LAG and restore spied SAI APIs so no bridge port leaks into the persistent SAI-VS mock store.
+        sai_lag_api = orig_lag_api;
+        sai_bridge_api = orig_bridge_api;
+
+        auto removeEntry = [&](const char *tableName, const std::string &key) {
+            std::deque<KeyOpFieldsValuesTuple> del = {{key, DEL_COMMAND, {}}};
+            dynamic_cast<Consumer *>(gPortsOrch->getExecutor(tableName))->addToSync(del);
+        };
+        removeEntry(APP_VLAN_MEMBER_TABLE_NAME,
+                    std::string("Vlan5") + vlanMemberTable.getTableNameSeparator() + std::string("PortChannel0001"));
+        removeEntry(APP_LAG_MEMBER_TABLE_NAME,
+                    std::string("PortChannel0001") + lagMemberTable.getTableNameSeparator() + ports.begin()->first);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        removeEntry(APP_VLAN_TABLE_NAME, "Vlan5");
+        removeEntry(APP_LAG_TABLE_NAME, "PortChannel0001");
+        static_cast<Orch *>(gPortsOrch)->doTask();
     }
 
     /*
@@ -7797,4 +7814,742 @@ TEST_F(PfcWdHwOrchTest, SAIFailureQueueDldr)
     resetPfcWdFailureFlags();
 }
 
+    static bool _vlan_learn_disable_seen = false;
+    static bool _vlan_learn_disable_value = false;
+    static sai_vlan_api_t *_org_vlan_api_for_learn = nullptr;
+
+    static sai_status_t _ut_stub_set_vlan_attr_capture_learn(sai_object_id_t vlan_oid,
+                                                             const sai_attribute_t *attr)
+    {
+        if (attr && attr->id == SAI_VLAN_ATTR_LEARN_DISABLE)
+        {
+            _vlan_learn_disable_seen = true;
+            _vlan_learn_disable_value = attr->value.booldata;
+        }
+        return _org_vlan_api_for_learn->set_vlan_attribute(vlan_oid, attr);
+    }
+
+    TEST_F(PortsOrchTest, VlanMacLearn)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+
+        // Bring up ports.
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // Hook set_vlan_attribute to capture SAI_VLAN_ATTR_LEARN_DISABLE.
+        _vlan_learn_disable_seen = false;
+        _vlan_learn_disable_value = false;
+        sai_vlan_api_t ut_vlan_api = *sai_vlan_api;
+        _org_vlan_api_for_learn = sai_vlan_api;
+        ut_vlan_api.set_vlan_attribute = _ut_stub_set_vlan_attr_capture_learn;
+        sai_vlan_api = &ut_vlan_api;
+
+        // Create a VLAN with MAC learning disabled.
+        vlanTable.set("Vlan10",
+            {
+                {"admin_status", "up"},
+                {"mtu", "9100"},
+                {"mac_learning", "disabled"}
+            }
+        );
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // Restore the SAI vlan api before asserting.
+        sai_vlan_api = _org_vlan_api_for_learn;
+
+        // Remove the VLAN so the test leaves no SAI-VS state behind for the next
+        // test case (the mock SAI object store persists across test cases).
+        std::deque<KeyOpFieldsValuesTuple> vlanDel = {{"Vlan10", DEL_COMMAND, {}}};
+        dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME))->addToSync(vlanDel);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // PortsOrch must have programmed SAI_VLAN_ATTR_LEARN_DISABLE = true.
+        ASSERT_TRUE(_vlan_learn_disable_seen);
+        ASSERT_TRUE(_vlan_learn_disable_value);
+    }
+
+    static bool _vlan_flood_seen_uuc = false, _vlan_flood_seen_umc = false, _vlan_flood_seen_bc = false;
+    static sai_int32_t _vlan_flood_uuc = -1, _vlan_flood_umc = -1, _vlan_flood_bc = -1;
+    static sai_vlan_api_t *_org_vlan_api_for_flood = nullptr;
+
+    static sai_status_t _ut_stub_set_vlan_attr_capture_flood(sai_object_id_t vlan_oid,
+                                                             const sai_attribute_t *attr)
+    {
+        if (attr)
+        {
+            if (attr->id == SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_CONTROL_TYPE)
+            {
+                _vlan_flood_seen_uuc = true;
+                _vlan_flood_uuc = attr->value.s32;
+            }
+            else if (attr->id == SAI_VLAN_ATTR_UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE)
+            {
+                _vlan_flood_seen_umc = true;
+                _vlan_flood_umc = attr->value.s32;
+            }
+            else if (attr->id == SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE)
+            {
+                _vlan_flood_seen_bc = true;
+                _vlan_flood_bc = attr->value.s32;
+            }
+        }
+        return _org_vlan_api_for_flood->set_vlan_attribute(vlan_oid, attr);
+    }
+
+    TEST_F(PortsOrchTest, VlanBumFloodControl)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+
+        // Bring up ports.
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // Hook set_vlan_attribute to capture the BUM flood control types.
+        _vlan_flood_seen_uuc = _vlan_flood_seen_umc = _vlan_flood_seen_bc = false;
+        _vlan_flood_uuc = _vlan_flood_umc = _vlan_flood_bc = -1;
+        sai_vlan_api_t ut_vlan_api = *sai_vlan_api;
+        _org_vlan_api_for_flood = sai_vlan_api;
+        ut_vlan_api.set_vlan_attribute = _ut_stub_set_vlan_attr_capture_flood;
+        sai_vlan_api = &ut_vlan_api;
+
+        // Create a VLAN with all BUM flooding disabled.
+        vlanTable.set("Vlan10",
+            {
+                {"admin_status", "up"},
+                {"mtu", "9100"},
+                {"unknown_unicast_flood", "disabled"},
+                {"unknown_multicast_flood", "disabled"},
+                {"broadcast_flood", "disabled"}
+            }
+        );
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // Restore the SAI vlan api before asserting.
+        sai_vlan_api = _org_vlan_api_for_flood;
+
+        // Remove the VLAN so the test leaves no SAI-VS state behind for the next
+        // test case (the mock SAI object store persists across test cases).
+        std::deque<KeyOpFieldsValuesTuple> vlanDel = {{"Vlan10", DEL_COMMAND, {}}};
+        dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME))->addToSync(vlanDel);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // PortsOrch must have programmed all three flood control types to NONE.
+        ASSERT_TRUE(_vlan_flood_seen_uuc);
+        ASSERT_TRUE(_vlan_flood_seen_umc);
+        ASSERT_TRUE(_vlan_flood_seen_bc);
+        ASSERT_EQ(_vlan_flood_uuc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+        ASSERT_EQ(_vlan_flood_umc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+        ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+    }
+
+    // Regression: per-VLAN BUM flood config must not overwrite proxy-ARP's flood suppression.
+    TEST_F(PortsOrchTest, VlanBumFloodControlProxyArpOwnership)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // Plain L2 VLAN, no BUM flood config yet.
+        vlanTable.set("Vlan10", { {"admin_status", "up"}, {"mtu", "9100"} });
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+
+        // Proxy ARP suppresses BC/UMC flooding via the single owner in PortsOrch.
+        ASSERT_TRUE(gPortsOrch->setVlanProxyArpFloodType(vlan, true));
+
+        Port vlanOwned;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlanOwned));
+        ASSERT_TRUE(vlanOwned.m_vlan_info.proxy_arp_flood);
+        ASSERT_EQ(vlanOwned.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+        ASSERT_EQ(vlanOwned.m_vlan_info.umc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+
+        // A per-VLAN BUM flood config now arrives; capture any BC/UMC writes.
+        _vlan_flood_seen_uuc = _vlan_flood_seen_umc = _vlan_flood_seen_bc = false;
+        _vlan_flood_uuc = _vlan_flood_umc = _vlan_flood_bc = -1;
+        sai_vlan_api_t ut_vlan_api = *sai_vlan_api;
+        _org_vlan_api_for_flood = sai_vlan_api;
+        ut_vlan_api.set_vlan_attribute = _ut_stub_set_vlan_attr_capture_flood;
+        sai_vlan_api = &ut_vlan_api;
+
+        vlanTable.set("Vlan10",
+            {
+                {"admin_status", "up"},
+                {"mtu", "9100"},
+                {"broadcast_flood", "enabled"},
+                {"unknown_multicast_flood", "enabled"}
+            }
+        );
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        sai_vlan_api = _org_vlan_api_for_flood;
+
+        // Guard must skip: proxy-ARP suppression preserved, no BC/UMC reprogram.
+        ASSERT_FALSE(_vlan_flood_seen_bc);
+        ASSERT_FALSE(_vlan_flood_seen_umc);
+
+        Port vlanFinal;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlanFinal));
+        ASSERT_TRUE(vlanFinal.m_vlan_info.proxy_arp_flood);
+        ASSERT_EQ(vlanFinal.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+        ASSERT_EQ(vlanFinal.m_vlan_info.umc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+
+        // Cleanup so the mock SAI object store stays clean for later test cases.
+        std::deque<KeyOpFieldsValuesTuple> vlanDel = {{"Vlan10", DEL_COMMAND, {}}};
+        dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME))->addToSync(vlanDel);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+    }
+
+    // Regression (gap 1): proxy ARP owns only BC/UMC, so a per-VLAN unknown-unicast
+    // flood config must still be applied while proxy ARP is enabled.
+    TEST_F(PortsOrchTest, VlanBumFloodControlProxyArpUucApplied)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        vlanTable.set("Vlan10", { {"admin_status", "up"}, {"mtu", "9100"} });
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+        ASSERT_TRUE(gPortsOrch->setVlanProxyArpFloodType(vlan, true));
+
+        // A per-VLAN config carrying unknown-unicast now arrives; capture flood writes.
+        _vlan_flood_seen_uuc = _vlan_flood_seen_umc = _vlan_flood_seen_bc = false;
+        _vlan_flood_uuc = _vlan_flood_umc = _vlan_flood_bc = -1;
+        sai_vlan_api_t ut_vlan_api = *sai_vlan_api;
+        _org_vlan_api_for_flood = sai_vlan_api;
+        ut_vlan_api.set_vlan_attribute = _ut_stub_set_vlan_attr_capture_flood;
+        sai_vlan_api = &ut_vlan_api;
+
+        vlanTable.set("Vlan10",
+            {
+                {"admin_status", "up"},
+                {"mtu", "9100"},
+                {"unknown_unicast_flood", "disabled"},
+                {"broadcast_flood", "enabled"},
+                {"unknown_multicast_flood", "enabled"}
+            }
+        );
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        sai_vlan_api = _org_vlan_api_for_flood;
+
+        // UUC must be programmed (proxy ARP does not own it); BC/UMC stay suppressed.
+        ASSERT_TRUE(_vlan_flood_seen_uuc);
+        ASSERT_EQ(_vlan_flood_uuc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+        ASSERT_FALSE(_vlan_flood_seen_bc);
+        ASSERT_FALSE(_vlan_flood_seen_umc);
+
+        Port vlanFinal;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlanFinal));
+        ASSERT_TRUE(vlanFinal.m_vlan_info.proxy_arp_flood);
+        ASSERT_EQ(vlanFinal.m_vlan_info.uuc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+        ASSERT_EQ(vlanFinal.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+        ASSERT_EQ(vlanFinal.m_vlan_info.umc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+
+        std::deque<KeyOpFieldsValuesTuple> vlanDel = {{"Vlan10", DEL_COMMAND, {}}};
+        dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME))->addToSync(vlanDel);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+    }
+
+    // Regression (gap 2): disabling proxy ARP must restore the configured BC/UMC flood
+    // types, not reset them to ALL.
+    TEST_F(PortsOrchTest, VlanBumFloodControlProxyArpRestoreOnDisable)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // Configure BC=disabled (NONE), UMC=enabled (ALL) while proxy ARP is off.
+        vlanTable.set("Vlan10",
+            {
+                {"admin_status", "up"},
+                {"mtu", "9100"},
+                {"broadcast_flood", "disabled"},
+                {"unknown_multicast_flood", "enabled"}
+            }
+        );
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+        ASSERT_EQ(vlan.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+        ASSERT_EQ(vlan.m_vlan_info.umc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_ALL);
+
+        // Proxy ARP on -> both suppressed to NONE.
+        ASSERT_TRUE(gPortsOrch->setVlanProxyArpFloodType(vlan, true));
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+        ASSERT_EQ(vlan.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+        ASSERT_EQ(vlan.m_vlan_info.umc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+
+        // Capture the writes performed when proxy ARP is disabled.
+        _vlan_flood_seen_uuc = _vlan_flood_seen_umc = _vlan_flood_seen_bc = false;
+        _vlan_flood_uuc = _vlan_flood_umc = _vlan_flood_bc = -1;
+        sai_vlan_api_t ut_vlan_api = *sai_vlan_api;
+        _org_vlan_api_for_flood = sai_vlan_api;
+        ut_vlan_api.set_vlan_attribute = _ut_stub_set_vlan_attr_capture_flood;
+        sai_vlan_api = &ut_vlan_api;
+
+        ASSERT_TRUE(gPortsOrch->setVlanProxyArpFloodType(vlan, false));
+
+        sai_vlan_api = _org_vlan_api_for_flood;
+
+        // Disabling restores the configured values: BC=NONE, UMC=ALL (not ALL/ALL).
+        ASSERT_TRUE(_vlan_flood_seen_bc);
+        ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+        ASSERT_TRUE(_vlan_flood_seen_umc);
+        ASSERT_EQ(_vlan_flood_umc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_ALL));
+
+        Port vlanFinal;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlanFinal));
+        ASSERT_FALSE(vlanFinal.m_vlan_info.proxy_arp_flood);
+        ASSERT_EQ(vlanFinal.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+        ASSERT_EQ(vlanFinal.m_vlan_info.umc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_ALL);
+
+        std::deque<KeyOpFieldsValuesTuple> vlanDel = {{"Vlan10", DEL_COMMAND, {}}};
+        dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME))->addToSync(vlanDel);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+    }
+
+    // Regression (gap 2, variant): a BC/UMC config that arrives WHILE proxy ARP is on must be
+    // remembered and applied when proxy ARP is disabled.
+    TEST_F(PortsOrchTest, VlanBumFloodControlProxyArpConfigDuringSuppression)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        vlanTable.set("Vlan10", { {"admin_status", "up"}, {"mtu", "9100"} });
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+        ASSERT_TRUE(gPortsOrch->setVlanProxyArpFloodType(vlan, true));
+
+        // Config arrives while proxy ARP suppresses BC/UMC: BC=disabled, UMC=enabled.
+        vlanTable.set("Vlan10",
+            {
+                {"admin_status", "up"},
+                {"mtu", "9100"},
+                {"broadcast_flood", "disabled"},
+                {"unknown_multicast_flood", "enabled"}
+            }
+        );
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // Still suppressed while proxy ARP is on.
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+        ASSERT_EQ(vlan.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+        ASSERT_EQ(vlan.m_vlan_info.umc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+
+        // Disable proxy ARP -> apply the config captured during suppression.
+        _vlan_flood_seen_uuc = _vlan_flood_seen_umc = _vlan_flood_seen_bc = false;
+        _vlan_flood_uuc = _vlan_flood_umc = _vlan_flood_bc = -1;
+        sai_vlan_api_t ut_vlan_api = *sai_vlan_api;
+        _org_vlan_api_for_flood = sai_vlan_api;
+        ut_vlan_api.set_vlan_attribute = _ut_stub_set_vlan_attr_capture_flood;
+        sai_vlan_api = &ut_vlan_api;
+
+        ASSERT_TRUE(gPortsOrch->setVlanProxyArpFloodType(vlan, false));
+
+        sai_vlan_api = _org_vlan_api_for_flood;
+
+        ASSERT_TRUE(_vlan_flood_seen_bc);
+        ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+        ASSERT_TRUE(_vlan_flood_seen_umc);
+        ASSERT_EQ(_vlan_flood_umc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_ALL));
+
+        Port vlanFinal;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlanFinal));
+        ASSERT_FALSE(vlanFinal.m_vlan_info.proxy_arp_flood);
+        ASSERT_EQ(vlanFinal.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+        ASSERT_EQ(vlanFinal.m_vlan_info.umc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_ALL);
+
+        std::deque<KeyOpFieldsValuesTuple> vlanDel = {{"Vlan10", DEL_COMMAND, {}}};
+        dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME))->addToSync(vlanDel);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+    }
+
+    // Big picture: a VXLAN/EVPN flood group (COMBINED) owns the attribute; proxy ARP must not
+    // overwrite it (would orphan the L2MC group). UMC is not VXLAN-owned, so it is still suppressed.
+    TEST_F(PortsOrchTest, VlanBumFloodControlProxyArpSkipsVxlanCombined)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        vlanTable.set("Vlan10", { {"admin_status", "up"}, {"mtu", "9100"} });
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+        // Fabricate a VXLAN/EVPN flood group owning BC (COMBINED); UMC stays ALL.
+        vlan.m_vlan_info.bc_flood_type = SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED;
+
+        _vlan_flood_seen_uuc = _vlan_flood_seen_umc = _vlan_flood_seen_bc = false;
+        _vlan_flood_uuc = _vlan_flood_umc = _vlan_flood_bc = -1;
+        sai_vlan_api_t ut_vlan_api = *sai_vlan_api;
+        _org_vlan_api_for_flood = sai_vlan_api;
+        ut_vlan_api.set_vlan_attribute = _ut_stub_set_vlan_attr_capture_flood;
+        sai_vlan_api = &ut_vlan_api;
+
+        ASSERT_TRUE(gPortsOrch->setVlanProxyArpFloodType(vlan, true));
+
+        sai_vlan_api = _org_vlan_api_for_flood;
+
+        // BC (COMBINED) left intact; UMC suppressed to NONE.
+        ASSERT_FALSE(_vlan_flood_seen_bc);
+        ASSERT_TRUE(_vlan_flood_seen_umc);
+        ASSERT_EQ(_vlan_flood_umc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+
+        Port vlanFinal;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlanFinal));
+        ASSERT_EQ(vlanFinal.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED);
+        ASSERT_EQ(vlanFinal.m_vlan_info.umc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+
+        std::deque<KeyOpFieldsValuesTuple> vlanDel = {{"Vlan10", DEL_COMMAND, {}}};
+        dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME))->addToSync(vlanDel);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // The fabricated COMBINED state is cache-only; confirm cleanup fully removed the VLAN
+        // so this test leaves the shared saivs mock clean.
+        Port vlanGone;
+        ASSERT_FALSE(gPortsOrch->getPort("Vlan10", vlanGone));
+    }
+
+    static sai_status_t _ut_stub_create_l2mc_group(sai_object_id_t *oid, sai_object_id_t,
+                                                   uint32_t, const sai_attribute_t *)
+    {
+        *oid = 0x7a00000000000001;
+        return SAI_STATUS_SUCCESS;
+    }
+
+    static sai_status_t _ut_stub_create_l2mc_group_member(sai_object_id_t *oid, sai_object_id_t,
+                                                          uint32_t, const sai_attribute_t *)
+    {
+        *oid = 0x7b00000000000001;
+        return SAI_STATUS_SUCCESS;
+    }
+
+    static sai_status_t _ut_stub_remove_l2mc_object(sai_object_id_t)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    static sai_status_t _ut_stub_set_vlan_attr_vxlan_flood(sai_object_id_t vlan_oid,
+                                                           const sai_attribute_t *attr)
+    {
+        // The mock has no real L2MC group, so keep flood-group writes (and COMBINED) out of saivs.
+        bool combined = (attr->id == SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_CONTROL_TYPE ||
+                         attr->id == SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE) &&
+                        attr->value.s32 == SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED;
+        if (attr->id == SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_GROUP ||
+            attr->id == SAI_VLAN_ATTR_BROADCAST_FLOOD_GROUP || combined)
+        {
+            return SAI_STATUS_SUCCESS;
+        }
+        return _ut_stub_set_vlan_attr_capture_flood(vlan_oid, attr);
+    }
+
+    // Drives the real VXLAN/EVPN flood-group path (addVlanMember/removeVlanMember with an
+    // end-point IP) on Vlan10; restores SAI APIs and PortsOrch state even if an assert fails.
+    struct VxlanFloodGroupScope
+    {
+        const string tunnel = string(EVPN_TUNNEL_PORT_PREFIX) + "10.0.0.2";
+        const string endpoint = "10.0.0.2";
+        sai_vlan_api_t vlan_api;
+        sai_l2mc_group_api_t l2mc_api;
+        sai_vlan_api_t *org_vlan_api;
+        sai_l2mc_group_api_t *org_l2mc_api;
+        bool added_uuc_cap, added_bc_cap;
+
+        VxlanFloodGroupScope()
+        {
+            org_vlan_api = sai_vlan_api;
+            org_l2mc_api = sai_l2mc_group_api;
+            _org_vlan_api_for_flood = org_vlan_api;
+            vlan_api = *org_vlan_api;
+            vlan_api.set_vlan_attribute = _ut_stub_set_vlan_attr_vxlan_flood;
+            sai_vlan_api = &vlan_api;
+            l2mc_api = *org_l2mc_api;
+            l2mc_api.create_l2mc_group = _ut_stub_create_l2mc_group;
+            l2mc_api.remove_l2mc_group = _ut_stub_remove_l2mc_object;
+            l2mc_api.create_l2mc_group_member = _ut_stub_create_l2mc_group_member;
+            l2mc_api.remove_l2mc_group_member = _ut_stub_remove_l2mc_object;
+            sai_l2mc_group_api = &l2mc_api;
+
+            added_uuc_cap = gPortsOrch->uuc_sup_flood_control_type.insert(SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED).second;
+            added_bc_cap = gPortsOrch->bc_sup_flood_control_type.insert(SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED).second;
+
+            // Null bridge port keeps FdbOrch's flush on the VLAN-only path.
+            Port port(tunnel, Port::TUNNEL);
+            port.m_bridge_port_id = SAI_NULL_OBJECT_ID;
+            gPortsOrch->m_portList[tunnel] = port;
+            gPortsOrch->m_bridge_port_ref_count[tunnel] = 0;
+        }
+
+        ~VxlanFloodGroupScope()
+        {
+            // Detach the end point if an assert left it attached, while the stubs are still in place.
+            Port vlan;
+            if (gPortsOrch->getPort("Vlan10", vlan) && vlan.m_vlan_info.l2mc_members.count(endpoint))
+            {
+                remove();
+            }
+            gPortsOrch->m_portList.erase(tunnel);
+            gPortsOrch->m_bridge_port_ref_count.erase(tunnel);
+            if (added_uuc_cap)
+            {
+                gPortsOrch->uuc_sup_flood_control_type.erase(SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED);
+            }
+            if (added_bc_cap)
+            {
+                gPortsOrch->bc_sup_flood_control_type.erase(SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED);
+            }
+            sai_l2mc_group_api = org_l2mc_api;
+            sai_vlan_api = org_vlan_api;
+        }
+
+        bool add()
+        {
+            Port vlan, port;
+            string tagging_mode = "tagged";
+            return gPortsOrch->getPort("Vlan10", vlan) && gPortsOrch->getPort(tunnel, port) &&
+                   gPortsOrch->addVlanMember(vlan, port, tagging_mode, endpoint);
+        }
+
+        bool remove()
+        {
+            Port vlan, port;
+            return gPortsOrch->getPort("Vlan10", vlan) && gPortsOrch->getPort(tunnel, port) &&
+                   gPortsOrch->removeVlanMember(vlan, port, endpoint);
+        }
+    };
+
+    static void _initPortsAndVlan10(swss::DBConnector *app_db, const vector<FieldValueTuple> &flood)
+    {
+        Table portTable = Table(app_db, APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(app_db, APP_VLAN_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        vector<FieldValueTuple> fvs = { {"admin_status", "up"}, {"mtu", "9100"} };
+        fvs.insert(fvs.end(), flood.begin(), flood.end());
+        vlanTable.set("Vlan10", fvs);
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+    }
+
+    static void _setVlan10Flood(swss::DBConnector *app_db, const vector<FieldValueTuple> &flood)
+    {
+        Table vlanTable = Table(app_db, APP_VLAN_TABLE_NAME);
+        vector<FieldValueTuple> fvs = { {"admin_status", "up"}, {"mtu", "9100"} };
+        fvs.insert(fvs.end(), flood.begin(), flood.end());
+        vlanTable.set("Vlan10", fvs);
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+    }
+
+    static void _resetFloodCapture()
+    {
+        _vlan_flood_seen_uuc = _vlan_flood_seen_umc = _vlan_flood_seen_bc = false;
+        _vlan_flood_uuc = _vlan_flood_umc = _vlan_flood_bc = -1;
+    }
+
+    // Deletes Vlan10 on scope exit, so a failed assert cannot leak it into later test cases.
+    struct Vlan10Scope
+    {
+        ~Vlan10Scope()
+        {
+            std::deque<KeyOpFieldsValuesTuple> vlanDel = {{"Vlan10", DEL_COMMAND, {}}};
+            dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME))->addToSync(vlanDel);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+            Port vlanGone;
+            EXPECT_FALSE(gPortsOrch->getPort("Vlan10", vlanGone));
+        }
+    };
+
+    // Config that arrives while a VXLAN/EVPN group owns UUC/BC is deferred (UMC, not
+    // VXLAN-owned, applies at once) and is applied when the group is removed.
+    TEST_F(PortsOrchTest, VlanBumFloodControlDeferredUnderVxlanGroup)
+    {
+        Vlan10Scope vlan10;
+        _initPortsAndVlan10(m_app_db.get(), {});
+        {
+            VxlanFloodGroupScope vxlan;
+            ASSERT_TRUE(vxlan.add());
+
+            _resetFloodCapture();
+            _setVlan10Flood(m_app_db.get(), { {"unknown_unicast_flood", "disabled"},
+                                              {"unknown_multicast_flood", "disabled"},
+                                              {"broadcast_flood", "disabled"} });
+
+            ASSERT_FALSE(_vlan_flood_seen_uuc);
+            ASSERT_FALSE(_vlan_flood_seen_bc);
+            ASSERT_TRUE(_vlan_flood_seen_umc);
+            ASSERT_EQ(_vlan_flood_umc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+
+            Port vlan;
+            ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+            ASSERT_EQ(vlan.m_vlan_info.uuc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED);
+            ASSERT_EQ(vlan.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED);
+
+            _resetFloodCapture();
+            ASSERT_TRUE(vxlan.remove());
+
+            ASSERT_TRUE(_vlan_flood_seen_uuc);
+            ASSERT_EQ(_vlan_flood_uuc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+            ASSERT_TRUE(_vlan_flood_seen_bc);
+            ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+
+            ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+            ASSERT_EQ(vlan.m_vlan_info.uuc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+            ASSERT_EQ(vlan.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+        }
+    }
+
+    // Config applied first, then a VXLAN/EVPN group takes UUC/BC; removing the group
+    // restores the configured values, not ALL.
+    TEST_F(PortsOrchTest, VlanBumFloodControlRestoredAfterVxlanGroup)
+    {
+        Vlan10Scope vlan10;
+        _initPortsAndVlan10(m_app_db.get(), { {"unknown_unicast_flood", "disabled"},
+                                              {"broadcast_flood", "disabled"} });
+        {
+            VxlanFloodGroupScope vxlan;
+            ASSERT_TRUE(vxlan.add());
+
+            _resetFloodCapture();
+            ASSERT_TRUE(vxlan.remove());
+
+            ASSERT_TRUE(_vlan_flood_seen_uuc);
+            ASSERT_EQ(_vlan_flood_uuc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+            ASSERT_TRUE(_vlan_flood_seen_bc);
+            ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+        }
+    }
+
+    // Proxy ARP still on when the VXLAN/EVPN group is removed: BC goes back to proxy ARP's NONE.
+    TEST_F(PortsOrchTest, VlanBumFloodControlVxlanGroupRemovedUnderProxyArp)
+    {
+        Vlan10Scope vlan10;
+        _initPortsAndVlan10(m_app_db.get(), {});
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+        ASSERT_TRUE(gPortsOrch->setVlanProxyArpFloodType(vlan, true));
+        {
+            VxlanFloodGroupScope vxlan;
+            ASSERT_TRUE(vxlan.add());
+
+            _resetFloodCapture();
+            ASSERT_TRUE(vxlan.remove());
+
+            ASSERT_TRUE(_vlan_flood_seen_bc);
+            ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+            ASSERT_TRUE(_vlan_flood_seen_uuc);
+            ASSERT_EQ(_vlan_flood_uuc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_ALL));
+        }
+    }
+
+    // No per-VLAN flood config: removing the VXLAN/EVPN group restores ALL, as before.
+    TEST_F(PortsOrchTest, VlanBumFloodControlVxlanGroupRemovedDefaultAll)
+    {
+        Vlan10Scope vlan10;
+        _initPortsAndVlan10(m_app_db.get(), {});
+        {
+            VxlanFloodGroupScope vxlan;
+            ASSERT_TRUE(vxlan.add());
+
+            _resetFloodCapture();
+            ASSERT_TRUE(vxlan.remove());
+
+            ASSERT_TRUE(_vlan_flood_seen_uuc);
+            ASSERT_EQ(_vlan_flood_uuc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_ALL));
+            ASSERT_TRUE(_vlan_flood_seen_bc);
+            ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_ALL));
+        }
+    }
 }
