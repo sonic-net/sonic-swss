@@ -1495,7 +1495,7 @@ bool FgNhgOrch::setFgNhg(sai_object_id_t vrf_id, const IpPrefix &ipPrefix, const
                 }
                 FGNextHopInfo fg_nh_info = {0, "", LINK_DOWN}; // prefix_based match_mode uses single bank 0
                 // find link for the next hop
-                if (m_neighOrch->hasNextHop(nhk))
+                if (m_neighOrch->isNeighborResolved(nhk))
                 {
                     Port p;
                     if (gPortsOrch->getPort(nhk.alias, p))
@@ -1539,7 +1539,7 @@ bool FgNhgOrch::setFgNhg(sai_object_id_t vrf_id, const IpPrefix &ipPrefix, const
     for (NextHopKey nhk : next_hop_set)
     {
         auto nexthop_entry = fgNhgEntry->next_hops.find(nhk.ip_address);
-        if (!m_neighOrch->hasNextHop(nhk))
+        if (!m_neighOrch->ensureNextHop(nhk))
         {
             SWSS_LOG_NOTICE("Failed to get next hop %s:%s in neighorch",
                     nhk.to_string().c_str(), nextHops.to_string().c_str());
@@ -2399,7 +2399,7 @@ bool FgNhgOrch::doTaskFgNhgMember(const KeyOpFieldsValuesTuple & t)
             }
 
             /* query and check the next hop is valid in neighOrcch */
-            if (!m_neighOrch->hasNextHop(nhk))
+            if (!m_neighOrch->ensureNextHop(nhk))
             {
                 SWSS_LOG_INFO("Nexthop %s is not resolved yet", nhk.to_string().c_str());
             }
@@ -2423,7 +2423,7 @@ bool FgNhgOrch::doTaskFgNhgMember(const KeyOpFieldsValuesTuple & t)
     else if (op == DEL_COMMAND)
     {
         /* remove next hop from SAI group if its a resolved nh which is programmed to SAI*/
-        if (m_neighOrch->hasNextHop(nhk))
+        if (m_neighOrch->hasSyncdNextHop(nhk))
         {
             if (!invalidNextHopInNextHopGroup(nhk))
             {

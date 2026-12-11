@@ -511,7 +511,7 @@ bool RouteOrch::addLabelRoute(LabelRouteBulkContext& ctx, const NextHopGroupKey 
         }
         else
         {
-            if (m_neighOrch->hasNextHop(nexthop))
+            if (m_neighOrch->ensureNextHop(nexthop))
             {
                 next_hop_id = m_neighOrch->getNextHopId(nexthop);
             }
@@ -552,7 +552,7 @@ bool RouteOrch::addLabelRoute(LabelRouteBulkContext& ctx, const NextHopGroupKey 
                 for (auto it = nextHops.getNextHops().begin(); it != nextHops.getNextHops().end(); ++it)
                 {
                     const NextHopKey& nextHop = *it;
-                    if (!m_neighOrch->hasNextHop(nextHop))
+                    if (!m_neighOrch->hasSyncdNextHop(nextHop))
                     {
                         SWSS_LOG_INFO("Failed to get next hop %s in %s, resolving neighbor",
                                       nextHop.to_string().c_str(), nextHops.to_string().c_str());
@@ -715,7 +715,7 @@ bool RouteOrch::addLabelRoutePost(const LabelRouteBulkContext& ctx, const NextHo
         }
         else
         {
-            if (!m_neighOrch->hasNextHop(nexthop))
+            if (!m_neighOrch->hasSyncdNextHop(nexthop))
             {
                 SWSS_LOG_INFO("Failed to get next hop %s for label %u",
                               nextHops.to_string().c_str(), label);
