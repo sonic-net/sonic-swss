@@ -64,6 +64,7 @@ private:
     swss::NotificationConsumer* m_bfdStateNotificationConsumer;
     bool register_state_change_notif;
     std::map<std::string, vector<FieldValueTuple>> bfd_session_cache;
+    std::unique_ptr<swss::DBConnector> m_notificationsDb;
 
 };
 

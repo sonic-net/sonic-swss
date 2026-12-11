@@ -155,7 +155,7 @@ private:
     map<FdbEntry, FdbData> m_entries;
     fdb_entries_by_port_t m_entries_by_port;
     saved_fdb_entries_by_port_t saved_fdb_entries;
-    vector<Table*> m_appTables;
+    vector<std::unique_ptr<Table>> m_appTables;
     Table m_fdbStateTable;
     Table m_mclagFdbStateTable;
     NotificationConsumer* m_flushNotificationsConsumer;
