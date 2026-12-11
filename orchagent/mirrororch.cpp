@@ -1627,7 +1627,20 @@ sai_status_t MirrorOrch::createSamplePacket(const string& name, SampleBinding& b
     }
     // HWSFLOW samples and truncates at the mirror session. The port bind still needs a SamplePacket,
     // so it carries the session rate. Truncation stays on the session to match the SAI model.
+    // All bindings of one session share its SamplePacket.
     bool hwsflow = session.type == MIRROR_SESSION_HWSFLOW;
+    if (hwsflow)
+    {
+        for (const auto& item : m_sampleBindings)
+        {
+            if (item.second.session == binding.session && item.second.samplepacketId != SAI_NULL_OBJECT_ID)
+            {
+                binding.samplepacketId = item.second.samplepacketId;
+                increaseRefCount(binding.session);
+                return SAI_STATUS_SUCCESS;
+            }
+        }
+    }
     uint32_t rate = hwsflow ? session.sampleRate : binding.rate;
     uint32_t truncate = hwsflow ? 0 : binding.truncate;
     vector<sai_attribute_t> attrs;
@@ -1728,7 +1741,13 @@ bool MirrorOrch::clearSampleBinding(const string& key, SampleBinding& binding)
     }
     if (binding.samplepacketId != SAI_NULL_OBJECT_ID)
     {
-        auto status = sai_samplepacket_api->remove_samplepacket(binding.samplepacketId);
+        // Remove the SamplePacket only if no other binding uses it.
+        bool shared = false;
+        for (const auto& item : m_sampleBindings)
+        {
+            shared |= &item.second != &binding && item.second.samplepacketId == binding.samplepacketId;
+        }
+        auto status = shared ? SAI_STATUS_SUCCESS : sai_samplepacket_api->remove_samplepacket(binding.samplepacketId);
         if (status != SAI_STATUS_SUCCESS &&
             status != SAI_STATUS_ITEM_NOT_FOUND && status != SAI_STATUS_ADDR_NOT_FOUND)
         {

@@ -929,12 +929,40 @@ TEST_F(HwsflowSessionTest, SessionSamplesAndTruncatesAndSamplePacketsCarryOnlyTh
     ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", hwsflowFields()), task_success);
     ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet4|rx", hwsflowFields()), task_success);
     EXPECT_EQ(g_mirror_creates.size(), 1u);
-    EXPECT_NE(sampleOn("Ethernet0"), sampleOn("Ethernet4"));
+    EXPECT_EQ(sampleOn("Ethernet0"), sampleOn("Ethernet4"));
     for (const string port : {"Ethernet0", "Ethernet4"})
     {
         EXPECT_EQ(samplepacketRate(port), 1024u);
         EXPECT_EQ(samplepacketTruncate(port), 0u);
     }
+}
+
+TEST_F(HwsflowSessionTest, BindingsShareOneSamplePacketUntilTheLastIsRemoved)
+{
+    auto& session = addSession();
+    ASSERT_TRUE(gMirrorOrch->activateSession("hws1", session));
+    const vector<string> ports{"Ethernet0", "Ethernet4", "Ethernet12", "Ethernet16", "Ethernet20"};
+    for (const auto& port : ports)
+    {
+        writeBinding(port + "|rx", hwsflowFields());
+    }
+    const auto shared = sampleOn(ports[0]);
+    ASSERT_NE(shared, SAI_NULL_OBJECT_ID);
+    for (const auto& port : ports)
+    {
+        EXPECT_EQ(sampleOn(port), shared);
+    }
+
+    sai_attribute_t attr{};
+    attr.id = SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE;
+    for (size_t i = 0; i + 1 < ports.size(); i++)
+    {
+        remove(ports[i] + "|rx");
+        EXPECT_EQ(sampleOn(ports[i]), SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(sai_samplepacket_api->get_samplepacket_attribute(shared, 1, &attr), SAI_STATUS_SUCCESS);
+    }
+    remove(ports.back() + "|rx");
+    EXPECT_NE(sai_samplepacket_api->get_samplepacket_attribute(shared, 1, &attr), SAI_STATUS_SUCCESS);
 }
 
 TEST_F(HwsflowSessionTest, SessionWithoutTruncateSizeSendsNoTruncateSize)
