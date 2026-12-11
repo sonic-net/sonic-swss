@@ -1203,14 +1203,22 @@ public:
     }
 
     void addRemoteMac(unsigned int ifindex, uint16_t vlan, uint8_t lastOctet,
-                      uint16_t type = RTM_NEWNEIGH)
+                      uint16_t type = RTM_NEWNEIGH, const char *vtep = "10.1.1.1",
+                      uint32_t group = 0)
     {
         MacMsg req;
         buildMacMsg(req, type, NUD_REACHABLE);
         setLastOctet(req, lastOctet);
         req.ndm.ndm_ifindex = (int)ifindex;
         addVlan(req, vlan);
-        addVtep(req, "10.1.1.1");
+        if (group)
+        {
+            addNhgId(req, group);
+        }
+        else if (vtep)
+        {
+            addVtep(req, vtep);
+        }
         addSrcVni(req, TEST_VNI);
         feed(req);
     }
@@ -1333,25 +1341,80 @@ TEST_F(MacSyncLinkDelTest, RowOrchagentHasNotReadGoesWithTheLink)
     EXPECT_EQ(rowDels(), dels + 1);
 }
 
-/* The VLAN's rows go whoever wrote them; Ethernet Segment port rows (no VTEP,
- * the kernel keeps them on the port) and other VLANs' rows stay. Rows another
- * writer left are the ones the connect marked stale. */
-TEST_F(MacSyncLinkDelTest, RowsOfTheVlanGoWhoeverWroteThem)
+TEST_F(MacSyncLinkDelTest, LinkDeleteUsesTheCurrentOwner)
 {
-    putRow(key(100, 0x01), {{"remote_vtep", "10.1.1.1"}, {"type", "dynamic"}, {"vni", "20100"}});
-    putRow(key(100, 0x02), {{"nexthop_group", "7"}, {"type", "dynamic"}, {"vni", "20100"}});
-    putRow(key(100, 0x03), {{"ifname", "PortChannel1"}, {"type", "dynamic"}, {"vni", "0"}});
-    putRow(key(1000, 0x01), {{"remote_vtep", "10.1.1.1"}, {"type", "dynamic"}, {"vni", "21000"}});
+    m_links[OTHER_VTEP_IFINDEX] = "vtep2-100";
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01);
+    addRemoteMac(OTHER_VTEP_IFINDEX, 100, 0x02);
+
+    // This row came from APPL_DB without an interface and stays for the stale sweep.
+    putRow(key(100, 0x03), {{"remote_vtep", "10.1.1.3"}, {"type", "dynamic"}});
     ASSERT_TRUE(m_macSync->markRemoteMacsStale(0));
 
     delLink(VTEP_IFINDEX, "vtep1-100", "vxlan");
 
     EXPECT_FALSE(hasEntry(key(100, 0x01)));
-    EXPECT_FALSE(hasEntry(key(100, 0x02)));
+    EXPECT_TRUE(hasEntry(key(100, 0x02)));
     EXPECT_TRUE(hasEntry(key(100, 0x03)));
-    EXPECT_TRUE(hasEntry(key(1000, 0x01)));
-    EXPECT_EQ(m_macSync->m_staleRemoteMacs.count(key(100, 0x01)), 0u);
     EXPECT_EQ(m_macSync->m_staleRemoteMacs.count(key(100, 0x03)), 1u);
+}
+
+TEST_F(MacSyncLinkDelTest, DelayedWithdrawFromPreviousTunnelKeepsMovedMac)
+{
+    m_links[OTHER_VTEP_IFINDEX] = "vtep2-100";
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01);
+    addRemoteMac(OTHER_VTEP_IFINDEX, 100, 0x01);
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01, RTM_DELNEIGH);
+    EXPECT_TRUE(hasEntry(key(100, 0x01)));
+
+    addRemoteMac(OTHER_VTEP_IFINDEX, 100, 0x01, RTM_DELNEIGH);
+    EXPECT_FALSE(hasEntry(key(100, 0x01)));
+}
+
+TEST_F(MacSyncLinkDelTest, DelayedWithdrawFromPreviousVtepOnTheSameTunnelKeepsMovedMac)
+{
+    const auto mac = key(100, 0x01);
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01, RTM_NEWNEIGH, "10.1.1.1");
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01, RTM_NEWNEIGH, "10.1.1.2");
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01, RTM_DELNEIGH, "10.1.1.1");
+
+    std::vector<FieldValueTuple> row;
+    ASSERT_TRUE(getEntry(mac, row));
+    EXPECT_EQ(fieldValue(row, "remote_vtep"), "10.1.1.2");
+
+    // A delete from the owning link can omit the destination.
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01, RTM_DELNEIGH, nullptr);
+    EXPECT_FALSE(hasEntry(mac));
+}
+
+TEST_F(MacSyncLinkDelTest, DelayedWithdrawalKeepsUnreplayedRowForAnotherVtep)
+{
+    const auto mac = key(100, 0x01);
+    putRow(mac, {{"remote_vtep", "10.1.1.2"}, {"type", "dynamic"}});
+    ASSERT_TRUE(m_macSync->markRemoteMacsStale(0));
+
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01, RTM_DELNEIGH, "10.1.1.1");
+    EXPECT_TRUE(hasEntry(mac));
+    EXPECT_EQ(m_macSync->m_staleRemoteMacs.count(mac), 1u);
+
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01, RTM_DELNEIGH, "10.1.1.2");
+    EXPECT_FALSE(hasEntry(mac));
+    EXPECT_EQ(m_macSync->m_staleRemoteMacs.count(mac), 0u);
+}
+
+TEST_F(MacSyncLinkDelTest, DelayedWithdrawFromPreviousNexthopGroupKeepsMovedMac)
+{
+    const auto mac = key(100, 0x01);
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01, RTM_NEWNEIGH, nullptr, 101);
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01, RTM_NEWNEIGH, nullptr, 202);
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01, RTM_DELNEIGH, nullptr, 101);
+
+    std::vector<FieldValueTuple> row;
+    ASSERT_TRUE(getEntry(mac, row));
+    EXPECT_EQ(fieldValue(row, "nexthop_group"), "202");
+
+    addRemoteMac(VTEP_IFINDEX, 100, 0x01, RTM_DELNEIGH, nullptr, 202);
+    EXPECT_FALSE(hasEntry(mac));
 }
 
 /* The rows of a deleted netdev are found without searching APPL_DB, which
@@ -1368,13 +1431,13 @@ TEST_F(MacSyncLinkDelTest, LinkDeleteDoesNotSearchAppDb)
 
     EXPECT_EQ(testing_db::getTableGetKeysCount(APP_VXLAN_FDB_TABLE_NAME), 0u);
     EXPECT_EQ(testing_db::getTableGetCount(APP_VXLAN_FDB_TABLE_NAME), 0u);
-    EXPECT_FALSE(hasEntry(key(100, 0x01)));
+    EXPECT_TRUE(hasEntry(key(100, 0x01)));
     EXPECT_FALSE(hasEntry(key(100, 0x02)));
 }
 
-/* A row seen at an earlier connect and kept without its fields is read back
- * to tell an Ethernet Segment port row from a remote one. */
-TEST_F(MacSyncLinkDelTest, StaleRowKeptWithoutItsFieldsIsReadBack)
+/* A row kept without its fields has no proven link owner. Leave it for replay
+ * and the stale sweep instead of looking it up during a link delete. */
+TEST_F(MacSyncLinkDelTest, StaleRowWithoutLinkOwnerSurvivesLinkDelete)
 {
     ASSERT_FALSE(m_macSync->markRemoteMacsStale(0));
     putRow(key(100, 0x01), {{"remote_vtep", "10.1.1.1"}, {"type", "dynamic"}, {"vni", "20100"}});
@@ -1382,10 +1445,12 @@ TEST_F(MacSyncLinkDelTest, StaleRowKeptWithoutItsFieldsIsReadBack)
     ASSERT_TRUE(m_macSync->markRemoteMacsStale(0));
     ASSERT_TRUE(m_macSync->m_staleRemoteMacs[key(100, 0x01)].empty());
     ASSERT_TRUE(m_macSync->m_staleRemoteMacs[key(100, 0x03)].empty());
+    testing_db::resetOperationCounters();
 
     delLink(VTEP_IFINDEX, "vtep1-100", "vxlan");
 
-    EXPECT_FALSE(hasEntry(key(100, 0x01)));
+    EXPECT_EQ(testing_db::getTableGetCount(APP_VXLAN_FDB_TABLE_NAME), 0u);
+    EXPECT_TRUE(hasEntry(key(100, 0x01)));
     EXPECT_TRUE(hasEntry(key(100, 0x03)));
 }
 
@@ -2537,7 +2602,7 @@ TEST_F(MacSyncEsHeldRowTest, LinkDeleteDropsTheHeldRow)
 {
     esChange();
     zebraSendsRemote();
-    m_macSync->onVxlanLinkDel("vtep1-100");
+    m_macSync->onVxlanLinkDel("vtep1-100", VXLAN_IFINDEX);
     m_macSync->m_ifIndexToName = [](unsigned int) { return std::string(); };
     m_macSync->processStateFdbEntry(KeyOpFieldsValuesTuple{TEST_KEY, DEL_COMMAND, {}});
 

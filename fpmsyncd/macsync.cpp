@@ -355,11 +355,11 @@ void MacSync::onFpmDisconnected()
  * Deleting a VxLAN netdev flushes its FDB in the kernel, which is how fdbsyncd
  * withdraws the rows in kernel mode. zebra sends no per-MAC delete for it: its
  * remote MAC uninstall needs the netdev still enslaved to the bridge. onMacMsg()
- * keys a remote MAC by the VLAN in the <tunnel>-<vid> name of the netdev it came
- * on, so that VLAN's rows are withdrawn here, whoever wrote them. Ethernet
- * Segment port rows stay, as the kernel keeps those entries on the port.
+ * keys a remote MAC by VLAN, so a different link can own a MAC in that VLAN.
+ * Withdraw rows learned on this ifindex. The reconnect sweep handles rows
+ * loaded from APPL_DB whose original link is unknown.
  */
-void MacSync::onVxlanLinkDel(const string& ifname)
+void MacSync::onVxlanLinkDel(const string& ifname, unsigned int ifindex)
 {
     if (!m_fpmMode)
     {
@@ -376,22 +376,11 @@ void MacSync::onVxlanLinkDel(const string& ifname)
     string prefix = vlanName + ":";
     std::vector<string> gone;
 
-    /* orchagent may not have read the rows MacSync queued last. The rows other
-     * writers left are the stale ones; a row MacSync withdrew can still be in
-     * APPL_DB, and withdrawing it again does no harm. */
+    /* Include rows queued by MacSync that orchagent has not yet read. */
     for (auto it = m_remoteRows.lower_bound(prefix);
          it != m_remoteRows.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
     {
-        if (!hasField(it->second.row, "ifname"))
-        {
-            gone.push_back(it->first);
-        }
-    }
-
-    for (auto it = m_staleRemoteMacs.lower_bound(prefix);
-         it != m_staleRemoteMacs.end() && it->first.compare(0, prefix.size(), prefix) == 0; ++it)
-    {
-        if (!m_remoteRows.count(it->first) && isRemoteRow(it->first, it->second))
+        if (ifindex && it->second.ifindex == ifindex && !hasField(it->second.row, "ifname"))
         {
             gone.push_back(it->first);
         }
@@ -411,7 +400,8 @@ void MacSync::onVxlanLinkDel(const string& ifname)
         {
             break;
         }
-        it = m_esReAddDeferred.erase(it);
+        it = (ifindex && it->second.ifindex == ifindex)
+            ? m_esReAddDeferred.erase(it) : std::next(it);
     }
 
     if (withdrawn)
@@ -573,11 +563,12 @@ void MacSync::withdrawStaleRemoteMacs()
 /* set() merges fields, so a MAC whose destination changes would keep the old
  * one. The row is deleted first, whoever wrote it; when both reach orchagent
  * in one pop, it sees only the new row. */
-void MacSync::writeRemoteMac(const string& key, const std::vector<FieldValueTuple>& row, uint64_t seq)
+void MacSync::writeRemoteMac(const string& key, const std::vector<FieldValueTuple>& row, uint64_t seq,
+                            unsigned int ifindex)
 {
     m_vxlanFdbTable.del(key);
     m_vxlanFdbTable.set(key, row);
-    setRemoteRow(key, row, seq);
+    setRemoteRow(key, row, seq, ifindex);
     m_staleRemoteMacs.erase(key);
 }
 
@@ -590,12 +581,13 @@ void MacSync::removeRemoteMac(const string& key)
     m_staleRemoteMacs.erase(key);
 }
 
-void MacSync::setRemoteRow(const string& key, const std::vector<FieldValueTuple>& row, uint64_t seq)
+void MacSync::setRemoteRow(const string& key, const std::vector<FieldValueTuple>& row, uint64_t seq,
+                            unsigned int ifindex)
 {
     eraseRemoteRow(key);
 
     uint32_t group = groupOf(row);
-    m_remoteRows[key] = RemoteRow{row, seq, group};
+    m_remoteRows[key] = RemoteRow{row, seq, group, ifindex};
     if (group)
     {
         m_rowsByGroup[group].insert(key);
@@ -1043,7 +1035,7 @@ void MacSync::releaseEsReAddDeferred(const string& key)
         /* onVxlanLinkDel() withdrew what the netdev held. */
         return;
     }
-    writeRemoteMac(key, held.row, held.seq);
+    writeRemoteMac(key, held.row, held.seq, held.ifindex);
     SWSS_LOG_INFO("MacSync: wrote remote MAC %s held for its ES re-add", key.c_str());
 }
 
@@ -1331,7 +1323,8 @@ void MacSync::onMacMsg(struct nlmsghdr *h, int len)
      * VTEP, and a VxLAN-side copy carrying NDA_DST but no VLAN. The netdev name
      * is the only VLAN source present on both, so derive from it as fdbsyncd does
      * (SONiC names the device <tunnel>-<vlanid>). */
-    string ifname = m_ifIndexToName((unsigned int)ndm->ndm_ifindex);
+    const auto ifindex = static_cast<unsigned int>(ndm->ndm_ifindex);
+    string ifname = m_ifIndexToName(ifindex);
     string vlanName = vlanOfNetdev(ifname);
 
     if (vlanName.empty() && tb[NDA_VLAN])
@@ -1365,8 +1358,56 @@ void MacSync::onMacMsg(struct nlmsghdr *h, int len)
     m_remoteMacSinceStale = true;
     noteFpmMessage();
 
+    // An all-zero NDA_DST is how zebra encodes an absent VTEP.
+    char vtep[INET6_ADDRSTRLEN] = {};
+    if (!nhid && dstLen)
+    {
+        const auto *dst = static_cast<const uint8_t *>(RTA_DATA(tb[NDA_DST]));
+        const bool haveDst = std::any_of(dst, dst + dstLen, [](uint8_t byte) { return byte != 0; });
+        const int family = dstLen == sizeof(struct in6_addr) ? AF_INET6 : AF_INET;
+        if (haveDst && !inet_ntop(family, dst, vtep, sizeof(vtep)))
+        {
+            SWSS_LOG_ERROR("MacSync: cannot parse remote VTEP for %s", key.c_str());
+            return;
+        }
+    }
+
     if (remove)
     {
+        const auto deferred = m_esReAddDeferred.find(key);
+        const auto current = m_remoteRows.find(key);
+        const auto stale = m_staleRemoteMacs.find(key);
+        const std::vector<FieldValueTuple> *owner = nullptr;
+        unsigned int ownerIfindex = 0;
+        if (deferred != m_esReAddDeferred.end())
+        {
+            owner = &deferred->second.row;
+            ownerIfindex = deferred->second.ifindex;
+        }
+        else if (current != m_remoteRows.end())
+        {
+            owner = &current->second.row;
+            ownerIfindex = current->second.ifindex;
+        }
+        else if (stale != m_staleRemoteMacs.end() && !stale->second.empty())
+        {
+            owner = &stale->second;
+        }
+
+        // A delayed delete can name an old link or a different destination on
+        // the same link. Only compare attributes zebra actually supplied.
+        const bool differentLink = ifindex && ownerIfindex && ifindex != ownerIfindex;
+        const bool differentGroup = owner && nhid && groupOf(*owner) != nhid;
+        const bool differentVtep = owner && vtep[0] &&
+            std::none_of(owner->begin(), owner->end(), [&vtep](const FieldValueTuple& field) {
+                return fvField(field) == "remote_vtep" && fvValue(field) == vtep;
+            });
+        if (differentLink || differentGroup || differentVtep)
+        {
+            SWSS_LOG_INFO("MacSync: ignored withdrawal of %s from a previous owner", key.c_str());
+            return;
+        }
+
         m_esReAddDeferred.erase(key);
         removeRemoteMac(key);
         SWSS_LOG_INFO("MacSync: removed remote MAC %s", key.c_str());
@@ -1384,46 +1425,19 @@ void MacSync::onMacMsg(struct nlmsghdr *h, int len)
         nexthopGroup = to_string(nhid);
     }
 
-    char vtep[INET6_ADDRSTRLEN] = {0};
     string esInterface;
 
-    if (nexthopGroup.empty())
+    if (nexthopGroup.empty() && !vtep[0])
     {
-        bool haveDst = false;
-
-        /* zebra emits NDA_DST even when there is no VTEP, sized from the address
-         * family it guessed rather than from what it holds, so an all-zero
-         * destination means "no VTEP" and not 0.0.0.0. */
-        if (dstLen)
-        {
-            const uint8_t *dst = (const uint8_t *)RTA_DATA(tb[NDA_DST]);
-            haveDst = std::any_of(dst, dst + dstLen, [](uint8_t b) { return b != 0; });
-        }
-
-        if (haveDst)
-        {
-            int family = (dstLen == sizeof(struct in6_addr)) ? AF_INET6 : AF_INET;
-
-            if (!inet_ntop(family, RTA_DATA(tb[NDA_DST]), vtep, sizeof(vtep)))
-            {
-                SWSS_LOG_ERROR("MacSync: cannot parse remote VTEP for %s", key.c_str());
-                return;
-            }
-        }
-        else if (!ifname.empty() && isEthernetSegmentInterface(ifname))
-        {
-            /* A MAC on an Ethernet Segment we also hold locally is reachable
-             * through our own access port, so zebra sends it against that port
-             * with neither a VTEP nor a group. FdbOrch programs it against the
-             * port with ageing disabled. */
-            esInterface = ifname;
-        }
-        else
+        if (ifname.empty() || !isEthernetSegmentInterface(ifname))
         {
             /* The bridge-side copy of a remote MAC; the VxLAN-side copy carries the VTEP. */
             SWSS_LOG_INFO("MacSync: skipping inbound MAC %s without NDA_DST", key.c_str());
             return;
         }
+
+        /* A MAC reachable via the local Ethernet Segment port. */
+        esInterface = ifname;
     }
 
     /* zebra encodes the VNI as NDA_SRC_VNI; NDA_VNI is accepted as a fallback. */
@@ -1504,7 +1518,7 @@ void MacSync::onMacMsg(struct nlmsghdr *h, int len)
     {
         /* A row already there would replace the local entry the same way. */
         removeRemoteMac(key);
-        m_esReAddDeferred[key] = HeldRow{(unsigned int)ndm->ndm_ifindex, fvVector, ++m_remoteMacSeq};
+        m_esReAddDeferred[key] = HeldRow{ifindex, fvVector, ++m_remoteMacSeq};
         SWSS_LOG_INFO("MacSync: remote MAC %s held until its ES re-add", key.c_str());
         return;
     }
@@ -1518,7 +1532,7 @@ void MacSync::onMacMsg(struct nlmsghdr *h, int len)
         m_staleRemoteMacs.erase(stale);
         if (same)
         {
-            setRemoteRow(key, fvVector, ++m_remoteMacSeq);
+            setRemoteRow(key, fvVector, ++m_remoteMacSeq, ifindex);
             /* zebra's replay after a connect sends every MAC again. A live add
              * still rewrites the row, which repairs one APPL_DB lost. */
             SWSS_LOG_INFO("MacSync: remote MAC %s unchanged", key.c_str());
@@ -1526,7 +1540,7 @@ void MacSync::onMacMsg(struct nlmsghdr *h, int len)
         }
     }
 
-    writeRemoteMac(key, fvVector, ++m_remoteMacSeq);
+    writeRemoteMac(key, fvVector, ++m_remoteMacSeq, ifindex);
 
     string dest = !nexthopGroup.empty() ? ("nexthop_group " + nexthopGroup)
                 : !esInterface.empty()  ? ("ifname " + esInterface)
