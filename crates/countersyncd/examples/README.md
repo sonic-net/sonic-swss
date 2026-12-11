@@ -117,6 +117,7 @@ source: switch-01
 user: telemetry_writer
 password_file: /run/secrets/clickhouse-password
 # ca_file: /etc/ssl/private/lab-ca.pem  # optional, in addition to system roots
+# tcp_send_buffer_bytes: 134217728  # fixed effective send buffer per ClickHouse socket; omitted = autotune
 cpus: [1, 3]             # one or two distinct, permitted logical CPUs
 batch_bytes: 33554432    # 1–512 MiB INSERT target, plus at most one record
 flush_ms: 100            # oldest nonempty batch; backpressure/IO can add latency
@@ -141,6 +142,21 @@ the UTC minute of each block's first observation and caps automatic merges at
 Inactive parts retain the server's cleanup defaults. Choose a retention period
 and expire old partitions according to the deployment's disk budget; the example
 does not automatically delete telemetry. Lower-rate workloads can use coarser partitions.
+
+`tcp_send_buffer_bytes` is optional (4 KiB–256 MiB). It applies only to the
+sink's outbound TCP connections, including connections created after reconnect.
+It does not change `tcp_wmem`, the host/ASIC network namespace, the Netlink
+receive buffer, or other processes' sockets. The value is the **effective**
+Linux `SO_SNDBUF` in bytes (`ss -m`: `tb`): Linux doubles the argument to
+`setsockopt`, so the actor requests half the configured size and reads back
+the result. This fixes the size instead of using TCP send-buffer autotuning;
+it is a per-connection limit, not an immediate allocation or a per-daemon cap.
+When `SO_SNDBUF` is clamped by `net.core.wmem_max`, the actor tries
+`SO_SNDBUFFORCE` on that same socket. This needs effective `CAP_NET_ADMIN`.
+An unmet explicit size fails with a configuration error; it is not silently
+accepted or retried as a WAN outage. Omit the option for the kernel default.
+The peer must still advertise a sufficient receive window for a high-RTT path;
+this option cannot increase the remote receive buffer.
 
 One INSERT contains one or more **blocks** per nonempty layout in that flush;
 large matrices roll over at 64 MiB plus at most one whole record. The product

@@ -1,9 +1,11 @@
 //! Value-preserving, bounded ClickHouse sink. One Native block (one row) contains one
 //! ordered record layout, its exact observation times and a time-major u64 matrix.
 //! See `examples/clickhouse.sql`. All sink work runs on a private, CPU-pinned runtime.
+mod transport;
+
 use crate::message::saistats::{SAIStatMetadata, SAIStatsBatchMessage, SAIStatsRef, SAIStatsView};
 use bytes::Bytes;
-use reqwest::{Client, Url};
+use reqwest::Url;
 use serde::Deserialize;
 use std::{
     collections::{hash_map::RandomState, HashMap},
@@ -21,6 +23,7 @@ use tokio::{
     task::{JoinError, JoinSet},
     time::{sleep_until, Instant},
 };
+use transport::{basic_auth, HttpClient, MAX_SEND_BUFFER_BYTES};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MIB: usize = 1024 * 1024;
@@ -50,6 +53,9 @@ struct Config {
     ca_file: Option<PathBuf>,
     /// Optional scoped data address for the endpoint DNS name (TLS name is unchanged).
     connect_addr: Option<SocketAddr>,
+    /// Effective Linux SO_SNDBUF for each outbound ClickHouse TCP socket (bytes).
+    /// Omit to keep TCP send-buffer autotuning.
+    tcp_send_buffer_bytes: Option<usize>,
     cpus: Vec<usize>,
     #[serde(default = "batch_default")]
     batch_bytes: usize,
@@ -136,10 +142,9 @@ fn cpu_mask(cpus: &[usize]) -> Result<libc::cpu_set_t, String> {
 
 #[derive(Clone)]
 struct Endpoint {
-    client: Client,
+    client: HttpClient,
     url: Url,
-    user: String,
-    password: String,
+    auth: hyper::header::HeaderValue,
 }
 impl Config {
     fn validate(&self) -> Result<libc::cpu_set_t, String> {
@@ -168,28 +173,13 @@ impl Config {
         {
             return Err("invalid ClickHouse timeouts: connect 1–300 s, request at least connect and at most 900 s".into());
         }
+        if self
+            .tcp_send_buffer_bytes
+            .is_some_and(|n| !(4096..=MAX_SEND_BUFFER_BYTES).contains(&n))
+        {
+            return Err("ClickHouse tcp_send_buffer_bytes must be 4096–268435456 bytes, or omitted for autotuning".into());
+        }
         cpu_mask(&self.cpus)
-    }
-    fn client(&self, host: &str) -> Result<Client, String> {
-        let mut builder = Client::builder()
-            .no_proxy()
-            .http1_only()
-            .redirect(reqwest::redirect::Policy::none())
-            .retry(reqwest::retry::never())
-            .connect_timeout(Duration::from_secs(self.connect_timeout_seconds))
-            .timeout(Duration::from_secs(self.request_timeout_seconds))
-            .pool_idle_timeout(Duration::from_secs(15))
-            .pool_max_idle_per_host(self.in_flight);
-        if let Some(addr) = self.connect_addr {
-            builder = builder.resolve(host, addr);
-        }
-        if let Some(path) = &self.ca_file {
-            let pem = read_limited(path, MAX_CONFIG_BYTES)?;
-            builder = builder.add_root_certificate(
-                reqwest::Certificate::from_pem(&pem).map_err(|e| e.to_string())?,
-            );
-        }
-        builder.build().map_err(|e| e.to_string())
     }
     fn endpoint(&self) -> Result<Endpoint, String> {
         let mut url = Url::parse(&self.endpoint).map_err(|_| "invalid ClickHouse endpoint")?;
@@ -205,7 +195,7 @@ impl Config {
                     .into(),
             );
         }
-        let client = self.client(url.host_str().unwrap())?;
+        let client = HttpClient::new(self)?;
         let pw = String::from_utf8(read_limited(&self.password_file, 64 * 1024)?)
             .map_err(|_| "ClickHouse password must be UTF-8")?;
         let query = format!("INSERT INTO {}.{} (source,run_id,block_no,object_names,type_ids,stat_ids,timestamps_ns,raw_values) FORMAT Native",self.database,self.table);
@@ -222,8 +212,7 @@ impl Config {
         Ok(Endpoint {
             client,
             url,
-            user: self.user.clone(),
-            password: pw.trim_end_matches(['\r', '\n']).to_owned(),
+            auth: basic_auth(&self.user, pw.trim_end_matches(['\r', '\n'])),
         })
     }
 }
@@ -489,19 +478,23 @@ struct Payload {
     counts: Counts,
 }
 async fn upload(endpoint: Arc<Endpoint>, p: Payload) -> Result<u64, InsertError> {
+    tokio::time::timeout(endpoint.client.request_timeout, upload_once(&endpoint, p))
+        .await
+        .map_err(|_| {
+            InsertError::Unavailable(
+                "ClickHouse timeout: INSERT did not finish before its deadline".into(),
+            )
+        })?
+}
+
+async fn upload_once(endpoint: &Endpoint, p: Payload) -> Result<u64, InsertError> {
     let body = reqwest::Body::wrap_stream(tokio_stream::iter(
         p.pieces.into_iter().map(Ok::<_, io::Error>),
     ));
     let mut response = endpoint
         .client
-        .post(endpoint.url.clone())
-        .basic_auth(&endpoint.user, Some(&endpoint.password))
-        .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-        .header(reqwest::header::CONTENT_LENGTH, p.size)
-        .body(body)
-        .send()
-        .await
-        .map_err(InsertError::transport)?;
+        .post(&endpoint.url, &endpoint.auth, body, p.size)
+        .await?;
     let status = response.status();
     let mut diagnostic = Vec::new();
     while let Some(bytes) = response.chunk().await.map_err(|e| {
@@ -697,12 +690,7 @@ impl Exporter {
         // A fresh TCP/TLS pool; send one *new* record through the actual INSERT
         // endpoint. No /ping, extra DB grant or old payload replay.
         let record = b.iter().next().expect("nonempty batch");
-        let client = self.cfg.client(
-            self.endpoint
-                .url
-                .host_str()
-                .expect("validated endpoint host"),
-        )?;
+        let client = HttpClient::new(&self.cfg)?;
         Arc::make_mut(&mut self.endpoint).client = client;
         let mut probe = Batch::default();
         probe.add(record)?;
@@ -1041,12 +1029,10 @@ mod tests {
                 AND timestamps_ns=[10,11] AND empty(base_values) AND empty(deltas))\n\
             FROM {db}.{table} FORMAT TabSeparatedRaw", max=u64::MAX, down2=u64::MAX-1,
             down4=u64::MAX-3, db=cfg.database, table=cfg.table);
+        let size = q.len();
         let response = ep
             .client
-            .post(url)
-            .basic_auth(ep.user, Some(ep.password))
-            .body(q)
-            .send()
+            .post(&url, &ep.auth, q.into(), size)
             .await
             .unwrap()
             .error_for_status()
@@ -1077,12 +1063,8 @@ mod tests {
                 }
                 socket.write_all(format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
             });
-            let ep = Arc::new(Endpoint {
-                client: Client::builder().no_proxy().build().unwrap(),
-                url,
-                user: "test".into(),
-                password: "test".into(),
-            });
+            let (_, sink) = test_exporter(url, TransportErrorPolicy::Stop);
+            let ep = sink.endpoint;
             let response = upload(
                 ep,
                 Payload {
@@ -1104,16 +1086,24 @@ mod tests {
         url: Url,
         policy: TransportErrorPolicy,
     ) -> (mpsc::Sender<SAIStatsBatchMessage>, Exporter) {
+        test_exporter_with_buffer(url, policy, None)
+    }
+
+    fn test_exporter_with_buffer(
+        url: Url,
+        policy: TransportErrorPolicy,
+        tcp_send_buffer_bytes: Option<usize>,
+    ) -> (mpsc::Sender<SAIStatsBatchMessage>, Exporter) {
         let mut cfg: Config = serde_yaml::from_str(
             "endpoint: https://localhost\ndatabase: db\ntable: t\nsource: device\nuser: test\npassword_file: unused\ncpus: [0]\nin_flight: 1",
         ).unwrap();
         assert_eq!(cfg.transport_error_policy, TransportErrorPolicy::Stop);
         cfg.transport_error_policy = policy;
+        cfg.tcp_send_buffer_bytes = tcp_send_buffer_bytes;
         let endpoint = Endpoint {
-            client: cfg.client(url.host_str().unwrap()).unwrap(),
+            client: HttpClient::new(&cfg).unwrap(),
             url,
-            user: "test".into(),
-            password: "test".into(),
+            auth: basic_auth("test", "test"),
         };
         let (tx, rx) = mpsc::channel(8);
         (tx, Exporter::new(cfg, rx, endpoint, "test-run".into()))
@@ -1153,7 +1143,8 @@ mod tests {
         use tokio::io::AsyncWriteExt;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = Url::parse(&format!("http://{}", listener.local_addr().unwrap())).unwrap();
-        let (tx, mut sink) = test_exporter(url, TransportErrorPolicy::DropAndReconnect);
+        let (tx, mut sink) =
+            test_exporter_with_buffer(url, TransportErrorPolicy::DropAndReconnect, Some(65536));
         let peer = tokio::spawn(async move {
             // First request reaches the server in full, but the reply is lost. Each
             // subsequent request must contain fresh values and a fresh block ID.
