@@ -20,6 +20,7 @@ CPP_BINARIES = [
     "//cfgmgr:macsecmgrd",
     "//cfgmgr:fabricmgrd",
     "//cfgmgr:stpmgrd",
+    "//bfdsyncd:bfdsyncd",
     "//fdbsyncd:fdbsyncd",
     "//fpmsyncd:fpmsyncd",
     "//gearsyncd:gearsyncd",
