@@ -225,6 +225,9 @@ namespace portsorch_test
     uint32_t set_pfc_asym_failures;
     sai_redis_link_event_damping_algo_aied_config_t _sai_link_event_damping_config = {0, 0, 0, 0, 0};
 
+    // PFC mask write failure simulation
+    bool set_pfc_fail = false;
+
     // Admin status failure simulation for gearbox serdes tests
     bool set_admin_status_fail = false;
     uint32_t set_admin_status_failures = 0;
@@ -250,6 +253,10 @@ namespace portsorch_test
                 return SAI_STATUS_FAILURE;
             }
             return SAI_STATUS_SUCCESS;
+        }
+        else if (attr[0].id == SAI_PORT_ATTR_PRIORITY_FLOW_CONTROL && set_pfc_fail)
+        {
+            return SAI_STATUS_INSUFFICIENT_RESOURCES;
         }
         else if (attr[0].id == SAI_PORT_ATTR_PRIORITY_FLOW_CONTROL_MODE)
         {
@@ -5038,6 +5045,179 @@ namespace portsorch_test
         queueConsumer->dumpPendingTasks(ts);
         ASSERT_TRUE(ts.empty()); // queue should be processed now
         ts.clear();
+    }
+
+    /*
+     * The software watchdog's lossy handler turns PFC off on a stormed queue.
+     * That mute is kept apart from pfc_enable, so a pfc_enable change during a
+     * storm neither turns PFC back on for the stormed queue nor is undone when
+     * the storm restores.
+     */
+    struct PfcWdMuteTest : public PortsOrchTest
+    {
+        void SetUp() override
+        {
+            PortsOrchTest::SetUp();
+
+            Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+            auto ports = ut_helper::getInitialSaiPorts();
+            for (const auto &it : ports)
+            {
+                portTable.set(it.first, it.second);
+            }
+            portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+            portTable.set("PortInitDone", { { "lanes", "0" } });
+            gPortsOrch->addExistingData(&portTable);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+            static_cast<Orch *>(gPortsOrch)->doTask();
+            ASSERT_TRUE(gPortsOrch->allPortsReady());
+
+            ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", m_port));
+            m_counters = make_shared<Table>(m_counters_db.get(), COUNTERS_TABLE);
+            setPfcEnable("3,4");
+            ASSERT_EQ(portPfc(), (1 << 3) | (1 << 4));
+        }
+
+        void setPfcEnable(const string &pfc)
+        {
+            auto consumer = dynamic_cast<Consumer *>(gQosOrch->getExecutor(CFG_PORT_QOS_MAP_TABLE_NAME));
+            consumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{ { "Ethernet0", SET_COMMAND, { { pfc_enable_name, pfc } } } });
+            static_cast<Orch *>(gQosOrch)->doTask();
+        }
+
+        unique_ptr<PfcWdLossyHandler> storm(uint8_t tc)
+        {
+            return make_unique<PfcWdLossyHandler>(m_port.m_port_id, m_port.m_queue_ids[tc], tc, m_counters);
+        }
+
+        // The PFC mask the port runs with, as written to the SAI
+        uint8_t portPfc(sai_attr_id_t id = SAI_PORT_ATTR_PRIORITY_FLOW_CONTROL)
+        {
+            sai_attribute_t attr;
+            attr.id = id;
+            EXPECT_EQ(sai_port_api->get_port_attribute(m_port.m_port_id, 1, &attr), SAI_STATUS_SUCCESS);
+            return attr.value.u8;
+        }
+
+        uint8_t pfcEnable()
+        {
+            uint8_t pfc = 0;
+            EXPECT_TRUE(gPortsOrch->getPortPfc(m_port.m_port_id, &pfc));
+            return pfc;
+        }
+
+        Port m_port;
+        shared_ptr<Table> m_counters;
+    };
+
+    TEST_F(PfcWdMuteTest, PriorityRemovedDuringStormStaysOffAfterRestore)
+    {
+        auto handler = storm(3);
+        EXPECT_EQ(portPfc(), 1 << 4);
+        EXPECT_EQ(pfcEnable(), (1 << 3) | (1 << 4));
+
+        setPfcEnable("4");
+        EXPECT_EQ(portPfc(), 1 << 4);
+
+        handler.reset();
+        EXPECT_EQ(portPfc(), 1 << 4);
+        EXPECT_EQ(pfcEnable(), 1 << 4);
+    }
+
+    TEST_F(PfcWdMuteTest, PfcEnableWrittenDuringStormKeepsStormedQueueOff)
+    {
+        auto handler = storm(3);
+
+        setPfcEnable("3,4");
+        EXPECT_EQ(portPfc(), 1 << 4);
+
+        setPfcEnable("3,4,5");
+        EXPECT_EQ(portPfc(), (1 << 4) | (1 << 5));
+
+        handler.reset();
+        EXPECT_EQ(portPfc(), (1 << 3) | (1 << 4) | (1 << 5));
+    }
+
+    TEST_F(PfcWdMuteTest, MuteIsPerQueue)
+    {
+        auto handler3 = storm(3);
+        auto handler4 = storm(4);
+        EXPECT_EQ(portPfc(), 0);
+
+        handler3.reset();
+        EXPECT_EQ(portPfc(), 1 << 3);
+
+        // pfc_enable cleared while queue 4 is muted
+        ASSERT_TRUE(gPortsOrch->setPortPfc(m_port.m_port_id, 0));
+        handler4.reset();
+        EXPECT_EQ(portPfc(), 0);
+    }
+
+    TEST_F(PfcWdMuteTest, MuteInSeparateModeLandsOnTx)
+    {
+        auto handler = storm(3);
+
+        // A switch to asymmetric PFC while queue 3 is muted keeps it muted. setPortPfcAsym
+        // stores the Port it is given, so pass a fresh copy that has the mute.
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", m_port));
+        ASSERT_TRUE(gPortsOrch->setPortPfcAsym(m_port, SAI_PORT_PRIORITY_FLOW_CONTROL_MODE_SEPARATE));
+        EXPECT_EQ(portPfc(SAI_PORT_ATTR_PRIORITY_FLOW_CONTROL_TX), 1 << 4);
+
+        handler.reset();
+        EXPECT_EQ(portPfc(SAI_PORT_ATTR_PRIORITY_FLOW_CONTROL_TX), (1 << 3) | (1 << 4));
+    }
+
+    TEST_F(PfcWdMuteTest, StormThroughSoftwareWatchdogKeepsRemovedPriorityOff)
+    {
+        using SwOrch = PfcWdSwOrch<PfcWdAclHandler, PfcWdLossyHandler>;
+        vector<string> tables = { CFG_PFC_WD_TABLE_NAME };
+        static const vector<sai_port_stat_t> portStatIds = { SAI_PORT_STAT_PFC_3_RX_PKTS };
+        static const vector<sai_queue_stat_t> queueStatIds = { SAI_QUEUE_STAT_PACKETS };
+        static const vector<sai_queue_attr_t> queueAttrIds = { SAI_QUEUE_ATTR_PAUSE_STATUS };
+        auto orch = make_unique<SwOrch>(m_config_db.get(), tables, portStatIds, queueStatIds, queueAttrIds, 100);
+
+        // Forward runs PfcWdLossyHandler
+        sai_object_id_t queue = m_port.m_queue_ids[3];
+        orch->m_entryMap.emplace(queue,
+            SwOrch::PfcWdQueueEntry(PfcWdAction::PFC_WD_ACTION_FORWARD, m_port.m_port_id, 3, m_port.m_alias));
+
+        ASSERT_TRUE(orch->startWdActionOnQueueImpl("storm", orch->m_entryMap.find(queue), ""));
+        ASSERT_NE(orch->m_entryMap.at(queue).handler, nullptr);
+        EXPECT_EQ(portPfc(), 1 << 4);
+
+        setPfcEnable("4");
+        ASSERT_TRUE(orch->startWdActionOnQueueImpl("restore", orch->m_entryMap.find(queue), ""));
+        EXPECT_EQ(orch->m_entryMap.at(queue).handler, nullptr);
+        EXPECT_EQ(portPfc(), 1 << 4);
+    }
+
+    TEST_F(PfcWdMuteTest, FailedWriteKeepsMuteForNextWrite)
+    {
+        _hook_sai_port_api();
+        set_pfc_fail = true;
+        EXPECT_FALSE(gPortsOrch->setPortPfcWatchdogMute(m_port.m_port_id, 3, true));
+        EXPECT_FALSE(gPortsOrch->setPortPfc(m_port.m_port_id, (1 << 3) | (1 << 4)));
+        set_pfc_fail = false;
+        _unhook_sai_port_api();
+
+        // The mute was recorded although its write failed
+        ASSERT_TRUE(gPortsOrch->setPortPfc(m_port.m_port_id, (1 << 3) | (1 << 4)));
+        EXPECT_EQ(portPfc(), 1 << 4);
+        ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogMute(m_port.m_port_id, 3, false));
+        EXPECT_EQ(portPfc(), (1 << 3) | (1 << 4));
+    }
+
+    TEST_F(PfcWdMuteTest, UnknownPortIsRefused)
+    {
+        sai_object_id_t unknown = 0x1234;
+        EXPECT_FALSE(gPortsOrch->setPortPfcWatchdogMute(unknown, 3, true));
+        EXPECT_FALSE(gPortsOrch->setPortPfc(unknown, 1 << 3));
+
+        // The handler logs and carries on; the real port is untouched
+        {
+            PfcWdLossyHandler handler(unknown, m_port.m_queue_ids[3], 3, m_counters);
+        }
+        EXPECT_EQ(portPfc(), (1 << 3) | (1 << 4));
     }
 
     /*

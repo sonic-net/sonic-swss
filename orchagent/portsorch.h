@@ -206,8 +206,11 @@ public:
     bool bindUnbindAclTableGroup(Port &port,
                                  bool ingress,
                                  bool bind);
+    // pfc_enable as configured; the port runs it without the watchdog-muted queues
     bool getPortPfc(sai_object_id_t portId, uint8_t *pfc_bitmask);
     bool setPortPfc(sai_object_id_t portId, uint8_t pfc_bitmask);
+    // Turns PFC off (mute) or back on for one queue during a software watchdog storm
+    bool setPortPfcWatchdogMute(sai_object_id_t portId, uint8_t queueId, bool mute);
 
     bool setPortPfcWatchdogStatus(sai_object_id_t portId, uint8_t pfc_bitmask);
     bool getPortPfcWatchdogStatus(sai_object_id_t portId, uint8_t *pfc_bitmask);
@@ -492,6 +495,7 @@ private:
     bool setPortFec(Port &port, sai_port_fec_mode_t fec_mode, bool override_fec);
     bool setPortFecOverride(sai_object_id_t port_obj, bool override_fec);
     bool setPortPfcAsym(Port &port, sai_port_priority_flow_control_mode_t pfc_asym);
+    bool writePortPfc(const Port &port, uint8_t pfc_bitmask);
     bool getDestPortId(sai_object_id_t src_port_id, dest_port_type_t port_type, sai_object_id_t &des_port_id);
     bool setPortMediaType(Port& port, const string &media_type);
 
