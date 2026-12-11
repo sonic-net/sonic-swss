@@ -173,6 +173,9 @@ private:
     std::set<NeighborEntry> m_tunnelMacNeighbors;
     /* Host routes (VRF, address) whose next hops are VxLAN tunnel next hops */
     std::set<std::pair<sai_object_id_t, IpAddress>> m_tunnelHostRoutes;
+    /* Neighbors the SAI refused to take back once their host route over a tunnel went away */
+    std::set<NeighborEntry> m_tunnelHostRouteRestores;
+    swss::SelectableTimer *m_tunnelHostRouteRestoreTimer = nullptr;
 
     void setNeighbor(const NeighborEntry &neighborEntry, const NeighborData &data);
     void eraseNeighbor(const NeighborEntry &neighborEntry);
@@ -202,6 +205,8 @@ private:
     void processFDBFlushUpdate(const FdbFlushUpdate &);
 
     void doTask(Consumer &consumer);
+    void doTask(swss::SelectableTimer &timer) override;
+    void retryTunnelHostRouteRestores();
     void doVoqSystemNeighTask(Consumer &consumer);
 
     unique_ptr<Table> m_tableVoqSystemNeighTable;
