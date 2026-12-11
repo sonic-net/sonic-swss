@@ -115,24 +115,31 @@ fn ident(s: &str) -> bool {
 }
 
 fn cpu_mask(cpus: &[usize]) -> Result<libc::cpu_set_t, String> {
-    if cpus.is_empty() || cpus.len() > 2 || (cpus.len() == 2 && cpus[0] == cpus[1]) {
-        return Err(
-            "clickhouse cpus must contain one or two distinct allowed logical CPU IDs".into(),
-        );
-    }
-    // SAFETY: the two cpu_set_t values are valid zeroed bitsets; indexes are
-    // checked before calling CPU_SET/CPU_ISSET. PID 0 selects only this thread.
+    // SAFETY: allowed is a writable cpu_set_t; PID 0 selects the calling thread.
     unsafe {
         let mut allowed: libc::cpu_set_t = std::mem::zeroed();
-        let mut selected: libc::cpu_set_t = std::mem::zeroed();
         if libc::sched_getaffinity(0, std::mem::size_of_val(&allowed), &mut allowed) != 0 {
             return Err(io::Error::last_os_error().to_string());
         }
+        select_cpus(cpus, &allowed)
+    }
+}
+
+fn select_cpus(cpus: &[usize], allowed: &libc::cpu_set_t) -> Result<libc::cpu_set_t, String> {
+    if cpus.is_empty() {
+        return Err("clickhouse cpus must contain at least one logical CPU ID".into());
+    }
+    // SAFETY: selected starts as an empty bitset. Every index is checked before use.
+    unsafe {
+        let mut selected: libc::cpu_set_t = std::mem::zeroed();
         for &cpu in cpus {
-            if cpu >= libc::CPU_SETSIZE as usize || !libc::CPU_ISSET(cpu, &allowed) {
+            if cpu >= libc::CPU_SETSIZE as usize || !libc::CPU_ISSET(cpu, allowed) {
                 return Err(format!(
                     "clickhouse CPU {cpu} is outside the allowed affinity mask"
                 ));
+            }
+            if libc::CPU_ISSET(cpu, &selected) {
+                return Err(format!("duplicate clickhouse CPU {cpu}"));
             }
             libc::CPU_SET(cpu, &mut selected);
         }
@@ -802,7 +809,7 @@ pub fn start(path: &Path) -> Result<(mpsc::Sender<SAIStatsBatchMessage>, Complet
         .spawn(move || {
             let result = (|| {
                 // SAFETY: pin this new thread before creating any runtime/TLS/DNS
-                // helpers. Linux descendants inherit the same (at most two CPU) mask.
+                // helpers. Linux descendants inherit the same configured mask.
                 if unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&mask), &mask) } != 0 {
                     return Err(io::Error::last_os_error().to_string());
                 }
@@ -925,10 +932,26 @@ mod tests {
         assert!(i.is_empty());
     }
     #[test]
-    fn rejects_invalid_cpu_limits_and_identifiers() {
-        for cpus in [vec![], vec![0, 0], vec![0, 1, 2], vec![usize::MAX]] {
-            assert!(cpu_mask(&cpus).is_err());
+    fn selects_distinct_permitted_cpus_without_a_two_cpu_limit() {
+        // A sparse fixture also exercises large masks on CI runners with few CPUs.
+        unsafe {
+            let mut allowed: libc::cpu_set_t = std::mem::zeroed();
+            for cpu in [1, 3, 5, 7, 9] {
+                libc::CPU_SET(cpu, &mut allowed);
+            }
+            for cpus in [&[3][..], &[5, 1], &[7, 1, 9, 3]] {
+                let selected = select_cpus(cpus, &allowed).unwrap();
+                assert_eq!(libc::CPU_COUNT(&selected) as usize, cpus.len());
+                assert!(cpus.iter().all(|&cpu| libc::CPU_ISSET(cpu, &selected)));
+            }
+            for cpus in [&[][..], &[1, 3, 1], &[3, 2], &[usize::MAX]] {
+                assert!(select_cpus(cpus, &allowed).is_err());
+            }
         }
+    }
+
+    #[test]
+    fn validates_identifiers() {
         assert!(ident("hft_blocks"));
         assert!(!ident("table; SELECT 1"));
         assert!(!ident("1a"));

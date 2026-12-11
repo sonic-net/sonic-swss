@@ -118,7 +118,7 @@ user: telemetry_writer
 password_file: /run/secrets/clickhouse-password
 # ca_file: /etc/ssl/private/lab-ca.pem  # optional, in addition to system roots
 # tcp_send_buffer_bytes: 134217728  # fixed effective send buffer per ClickHouse socket; omitted = autotune
-cpus: [1, 3]             # one or two distinct, permitted logical CPUs
+cpus: [1, 3]             # nonempty list of distinct logical CPUs allowed to this process
 batch_bytes: 33554432    # 1–512 MiB INSERT target, plus at most one record
 flush_ms: 100            # oldest nonempty batch; backpressure/IO can add latency
 in_flight: 4            # 1–16 concurrent synchronous INSERT requests
@@ -130,8 +130,11 @@ request_timeout_seconds: 45  # entire INSERT, including upload and response
 ```
 
 All data-path batching and HTTPS tasks, including the sink runtime's helper
-threads, inherit the selected Linux affinity mask. Other daemon actors use
-their normal runtime. A scoped route can use `connect_addr`, e.g.
+threads, inherit the selected Linux affinity mask. The sink starts one runtime
+worker per listed CPU; batching still runs on one thread. For example, use
+`cpus: [1, 3, 5, 7]` for a four-CPU budget. HTTP concurrency is controlled
+separately by `in_flight`. Other daemon actors use their normal runtime.
+A scoped route can use `connect_addr`, e.g.
 `"[fe80::1234%7]:8443"` (numeric *local* interface index), while retaining
 the endpoint DNS name for certificate verification. The sink sends Native blocks
 over HTTPS with uncompressed request bodies, `async_insert=0` and

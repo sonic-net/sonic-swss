@@ -11,7 +11,7 @@ CREATE TABLE hft_blocks
     timestamps_ns Array(UInt64) CODEC(Delta, ZSTD(1)),
     raw_values Array(Array(UInt64)) EPHEMERAL,
     base_values Array(UInt64) MATERIALIZED raw_values[1] CODEC(ZSTD(1)),
-    -- Transpose the differences on the storage server, not the two-core sender.
+    -- Transpose the differences on the storage server, not the sender.
     -- Each series has a contiguous run of T-1 unsigned differences on disk.
     deltas Array(UInt64) MATERIALIZED arrayFlatten(arrayTranspose(arrayMap((cur, prev) ->
         arrayMap((a, b) -> toUInt64(a - b), cur, prev),
