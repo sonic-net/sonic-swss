@@ -85,7 +85,8 @@ reqwest-middleware = "0.3"
 reqwest-tracing = { version = "0.5", features = ["opentelemetry_0_25"] }
 
 # SONiC specific dependencies
-swss-common = { git = "https://github.com/sonic-net/sonic-swss-common.git", branch = "master" }
+# TODO(sonic-net/SONiC#2714 R3): the commit of the sonic-swss-common release; must match MODULE.bazel.
+swss-common = { git = "https://github.com/sonic-net/sonic-swss-common.git", rev = "4030922f776e6c431525fc81c656fb14531f3198" }
 
 # Development dependencies
 tempfile = "3.12"

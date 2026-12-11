@@ -144,6 +144,16 @@ jobs:
         run: |
           test ! -e Cargo.Bazel.lock
           git ls-files --error-unmatch Cargo.lock
+          # Cargo.lock must agree with Cargo.toml.
+          bazel run --lockfile_mode=update \
+            --platforms=@sonic_build_infra//platforms:${{ matrix.platform }} \
+            --host_platform=@sonic_build_infra//platforms:${{ matrix.platform }} \
+            @sonic_build_infra//rust:cargo -- metadata --locked --format-version=1 --manifest-path "$PWD/Cargo.toml" >/dev/null
+          # Cargo.lock's Common rev must be the Common module's commit.
+          bazel run --lockfile_mode=update \
+            --platforms=@sonic_build_infra//platforms:${{ matrix.platform }} \
+            --host_platform=@sonic_build_infra//platforms:${{ matrix.platform }} \
+            @sonic_swss_common//tools/bazel/rust_graph:common_rev -- .
 
       - name: Check Bazel formatting
         run: >-
@@ -193,6 +203,10 @@ jobs:
           python3 bazel/verify_rust_dependencies.py \
             --architecture ${{ matrix.architecture }} \
             --artifact-directory artifacts/rust
+          # Every Rust library comes from this repository's Cargo.lock hub.
+          bazel run "${options[@]}" @sonic_swss_common//tools/bazel/rust_graph:one_graph -- --hub swss_crates \
+            $(printf -- '--bazel-arg=%s ' "${options[@]}") \
+            //crates/countersyncd:countersyncd //crates/countersyncd:common_rust_test_binary
 
       - name: Retain Rust dependency evidence
         run: |
