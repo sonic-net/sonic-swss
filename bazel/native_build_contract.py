@@ -125,6 +125,7 @@ MODULE_BUILD_MAPPINGS = {
         "swsscommon": "@sonic_swss_common//:libswsscommon_shared",
         "team": "@libteam//:libteam",
         "teamdctl": "@libteam//:libteamdctl",
+        "yaml-cpp": "@swss_debian//libyaml-cpp-dev:libyaml-cpp",
         "zmq": "@trixie//libzmq3-dev:libzmq3",
     },
 }

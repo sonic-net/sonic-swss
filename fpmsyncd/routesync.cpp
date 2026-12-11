@@ -190,6 +190,8 @@ RouteSync::RouteSync(RedisPipeline *pipeline) :
     m_warmStartHelper.registerTable(pipeline, &m_evpn_shlTable, m_evpn_shlTable.getTableName());
     m_warmStartHelper.registerTable(pipeline, &m_evpn_dfTable, m_evpn_dfTable.getTableName());
     m_warmStartHelper.registerTable(pipeline, &m_evpn_esBackupNhgTable, m_evpn_esBackupNhgTable.getTableName());
+    /* Label routes are reconciled into LABEL_ROUTE_TABLE, not ROUTE_TABLE */
+    m_warmStartHelper.registerTable(pipeline, m_label_routeTable.get(), APP_LABEL_ROUTE_TABLE_NAME);
     m_nl_sock = nl_socket_alloc();
     nl_connect(m_nl_sock, NETLINK_ROUTE);
     rtnl_link_alloc_cache(m_nl_sock, AF_UNSPEC, &m_link_cache);
@@ -2447,6 +2449,11 @@ void RouteSync::onEvpnDfMsg(struct nlmsghdr *h, int len)
              df_msg->edm_vid,
              if_name);
 
+    if (m_macsync && strcmp(if_name, ifname_unknown) != 0)
+    {
+        m_macsync->onEsPortVlan(df_entry_key, h->nlmsg_type == RTM_FPM_ADD_EVPN_DF);
+    }
+
     if (h->nlmsg_type == RTM_FPM_DEL_EVPN_DF)
     {
         if (!warmRestartInProgress)
@@ -2690,6 +2697,15 @@ void RouteSync::onMsg(int nlmsg_type, struct nl_object *obj)
     if (nlmsg_type == RTM_NEWLINK || nlmsg_type == RTM_DELLINK)
     {
         nl_cache_refill(m_nl_sock, m_link_cache);
+
+        /* AF_BRIDGE carries a port leaving the bridge, not the netdev going away. */
+        struct rtnl_link *link = (struct rtnl_link *)obj;
+        const char *type = rtnl_link_get_type(link);
+        if (nlmsg_type == RTM_DELLINK && m_macsync && rtnl_link_get_family(link) != AF_BRIDGE &&
+            type && strcmp(type, "vxlan") == 0 && rtnl_link_get_name(link))
+        {
+            m_macsync->onVxlanLinkDel(rtnl_link_get_name(link));
+        }
         return;
     }
 
@@ -3308,9 +3324,9 @@ void RouteSync::onLabelRouteMsg(int nlmsg_type, struct nl_object *obj)
     if (nlmsg_type == RTM_DELROUTE)
     {
         SWSS_LOG_INFO("LabelRouteTable del msg: %s", destaddr);
-        delWithWarmRestart(
+        delTableWithWarmRestart(
             LabelRouteTableFieldValueTupleWrapper{std::move(destaddr), std::string(), isNbZmqEnabled()},
-            *m_label_routeTable);
+            *m_label_routeTable, APP_LABEL_ROUTE_TABLE_NAME);
         return;
     }
     else if (nlmsg_type != RTM_NEWROUTE)
@@ -3342,7 +3358,7 @@ void RouteSync::onLabelRouteMsg(int nlmsg_type, struct nl_object *obj)
             SWSS_LOG_INFO("LabelRouteTable set blackhole msg: %s", destaddr);
             LabelRouteTableFieldValueTupleWrapper fvw{std::move(destaddr), std::move(proto_str), isNbZmqEnabled()};
             fvw.blackhole = "true";
-            setRouteWithWarmRestart(fvw, *m_label_routeTable);
+            setTableWithWarmRestart(fvw, *m_label_routeTable, APP_LABEL_ROUTE_TABLE_NAME);
             return;
         }
         case RTN_UNICAST:
@@ -3382,7 +3398,7 @@ void RouteSync::onLabelRouteMsg(int nlmsg_type, struct nl_object *obj)
         fvw.mpls_nh = std::move(mpls_list);
     }
 
-    setRouteWithWarmRestart(fvw, *m_label_routeTable);
+    setTableWithWarmRestart(fvw, *m_label_routeTable, APP_LABEL_ROUTE_TABLE_NAME);
 }
 
 /*

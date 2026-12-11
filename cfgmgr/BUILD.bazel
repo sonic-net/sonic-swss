@@ -19,13 +19,10 @@ filegroup(
     name = "lua_files",
     srcs = [
         # do not sort
-        "buffer_check_headroom_barefoot.lua",
         "buffer_check_headroom_mellanox.lua",
         "buffer_check_headroom_vs.lua",
-        "buffer_headroom_barefoot.lua",
         "buffer_headroom_mellanox.lua",
         "buffer_headroom_vs.lua",
-        "buffer_pool_barefoot.lua",
         "buffer_pool_mellanox.lua",
         "buffer_pool_vs.lua",
     ],
