@@ -62,11 +62,27 @@ namespace macsecorch_test
         sai_attribute_t attr;
     };
     static std::vector<SaiAclCall>      g_acl_calls;
+    static sai_status_t                 g_acl_set_status;
+    static sai_status_t                 g_acl_remove_status;
+    static std::vector<sai_object_id_t> g_removed_acl_entries;
+    static std::vector<sai_object_id_t> g_removed_scs;
 
     static sai_status_t fake_set_acl_entry_attribute(sai_object_id_t        entry_id,
                                                      const sai_attribute_t *attr)
     {
         g_acl_calls.push_back({ entry_id, *attr });
+        return g_acl_set_status;
+    }
+
+    static sai_status_t fake_remove_acl_entry(sai_object_id_t entry_id)
+    {
+        g_removed_acl_entries.push_back(entry_id);
+        return g_acl_remove_status;
+    }
+
+    static sai_status_t fake_remove_macsec_sc(sai_object_id_t sc_id)
+    {
+        g_removed_scs.push_back(sc_id);
         return SAI_STATUS_SUCCESS;
     }
 
@@ -91,6 +107,10 @@ namespace macsecorch_test
         g_next_sa_oid        = 0x5c00000000010000ULL;   // mimic real OID prefix range
         g_remove_should_fail = false;
         g_acl_calls.clear();
+        g_acl_set_status     = SAI_STATUS_SUCCESS;
+        g_acl_remove_status  = SAI_STATUS_SUCCESS;
+        g_removed_acl_entries.clear();
+        g_removed_scs.clear();
         g_created_scs.clear();
         g_sc_set_attrs.clear();
         g_next_sc_oid        = 0x5b00000000010000ULL;
@@ -239,6 +259,10 @@ namespace macsecorch_test
             ASSERT_NE(sai_acl_api, nullptr);
             saved_set_acl_entry_attribute = sai_acl_api->set_acl_entry_attribute;
             sai_acl_api->set_acl_entry_attribute = fake_set_acl_entry_attribute;
+            saved_remove_acl_entry = sai_acl_api->remove_acl_entry;
+            sai_acl_api->remove_acl_entry = fake_remove_acl_entry;
+            saved_remove_macsec_sc = sai_macsec_api->remove_macsec_sc;
+            sai_macsec_api->remove_macsec_sc = fake_remove_macsec_sc;
             reset_sai_recorder();
 
             app_db   = std::make_shared<DBConnector>("APPL_DB",  0);
@@ -283,6 +307,8 @@ namespace macsecorch_test
             sai_macsec_api->set_macsec_sc_attribute = saved_set_macsec_sc_attribute;
             sai_macsec_api->set_macsec_sa_attribute = saved_set_macsec_sa_attribute;
             sai_acl_api->set_acl_entry_attribute = saved_set_acl_entry_attribute;
+            sai_acl_api->remove_acl_entry = saved_remove_acl_entry;
+            sai_macsec_api->remove_macsec_sc = saved_remove_macsec_sc;
 
             if (fake_ports_orch_buf != nullptr)
             {
@@ -403,6 +429,8 @@ namespace macsecorch_test
                                                       const sai_attribute_t*) = nullptr;
         sai_status_t (*saved_set_acl_entry_attribute)(sai_object_id_t,
                                                       const sai_attribute_t*) = nullptr;
+        sai_status_t (*saved_remove_acl_entry)(sai_object_id_t)        = nullptr;
+        sai_status_t (*saved_remove_macsec_sc)(sai_object_id_t)        = nullptr;
 
         // Raw buffer holding a placement-new'd m_portList (see SetUp).
         void       *fake_ports_orch_buf = nullptr;
@@ -847,5 +875,51 @@ namespace macsecorch_test
         EXPECT_EQ(find_sc_attr(attrs,
                                SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_WINDOW),
                   nullptr);
+    }
+
+    // ------------------------------------------------------------------
+    // Deleting an ingress SC must still remove the SC when detaching its
+    // flow from the ACL entry or deleting the ACL entry fails. Both
+    // failures are retryable statuses, the only ones the helpers report.
+    // ------------------------------------------------------------------
+    TEST_F(MacsecOrchStaleSakTest,
+           deleteMACsecSC_completes_when_flow_detach_and_acl_delete_fail)
+    {
+        const sai_object_id_t kEntryOid    = 0x8000000000cc01ULL;
+        const sai_uint32_t    kAclPriority = 7;
+        const sai_uint64_t    sci          = parseSciHex(kIngressSciHex);
+
+        auto port = std::make_shared<MACsecOrch::MACsecPort>();
+        MACsecOrch::MACsecSC sc{};
+        sc.m_sc_id        = kIngressScOid;
+        sc.m_flow_id      = kFlowOid;
+        sc.m_entry_id     = kEntryOid;
+        sc.m_acl_priority = kAclPriority;
+        port->m_ingress_scs[sci] = sc;
+        orch->m_macsec_ports[kPortName] = port;
+
+        // Flow removal is skipped when the SCI is not in the ingress ACL
+        MACsecOrch::MACsecObject obj{};
+        obj.m_sci_in_ingress_macsec_acl = false;
+        orch->m_macsec_objs[gSwitchId] = obj;
+
+        g_acl_set_status    = SAI_STATUS_INSUFFICIENT_RESOURCES;
+        g_acl_remove_status = SAI_STATUS_OBJECT_IN_USE;
+
+        const std::string port_sci = std::string(kPortName) + ":" + kIngressSciHex;
+        EXPECT_EQ(orch->deleteMACsecSC(port_sci, SAI_MACSEC_DIRECTION_INGRESS),
+                  task_success);
+
+        ASSERT_FALSE(g_acl_calls.empty());
+        EXPECT_EQ(g_acl_calls[0].entry_id, kEntryOid);
+        EXPECT_EQ(g_acl_calls[0].attr.id, SAI_ACL_ENTRY_ATTR_ACTION_MACSEC_FLOW);
+        EXPECT_FALSE(g_acl_calls[0].attr.value.aclaction.enable);
+        ASSERT_EQ(g_removed_acl_entries.size(), 1u);
+        EXPECT_EQ(g_removed_acl_entries[0], kEntryOid);
+
+        ASSERT_EQ(g_removed_scs.size(), 1u);
+        EXPECT_EQ(g_removed_scs[0], kIngressScOid);
+        EXPECT_EQ(port->m_ingress_scs.count(sci), 0u);
+        EXPECT_EQ(port->m_ingress_acl_table.m_available_acl_priorities.count(kAclPriority), 1u);
     }
 }
