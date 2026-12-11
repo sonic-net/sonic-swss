@@ -241,7 +241,7 @@ bool MacSync::parseNexthopReply(char *buf, size_t len, uint32_t seq, NexthopStat
 }
 
 MacSync::MacSync(RedisPipeline *pipeline, DBConnector *stateDb, DBConnector *cfgDb) :
-    m_appDb("APPL_DB", 0),
+    m_appDb("APPL_DB", 0, false, "", true),
     m_pipeline(&m_appDb),
     m_vxlanFdbTable(&m_pipeline, APP_VXLAN_FDB_TABLE_NAME, true),
     m_vxlanFdbTableRead(&m_appDb, APP_VXLAN_FDB_TABLE_NAME),
