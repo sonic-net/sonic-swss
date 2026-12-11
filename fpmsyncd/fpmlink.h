@@ -35,10 +35,6 @@ public:
 
     int getFd() override;
     uint64_t readData() override;
-    /* readMe throws FpmConnectionClosedException when connection is lost */
-    class FpmConnectionClosedException : public std::exception
-    {
-    };
 
     bool isRawProcessing(struct nlmsghdr *h);
     void processRawMsg(struct nlmsghdr *h)
