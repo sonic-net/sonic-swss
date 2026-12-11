@@ -13,6 +13,8 @@ edition.workspace = true
 # enable it yet: the shared sonic-rust-deps module has no Arrow crates.
 default = ["local-storage"]
 benchmark = []
+# Optional remote sink. TLS uses the platform trust store or a configured CA.
+clickhouse = ["reqwest/native-tls", "reqwest/stream", "dep:bytes", "dep:bytemuck", "dep:tokio-stream"]
 local-storage = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:serde_json"]
 
 [dependencies]
@@ -34,6 +36,9 @@ libc = "0.2"
 # IPFIX/HFT wire decoding
 ahash = { workspace = true }
 byteorder = { workspace = true }
+bytes = { version = "1", optional = true }
+bytemuck = { version = "1", optional = true }
+tokio-stream = { workspace = true, optional = true }
 
 # Logging and error handling
 log = { workspace = true }

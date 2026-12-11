@@ -101,3 +101,108 @@ If only the `psr` name remains visible, use that endpoint in the `ip link delete
 command instead. The test may also have introduced `cls_matchall`, `sch_ingress`,
 and `veth`; after removing the pair and sampling modules, unload those helpers in
 that order only if this disposable host had none of them loaded before the test.
+
+## ClickHouse sink
+
+Build `cargo build --release -p countersyncd --features clickhouse` (Cargo;
+the current shared Bazel dependency target does not enable this feature). Create
+the table in [clickhouse.sql](clickhouse.sql) and give the daemon an INSERT
+account. Enable the sink with `--clickhouse-config /path/to/clickhouse.yaml`:
+
+```yaml
+endpoint: https://clickhouse.example.net:8443
+database: telemetry
+table: hft_blocks
+source: switch-01
+user: telemetry_writer
+password_file: /run/secrets/clickhouse-password
+# ca_file: /etc/ssl/private/lab-ca.pem  # optional, in addition to system roots
+cpus: [1, 3]             # one or two distinct, permitted logical CPUs
+batch_bytes: 33554432    # 1–512 MiB INSERT target, plus at most one record
+flush_ms: 100            # oldest nonempty batch; backpressure/IO can add latency
+in_flight: 4            # 1–16 concurrent synchronous INSERT requests
+capacity: 64            # 1–64 upstream SAI batches; backpressures IPFIX
+report_seconds: 60
+transport_error_policy: drop_and_reconnect  # WAN monitoring; omitted = stop (strict)
+connect_timeout_seconds: 5
+request_timeout_seconds: 45  # entire INSERT, including upload and response
+```
+
+All data-path batching and HTTPS tasks, including the sink runtime's helper
+threads, inherit the selected Linux affinity mask. Other daemon actors use
+their normal runtime. A scoped route can use `connect_addr`, e.g.
+`"[fe80::1234%7]:8443"` (numeric *local* interface index), while retaining
+the endpoint DNS name for certificate verification. The sink sends Native blocks
+over HTTPS with uncompressed request bodies, `async_insert=0` and
+`wait_end_of_query=1`. The example table requests fsync on INSERT; replication
+and retention are deployment choices. This high-rate profile keys partitions by
+the UTC minute of each block's first observation and caps automatic merges at
+512 MiB, to limit both rewrites and the number of large parts in an open partition.
+Inactive parts retain the server's cleanup defaults. Choose a retention period
+and expire old partitions according to the deployment's disk budget; the example
+does not automatically delete telemetry. Lower-rate workloads can use coarser partitions.
+
+One INSERT contains one or more **blocks** per nonempty layout in that flush;
+large matrices roll over at 64 MiB plus at most one whole record. The product
+of `batch_bytes` and `in_flight` is limited to 4 GiB; this bounds payload targets,
+not process RSS (there is also a batch under construction, vector allocation
+slack, upstream queues, TLS buffers and the kernel socket buffer). Blocks
+carry the source, a fresh run ID, a block number, ordered object names/type and
+stat IDs, all original UInt64 timestamps, and a time-major UInt64 value matrix.
+The example table converts that matrix into the first observation's absolute
+values and subsequent element-wise UInt64 differences on **the server** using
+`arrayTranspose` (tested with ClickHouse 26.8). For T timestamps, series c starts
+at `base_values[c]` and uses its contiguous T-1 deltas, with wrapping addition.
+There is no assumption of uniform timestamps,
+no interpolation, and no removal of duplicates or resets. A flush groups
+records by layout, not global arrival order; concurrent INSERTs may complete
+out of order. An expanded metadata layout larger than 16 MiB is rejected.
+
+For example, to decode the first field of one block (ClickHouse arrays are
+1-based):
+
+```sql
+WITH 1 AS c, length(timestamps_ns) - 1 AS n,
+     arraySlice(deltas, (c - 1) * n + 1, n) AS differences,
+     arrayMap(x -> base_values[c] + x,
+              arrayCumSum(arrayConcat([toUInt64(0)], differences))) AS raw
+SELECT block_no, object_names[c], type_ids[c], stat_ids[c], timestamps_ns, raw
+FROM hft_blocks WHERE length(object_names) >= c LIMIT 1;
+```
+
+The queue and requests are bounded. A slow but connected sink backpressures
+its shared upstream IPFIX actor; upstream socket loss is still possible.
+ACK counters advance only after an empty HTTP 200 response. No failed INSERT
+is replayed: its commit state can be ambiguous.
+
+`transport_error_policy: stop` (the default) retains fail-stop behavior.
+Use `drop_and_reconnect` when a WAN outage may lose observations but must not
+stop countersyncd. On a connection, timeout, or response transport error, or
+HTTP 408/502/503/504, the actor discards its unsent batch and drains new input
+without exporting. Already-issued requests can still finish and earn an ACK.
+After those requests retire, and after randomized exponential backoff (initially
+0.5–1 s, capped at 15–30 s), the next incoming record is sent once as a probe
+through a fresh TLS connection pool. A valid INSERT ACK resumes normal concurrent
+writes with the same run ID and increasing block numbers. No observations means
+no probe traffic. A long RTT alone does not open the circuit: size the request
+timeout for the entire batch upload, fsync and response. Invalid local settings,
+payload/schema errors and explicit permanent HTTP errors still fail the daemon.
+
+Periodic and final logs distinguish `discarded_points` (never submitted),
+`unconfirmed_points` (submitted once, outcome unknown), normal confirmed
+`points`, `reconnects` and `link=online|backoff|probing`. These are actor-side
+totals; kernel receive drops are separate. A missing ACK can leave a stored
+block, and a failed request can leave gaps in block numbers. On shutdown while
+offline, outstanding attempts may be abandoned as unconfirmed. There is no WAL.
+Idle pooled connections expire after 15 seconds (use a longer server keep-alive).
+On SIGTERM, ingress stops and admitted data has a bounded drain window;
+data still in the kernel or blocked past that window is not guaranteed delivery.
+
+For transport testing only, also build with `benchmark`. `--benchmark-udp`
+accepts complete Generic Netlink datagrams (family `0x20`) on **loopback** in
+place of the netlink data socket. `--benchmark-redis-socket` and
+`--benchmark-db-config` allow the normal SWSS template actor to use an isolated
+STATE_DB. [The UDP source and template publisher](../benches/clickhouse/) generate
+14,000 UInt64 counters with an observation time every 100 µs. A wall-clock
+rate other than 10,000 ticks/s accelerates or slows replay, not the timestamp
+period. The generator's per-datagram manifest is outside the sender's actor.

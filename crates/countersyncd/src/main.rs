@@ -98,7 +98,7 @@ struct SupervisorExit {
 #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
 const LOCAL_STORAGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// SIGINT and SIGTERM, handled only to drain local storage before exiting.
+/// SIGINT and SIGTERM, handled when an enabled sink needs to drain.
 struct ShutdownSignals {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
@@ -239,6 +239,26 @@ fn clamp_batch_capacity(option: &str, capacity: usize) -> usize {
     command(after_help = "Local storage is not available in this build: it needs a 64-bit target and the local-storage feature.")
 )]
 struct Args {
+    /// Enable the remote ClickHouse sink using this YAML configuration.
+    #[cfg(feature = "clickhouse")]
+    #[arg(long)]
+    clickhouse_config: Option<std::path::PathBuf>,
+
+    /// Benchmark only: receive Generic Netlink-framed IPFIX on a loopback UDP socket.
+    #[cfg(feature = "benchmark")]
+    #[arg(long)]
+    benchmark_udp: Option<std::net::SocketAddr>,
+
+    /// Benchmark only: use a private STATE_DB Unix socket for real template updates.
+    #[cfg(feature = "benchmark")]
+    #[arg(long, requires = "benchmark_udp")]
+    benchmark_redis_socket: Option<String>,
+
+    /// Benchmark only: SONiC database names and separators for the private Redis instance.
+    #[cfg(feature = "benchmark")]
+    #[arg(long, requires = "benchmark_udp")]
+    benchmark_db_config: Option<String>,
+
     /// Enable stats reporting to console
     #[arg(short, long, default_value = "false")]
     enable_stats: bool,
@@ -484,8 +504,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut ipfix = IpfixActor::new(ipfix_template_receiver, ipfix_record_receiver);
 
+    #[cfg(feature = "clickhouse")]
+    let template_guard = args.clickhouse_config.as_ref().map(|_| ipfix_template_sender.clone());
+
     // Initialize SwssActor to monitor SONiC orchestrator messages
-    let swss = match SwssActor::new(ipfix_template_sender) {
+    #[cfg(feature = "benchmark")]
+    if let Some(path) = &args.benchmark_db_config {
+        swss_common::sonic_db_config_initialize(path).map_err(|e| e.to_string())?;
+    }
+    #[cfg(feature = "benchmark")]
+    let benchmark_redis_socket = args.benchmark_redis_socket.as_deref();
+    #[cfg(not(feature = "benchmark"))]
+    let benchmark_redis_socket: Option<&str> = None;
+    let swss_connection = match benchmark_redis_socket {
+        Some(path) => SwssActor::with_socket(ipfix_template_sender, path),
+        None => SwssActor::new(ipfix_template_sender),
+    };
+    let swss = match swss_connection {
         Ok(actor) => actor,
         Err(e) => {
             error!("Failed to initialize SwssActor: {}", e);
@@ -575,13 +610,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         storage
     });
 
-    // Handle SIGINT/SIGTERM only to drain local storage; otherwise keep the
+    // Handle SIGINT/SIGTERM only to drain configured sinks; otherwise keep the
     // default termination. Install after critical startup: synchronous
     // initialization (notably SwssActor's Redis connection) can block indefinitely.
     #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
     let drain_on_signal = local_storage.is_some();
     #[cfg(not(all(feature = "local-storage", target_pointer_width = "64")))]
     let drain_on_signal = false;
+    #[cfg(feature = "clickhouse")]
+    let mut clickhouse = if let Some(path) = &args.clickhouse_config {
+        let (sender, done) = actor::clickhouse_actor::start(path)?;
+        ipfix.add_recipient(sender);
+        Some(done)
+    } else {
+        None
+    };
+    #[cfg(feature = "clickhouse")]
+    let drain_on_signal = drain_on_signal || clickhouse.is_some();
     let mut signals = if drain_on_signal {
         Some(ShutdownSignals::install()?)
     } else {
@@ -593,11 +638,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Spawn actor tasks
     let mut data_netlink_handle = spawn(async move {
         info!("Data netlink actor started");
+        #[cfg(feature = "benchmark")]
+        if let Some(bind) = args.benchmark_udp {
+            if let Err(e) = data_netlink.run_udp(bind).await {
+                error!("Benchmark UDP: {e}");
+            }
+            return;
+        }
         DataNetlinkActor::run(data_netlink).await;
         info!("Data netlink actor terminated");
     });
 
     let mut control_netlink_handle = spawn(async move {
+        #[cfg(feature = "benchmark")]
+        if args.benchmark_udp.is_some() {
+            std::future::pending::<()>().await;
+        }
         info!("Control netlink actor started");
         ControlNetlinkActor::run(control_netlink).await;
         info!("Control netlink actor terminated");
@@ -661,6 +717,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Local storage is optional and stays outside this set.
     let mut shutdown = None;
     let first_exit = tokio::select! {
+        exit = async {
+            #[cfg(feature = "clickhouse")]
+            if let Some(done) = &mut clickhouse {
+                let message = match done.await {
+                    Ok(Ok(_)) => "sink exited unexpectedly".to_owned(),
+                    Ok(Err(e)) => e,
+                    Err(e) => e.to_string(),
+                };
+                return SupervisorExit { actor_name: "ClickHouse", exit_code: EXIT_FAILURE, message };
+            }
+            std::future::pending::<SupervisorExit>().await
+        } => exit,
         res = &mut data_netlink_handle => {
             classify_join("Data netlink", res)
         }
@@ -703,8 +771,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     data_netlink_handle.abort();
     control_netlink_handle.abort();
-    ipfix_handle.abort();
     swss_handle.abort();
+
+    #[cfg(feature = "clickhouse")]
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+
+    #[cfg(feature = "clickhouse")]
+    if shutdown.is_some() && clickhouse.is_some() {
+        // Quiesce ingress, then let IPFIX consume records already admitted to
+        // its queue. Hold its template channel open so EOF there cannot race it.
+        if tokio::time::timeout(Duration::from_secs(3), &mut ipfix_handle)
+            .await
+            .is_err()
+        {
+            warn!("ClickHouse shutdown: timed out draining the IPFIX input queue");
+        }
+    }
+    ipfix_handle.abort();
+    #[cfg(feature = "clickhouse")]
+    drop(template_guard);
 
     if let Some(handle) = reporter_handle.as_mut() {
         handle.abort();
@@ -719,7 +804,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // IPFIX held the only storage sender, so its abort lets storage drain.
     #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
     if let Some(local_storage) = local_storage {
-        local_storage.shutdown(LOCAL_STORAGE_DRAIN_TIMEOUT).await;
+        #[cfg(feature = "clickhouse")]
+        let timeout = LOCAL_STORAGE_DRAIN_TIMEOUT
+            .min(drain_deadline.saturating_duration_since(tokio::time::Instant::now()));
+        #[cfg(not(feature = "clickhouse"))]
+        let timeout = LOCAL_STORAGE_DRAIN_TIMEOUT;
+        local_storage.shutdown(timeout).await;
+    }
+
+    #[cfg(feature = "clickhouse")]
+    if first_exit.actor_name != "ClickHouse" {
+        if let Some(done) = clickhouse {
+            match tokio::time::timeout_at(drain_deadline, done).await {
+                Ok(Ok(Ok(_))) => (),
+                other => error!("ClickHouse shutdown: incomplete drain: {other:?}"),
+            }
+        }
     }
 
     // A signal that arrives after another exit is handled without effect: the

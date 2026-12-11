@@ -572,6 +572,49 @@ impl DataNetlinkActor {
         self.buffer_recipients.push(recipient);
     }
 
+    /// Lab input: substitute only the datagram transport. Keep the production
+    /// recvmsg sizing, Generic Netlink framing, IPFIX decoder and backpressure.
+    #[cfg(feature = "benchmark")]
+    pub async fn run_udp(mut self, address: std::net::SocketAddr) -> io::Result<()> {
+        if !address.ip().is_loopback() {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "benchmark UDP requires loopback"));
+        }
+        let socket = std::net::UdpSocket::bind(address)?;
+        socket.set_nonblocking(true)?;
+        if self.netlink_rcvbuf_bytes != 0 {
+            let size = super::netlink_utils::apply_socket_rcvbuf(socket.as_raw_fd(), self.netlink_rcvbuf_bytes)?;
+            info!("Benchmark UDP receive buffer: {} bytes (forced={})", size.granted, size.forced);
+        }
+        info!("Benchmark UDP listening on {} (netlink family 0x20)", socket.local_addr()?);
+        let socket = AsyncFd::new(socket)?;
+        let mut warnings = WarningLimiter::new();
+        loop {
+            let mut ready = socket.readable().await?;
+            let received = ready.try_io(|fd| Self::recv_datagram_fd_into(fd.get_ref().as_raw_fd(), 65535, &mut self.receive_buffer));
+            drop(ready);
+            match received {
+                Err(_) => continue,
+                Ok(Err(e)) if e.kind() == io::ErrorKind::InvalidData => {
+                    if warnings.record(1).is_some() { warn!("Invalid benchmark datagram: {e}"); }
+                    continue;
+                }
+                Ok(r) => r?,
+            }
+            match self.message_parser.parse_buffer(&self.receive_buffer, 0x20) {
+                Ok(outcome) => {
+                    if outcome.dropped_messages != 0 && warnings.record(outcome.dropped_messages).is_some() {
+                        warn!("Invalid benchmark netlink message: {:?}", outcome.first_error);
+                    }
+                    for message in outcome.messages {
+                        if !self.send_to_recipients(&message).await { return Ok(()); }
+                    }
+                }
+                Err(e) if warnings.record(1).is_some() => warn!("Invalid benchmark netlink framing: {e}"),
+                Err(_) => (),
+            }
+        }
+    }
+
     #[cfg(all(feature = "benchmark", not(test)))]
     #[doc(hidden)]
     #[allow(dead_code)]

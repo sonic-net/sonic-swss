@@ -975,6 +975,8 @@ impl IpfixActor {
                         if let Err(err) = actor.handle_template(template) {
                             error!("HFT template update rejected: {err}");
                         }
+                        #[cfg(feature = "benchmark")]
+                        log::info!("Benchmark IPFIX installed templates={}", actor.installed.len());
                     }
                     None => break,
                 },

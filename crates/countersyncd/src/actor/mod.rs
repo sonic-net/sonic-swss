@@ -1,3 +1,5 @@
+#[cfg(feature = "clickhouse")]
+pub mod clickhouse_actor;
 pub mod control_netlink;
 pub mod counter_db;
 pub mod data_netlink;
