@@ -172,6 +172,13 @@ class GeneratorTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "native library has no module build-contract provider"):
             self.fixture.build_contract()
 
+    def test_build_contract_records_yaml_cpp_link_requirement(self) -> None:
+        makefile = self.fixture.configured / "app/Makefile"
+        makefile.write_text(makefile.read_text().replace("example_LDADD = -lm", "example_LDADD = -lyaml-cpp"))
+        contract = self.fixture.build_contract()
+        profile = contract["programs"]["example"]["link_profile"]
+        self.assertIn({"argument": "-lyaml-cpp", "classification": "library"}, contract["link_profiles"][profile])
+
     def test_cli_records_contract_without_modifying_source_files(self) -> None:
         output = Path(self.temporary.name) / "artifacts/native-build-contract.json"
         command = [
