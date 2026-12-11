@@ -151,8 +151,15 @@ Linux `SO_SNDBUF` in bytes (`ss -m`: `tb`): Linux doubles the argument to
 `setsockopt`, so the actor requests half the configured size and reads back
 the result. This fixes the size instead of using TCP send-buffer autotuning;
 it is a per-connection limit, not an immediate allocation or a per-daemon cap.
+For example, 16 active uploads with a 128 MiB effective buffer each have a
+combined 2 GiB of **active socket send-buffer limits**. Budget kernel TCP
+memory separately from daemon RSS, the application batches and ingress queues.
+A pool may also hold idle or closing sockets: 2 GiB is not a hard bound on the
+whole process or container. Where cgroup v2 accounts socket memory, include it
+in the container's memory budget (`memory.stat` reports `sock`).
 When `SO_SNDBUF` is clamped by `net.core.wmem_max`, the actor tries
-`SO_SNDBUFFORCE` on that same socket. This needs effective `CAP_NET_ADMIN`.
+`SO_SNDBUFFORCE` on that same socket. This needs effective `CAP_NET_ADMIN`
+in the daemon; the setting is checked when a TCP connection is established.
 An unmet explicit size fails with a configuration error; it is not silently
 accepted or retried as a WAN outage. Omit the option for the kernel default.
 The peer must still advertise a sufficient receive window for a high-RTT path;
