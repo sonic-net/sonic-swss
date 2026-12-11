@@ -1111,23 +1111,39 @@ namespace mux_rollback_test
     }
 
     // Zero-MAC standalone neighbor updates must not create or delete a SAI
-    // route entry that is currently owned by RouteOrch.
-    TEST_F(MuxVipRouteCoexistenceTest, StandaloneTunnelRouteSkipsRouteOrchOwnedPrefix)
+    // route entry that is currently owned by RouteOrch, and must restore
+    // standalone tunnel forwarding if RouteOrch withdraws the prefix while
+    // the zero-MAC neighbor remains unresolved.
+    TEST_F(MuxVipRouteCoexistenceTest, StandaloneTunnelRouteSkipsAndRestoresAroundRouteOrchPrefix)
     {
         const string vip_ip = "10.100.0.12";
         const string vip_prefix = "10.100.0.12/32";
         setSaiFailureStatus(false);
 
         AddVlanNeighbor(BACKUP_NH_IP, BACKUP_NH_MAC);
+
+        // Ensure MuxTunnel0 encap next-hop exists via an initial zero-MAC neighbor
+        NeighborEntry entry(IpAddress(vip_ip), VLAN_1000);
+        NeighborUpdate add_zero{ entry, MacAddress(), true };
+        NeighborUpdate del_zero{ entry, MacAddress(), false };
+
         ProgramRoute(vip_prefix, SERVER_IP1, true);
         ASSERT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
 
-        NeighborEntry entry(IpAddress(vip_ip), VLAN_1000);
-        NeighborUpdate add_zero{ entry, MacAddress(), true };
         m_MuxOrch->updateNeighbor(add_zero);
         EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(vip_ip)));
 
-        NeighborUpdate del_zero{ entry, MacAddress(), false };
+        // Withdraw RouteOrch prefix while zero-MAC neighbor is still active:
+        // standalone tunnel route should be installed, then step aside when
+        // RouteOrch re-adds the prefix.
+        ProgramRoute(vip_prefix, "", false);
+        EXPECT_TRUE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(vip_ip)));
+
+        ProgramRoute(vip_prefix, SERVER_IP1, true);
+        EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(vip_ip)));
+
+        // Deleting the zero-MAC neighbor clears standalone intent so a later
+        // RouteOrch withdrawal does not reinstall a tunnel route.
         m_MuxOrch->updateNeighbor(del_zero);
 
         ProgramRoute(vip_prefix, BACKUP_NH_IP, true);
@@ -1135,6 +1151,61 @@ namespace mux_rollback_test
         EXPECT_FALSE(getSaiFailureStatus(sai_err)) << sai_err;
         EXPECT_EQ(gRouteOrch->getSyncdRouteNhgKey(gVirtualRouterId, IpPrefix(vip_prefix)),
                   NextHopGroupKey(string(BACKUP_NH_IP) + "@" + VLAN_1000));
+
+        ProgramRoute(vip_prefix, "", false);
+        EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(vip_ip)));
+    }
+
+    static sai_remove_route_entry_fn g_real_remove_route_entry = nullptr;
+    static int g_fail_next_remove_route_count = 0;
+    static sai_status_t FailOnceRemoveRouteEntry(const sai_route_entry_t *route_entry)
+    {
+        if (g_fail_next_remove_route_count > 0)
+        {
+            --g_fail_next_remove_route_count;
+            return SAI_STATUS_FAILURE;
+        }
+        return g_real_remove_route_entry(route_entry);
+    }
+
+    // If single-entry remove_route() fails transiently during RouteOrch handoff,
+    // MuxNbrHandler must keep its tunnel_routes_ marker so RouteOrch defers on
+    // ITEM_ALREADY_EXISTS and recovers cleanly on the next doTask() retry.
+    TEST_F(MuxVipRouteCoexistenceTest, RetainMuxTunnelRouteMarkerWhenRemoveFailsAndRecoverOnRetry)
+    {
+        if (IsPrefixBasedMuxNeighbor())
+        {
+            GTEST_SKIP() << "Host-route mux neighbor test";
+        }
+
+        const string vip_ip = "10.100.0.13";
+        const string vip_prefix = "10.100.0.13/32";
+        setSaiFailureStatus(false);
+
+        InjectMuxPortFdb(MacAddress(MAC4));
+        AddVlanNeighbor(BACKUP_NH_IP, BACKUP_NH_MAC);
+        AddVlanNeighbor(vip_ip, MAC4);
+        ASSERT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 1u);
+
+        g_real_remove_route_entry = sai_route_api->remove_route_entry;
+        g_fail_next_remove_route_count = 1;
+        sai_route_api->remove_route_entry = FailOnceRemoveRouteEntry;
+
+        ProgramRoute(vip_prefix, BACKUP_NH_IP, true);
+        sai_route_api->remove_route_entry = g_real_remove_route_entry;
+
+        // First attempt failed remove_route(), so marker remains and RouteOrch deferred
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 1u);
+        EXPECT_FALSE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
+
+        // Next RouteOrch doTask() retries the pending m_toSync entry and succeeds
+        auto *saved_tunnel_decap_orch = gTunneldecapOrch;
+        gTunneldecapOrch = m_TunnelDecapOrch;
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        gTunneldecapOrch = saved_tunnel_decap_orch;
+
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 0u);
+        EXPECT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
 
         ProgramRoute(vip_prefix, "", false);
     }

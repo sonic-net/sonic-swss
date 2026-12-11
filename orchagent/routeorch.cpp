@@ -2879,10 +2879,16 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
         if (it_route == routeTableIter->second.end())
         {
             /* First time route addition pointing to FG nhg */
-            if (*it_status++ != SAI_STATUS_SUCCESS)
+            sai_status_t status = *it_status++;
+            if (status != SAI_STATUS_SUCCESS)
             {
                 SWSS_LOG_ERROR("Failed to create route %s with next hop(s) %s",
                         ipPrefix.to_string().c_str(), nextHops.to_string().c_str());
+                if (status != SAI_STATUS_ITEM_ALREADY_EXISTS &&
+                    vrf_id == gVirtualRouterId && ipPrefix.isFullMask() && mux_orch)
+                {
+                    mux_orch->updateMuxTunnelRoute(ipPrefix, false);
+                }
                 /* Clean up the newly created next hop group entry */
                 m_fgNhgOrch->removeFgNhg(vrf_id, ipPrefix);
                 return false;
