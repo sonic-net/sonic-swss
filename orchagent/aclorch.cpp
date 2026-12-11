@@ -2647,6 +2647,13 @@ bool AclRuleMirror::activate()
         return false;
     }
 
+    // An HWSFLOW session exports sFlow datagrams for PORT_MIRROR_SAMPLE bindings only.
+    if (m_pMirrorOrch->isHwsflowSession(m_sessionName))
+    {
+        SWSS_LOG_ERROR("Mirror rule %s cannot use HWSFLOW session \"%s\"", m_id.c_str(), m_sessionName.c_str());
+        return false;
+    }
+
     if (!m_pMirrorOrch->getSessionStatus(m_sessionName, state))
     {
         SWSS_LOG_THROW("Failed to get mirror session state for session %s", m_sessionName.c_str());

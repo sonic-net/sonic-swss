@@ -286,6 +286,12 @@ bool MirrorOrch::getSessionOid(const string& name, sai_object_id_t& oid)
     return true;
 }
 
+bool MirrorOrch::isHwsflowSession(const string& name)
+{
+    auto session = m_syncdMirrors.find(name);
+    return session != m_syncdMirrors.end() && session->second.type == MIRROR_SESSION_HWSFLOW;
+}
+
 bool MirrorOrch::increaseRefCount(const string& name)
 {
     SWSS_LOG_ENTER();
@@ -780,6 +786,31 @@ void MirrorOrch::removeSessionState(const string& name)
 	m_mirrorTable.del(name);
 }
 
+// SAI tags only ENHANCED_REMOTE sessions, so an HWSFLOW datagram would leave a tagged VLAN member untagged.
+bool MirrorOrch::isHwsflowTaggedMonitor(const string& name, MirrorEntry& session, Port member)
+{
+    vlan_members_t vlanMembers;
+    if (session.type != MIRROR_SESSION_HWSFLOW || gMySwitchType == "voq" ||
+        !m_portsOrch->getPortVlanMembers(member, vlanMembers))
+    {
+        session.taggedMonitorLogged = false;
+        return false;
+    }
+    const auto vlanMember = vlanMembers.find(session.neighborInfo.port.m_vlan_info.vlan_id);
+    if (vlanMember == vlanMembers.end() || vlanMember->second.vlan_mode != SAI_VLAN_TAGGING_MODE_TAGGED)
+    {
+        session.taggedMonitorLogged = false;
+        return false;
+    }
+    if (!session.taggedMonitorLogged)
+    {
+        SWSS_LOG_ERROR("HWSFLOW session %s cannot export through %s, a tagged member of %s",
+                       name.c_str(), member.m_alias.c_str(), session.neighborInfo.port.m_alias.c_str());
+    }
+    session.taggedMonitorLogged = true;
+    return true;
+}
+
 bool MirrorOrch::getNeighborInfo(const string& name, MirrorEntry& session)
 {
     SWSS_LOG_ENTER();
@@ -857,11 +888,11 @@ bool MirrorOrch::getNeighborInfo(const string& name, MirrorEntry& session)
 
             // Recover the VLAN member monitor port picked before warm reboot
             // since the FDB entries are not yet learned on the hardware
+            Port member;
             if (m_recoverySessionMap.find(name) != m_recoverySessionMap.end())
             {
                 string alias = tokenize(m_recoverySessionMap[name],
                         state_db_key_delimiter, 1)[0];
-                Port member;
                 m_portsOrch->getPort(alias, member);
 
                 SWSS_LOG_NOTICE("Recover mirror session %s with VLAN member port %s",
@@ -870,7 +901,6 @@ bool MirrorOrch::getNeighborInfo(const string& name, MirrorEntry& session)
             }
             else
             {
-                Port member;
                 if (!m_fdbOrch->getPort(session.neighborInfo.mac,
                             session.neighborInfo.port.m_vlan_info.vlan_id, member))
                 {
@@ -886,7 +916,7 @@ bool MirrorOrch::getNeighborInfo(const string& name, MirrorEntry& session)
                 }
             }
 
-            return true;
+            return !isHwsflowTaggedMonitor(name, session, member);
         }
         case Port::SYSTEM:
         {
@@ -1599,9 +1629,14 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
     {
         return task_invalid_entry;
     }
-    // Only an HWSFLOW session allows a binding without a rate. An unknown session is checked when it arrives.
-    if (binding.rate == 0 && session != m_syncdMirrors.end() && session->second.type != MIRROR_SESSION_HWSFLOW)
+    // A binding of an HWSFLOW session has no rate or truncation; any other binding has a rate.
+    // reconcileSampleBinding() rejects the same mismatch when the session arrives after the binding.
+    if (session != m_syncdMirrors.end() &&
+        (session->second.type == MIRROR_SESSION_HWSFLOW ? binding.rate || binding.truncate : !binding.rate))
     {
+        SWSS_LOG_ERROR("Sampled binding %s: %s", key.c_str(),
+                       session->second.type == MIRROR_SESSION_HWSFLOW ?
+                       "sample_rate and truncate_size come from the HWSFLOW session" : "sample_rate is not set");
         return task_invalid_entry;
     }
     Port port;
@@ -1830,6 +1865,29 @@ bool MirrorOrch::samplePortsAvailable(const string& key, const SampleBinding& bi
         {
             return false;
         }
+        // SAI forbids member port sampling, in either direction, while the LAG samples.
+        Port source;
+        vector<Port> members;
+        if (lagBind && m_portsOrch->getPort(port.second, source))
+        {
+            m_portsOrch->getLagMember(source, members);
+        }
+        else if (!lagBind && m_portsOrch->getPort(port.second, source) && source.m_lag_id != SAI_NULL_OBJECT_ID)
+        {
+            members.emplace_back(source);
+        }
+        for (const auto& member : members)
+        {
+            const auto conflict = lagBind ? member.m_port_id : member.m_lag_id;
+            for (bool ingress : {true, false})
+            {
+                const auto other = m_sampleOwners.find({conflict, ingress});
+                if (other != m_sampleOwners.end() && other->second != key)
+                {
+                    return false;
+                }
+            }
+        }
         if (binding.attachments.count(port.first) || m_isWarmRestoreStage)
         {
             continue;
@@ -1936,13 +1994,14 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
     {
         reason = "the SAI does not support SamplePacket truncation";
     }
-    else if (session->second.type == MIRROR_SESSION_HWSFLOW && (binding.rate || binding.truncate))
+    if (session->second.type == MIRROR_SESSION_HWSFLOW ? binding.rate || binding.truncate : !binding.rate)
     {
-        reason = "sample_rate and truncate_size come from the HWSFLOW session";
-    }
-    else if (session->second.type != MIRROR_SESSION_HWSFLOW && !binding.rate)
-    {
-        reason = "sample_rate is not set";
+        // The same mismatch is rejected in setSampleBinding() when the session is already known.
+        SWSS_LOG_ERROR("Sampled binding %s is rejected: %s", key.c_str(),
+                       session->second.type == MIRROR_SESSION_HWSFLOW ?
+                       "sample_rate and truncate_size come from the HWSFLOW session" : "sample_rate is not set");
+        binding.programmingRejected = true;
+        return clearSampleBinding(key, binding);
     }
     if (reason)
     {
@@ -1967,10 +2026,21 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
             binding.cleanupPending = true;
         }
     }
-    if (binding.cleanupPending || !samplePortsAvailable(key, binding, desired, lagBind))
+    if (binding.cleanupPending)
     {
         return false;
     }
+    if (!samplePortsAvailable(key, binding, desired, lagBind))
+    {
+        if (!binding.waitLogged)
+        {
+            SWSS_LOG_NOTICE("Sampled binding %s waits: %s, its PortChannel or a member is already sampled",
+                            key.c_str(), binding.port.c_str());
+        }
+        binding.waitLogged = true;
+        return false;
+    }
+    binding.waitLogged = false;
 
     auto status = createSamplePacket(key, binding, session->second);
     if (status != SAI_STATUS_SUCCESS)
@@ -2344,7 +2414,15 @@ void MirrorOrch::updateFdb(const FdbUpdate& update)
                 name.c_str(), update.port.m_alias.c_str());
 
         // Get the new monitor port
-        if (update.add)
+        if (update.add && isHwsflowTaggedMonitor(name, session, update.port))
+        {
+            if (session.status)
+            {
+                deactivateSession(name, session);
+            }
+            session.neighborInfo.portId = update.port.m_port_id;
+        }
+        else if (update.add)
         {
             if (session.status)
             {

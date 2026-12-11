@@ -43,6 +43,7 @@ struct MirrorEntry
     string dst_port;
     string src_port;
     bool sourceConfigured = false;
+    bool taggedMonitorLogged = false;
     string direction;
     string type;
     uint16_t udpSrcPort;
@@ -116,6 +117,7 @@ public:
     bool sessionExists(const string&);
     bool getSessionStatus(const string&, bool&);
     bool getSessionOid(const string&, sai_object_id_t&);
+    bool isHwsflowSession(const string&);
     bool increaseRefCount(const string&);
     bool decreaseRefCount(const string&);
 
@@ -161,6 +163,7 @@ private:
     void removeSessionState(const std::string& name);
 
     bool getNeighborInfo(const string&, MirrorEntry&);
+    bool isHwsflowTaggedMonitor(const string&, MirrorEntry&, Port);
 
     void updateNextHop(const NextHopUpdate&);
     void updateNeighbor(const NeighborUpdate&);
@@ -192,6 +195,7 @@ private:
         bool programmingRejected = false;
         bool unsupportedLogged = false;
         bool lagMemberLogged = false;
+        bool waitLogged = false;
         uint32_t rate = 0;
         uint32_t truncate = 0;
         sai_object_id_t samplepacketId = SAI_NULL_OBJECT_ID;

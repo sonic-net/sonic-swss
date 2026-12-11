@@ -16,6 +16,8 @@
 #include <arpa/inet.h>
 #include <cstring>
 
+extern std::string gMySwitchType;
+
 extern sai_samplepacket_api_t *sai_samplepacket_api;
 extern sai_port_api_t *sai_port_api;
 extern sai_mirror_api_t *sai_mirror_api;
@@ -1202,28 +1204,13 @@ TEST_F(HwsflowSessionTest, BindingTakesItsRateFromTheSession)
     EXPECT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", {{"mirror_session", "export1"}, {"admin_state", "up"}}),
               task_invalid_entry);
 
-    // The session of a binding can arrive later. On an ERSPAN one, a binding without a rate stays unattached.
-    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet4|rx", {{"mirror_session", "late"}, {"admin_state", "up"}}),
-              task_success);
-    MirrorEntry late("");
-    late.type = MIRROR_SESSION_ERSPAN;
-    late.status = true;
-    late.sessionId = 0x9001;
-    gMirrorOrch->m_syncdMirrors.emplace("late", late);
-    gMirrorOrch->syncSampleBindings();
-    EXPECT_EQ(sampleOn("Ethernet4"), SAI_NULL_OBJECT_ID);
-    gMirrorOrch->m_syncdMirrors.at("late") = session;
-    gMirrorOrch->m_sampleBindings.at("Ethernet4|rx").unsupportedLogged = false;
-    gMirrorOrch->syncSampleBindings();
-    EXPECT_NE(sampleOn("Ethernet4"), SAI_NULL_OBJECT_ID);
-    remove("Ethernet4|rx");
-
-    // A binding with its own rate or truncation is not attached to an HWSFLOW session.
+    // A binding with its own rate or truncation is rejected on an HWSFLOW session.
     auto withRate = hwsflowFields();
     withRate.emplace_back("sample_rate", "512");
-    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", withRate), task_success);
-    EXPECT_EQ(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
-    remove("Ethernet0|rx");
+    EXPECT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", withRate), task_invalid_entry);
+    auto withTruncate = hwsflowFields();
+    withTruncate.emplace_back("truncate_size", "128");
+    EXPECT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", withTruncate), task_invalid_entry);
 
     Table(m_config_db.get(), "PORT_MIRROR_SAMPLE").set("Ethernet0|rx", hwsflowFields());
     ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", hwsflowFields()), task_success);
@@ -1235,6 +1222,95 @@ TEST_F(HwsflowSessionTest, BindingTakesItsRateFromTheSession)
     setAdmin("Ethernet0|rx", "up");
     EXPECT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
     EXPECT_EQ(gMirrorOrch->m_syncdMirrors.at("hws1").sessionId, sessionOid);
+}
+
+// The bindings rejected above when their session is known are also rejected when it arrives later.
+TEST_F(HwsflowSessionTest, LateSessionRejectsAMismatchedBinding)
+{
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet4|rx", {{"mirror_session", "late"}, {"admin_state", "up"}}),
+              task_success);
+    MirrorEntry erspan("");
+    erspan.type = MIRROR_SESSION_ERSPAN;
+    erspan.status = true;
+    erspan.sessionId = 0x9001;
+    gMirrorOrch->m_syncdMirrors.emplace("late", erspan);
+
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx",
+                                            {{"mirror_session", "hws1"}, {"sample_rate", "512"}, {"admin_state", "up"}}),
+              task_success);
+    auto& session = addSession();
+    session.status = true;
+    session.sessionId = 0x9000;
+
+    gMirrorOrch->syncSampleBindings();
+    for (const string port : {"Ethernet4", "Ethernet0"})
+    {
+        EXPECT_EQ(sampleOn(port), SAI_NULL_OBJECT_ID);
+        EXPECT_TRUE(gMirrorOrch->m_sampleBindings.at(port + "|rx").programmingRejected);
+        EXPECT_EQ(gMirrorOrch->m_sampleRetries.count(port + "|rx"), 0u);
+    }
+}
+
+static vector<sai_attribute_t> g_mirror_sets;
+
+static sai_status_t recordSetMirrorSession(sai_object_id_t, const sai_attribute_t *attr)
+{
+    g_mirror_sets.push_back(*attr);
+    return SAI_STATUS_SUCCESS;
+}
+
+TEST_F(HwsflowSessionTest, VoqSessionExportsThroughTheRecircPortWithTheRouterMac)
+{
+    struct SwitchTypeGuard
+    {
+        string saved = gMySwitchType;
+        ~SwitchTypeGuard() { gMySwitchType = saved; gPortsOrch->m_recircPortRole.erase("Ethernet12"); }
+    } guard;
+    gMySwitchType = "voq";
+    gPortsOrch->m_recircPortRole["Ethernet12"] = Port::Role::Rec;
+    const auto recirc = portOid("Ethernet12");
+    sai_mirror_api->set_mirror_session_attribute = recordSetMirrorSession;
+    Table state(m_state_db.get(), STATE_MIRROR_SESSION_TABLE_NAME);
+
+    auto& hwsflow = addSession();
+    hwsflow.neighborInfo.mac = MacAddress("00:11:22:33:44:55");
+    MirrorEntry erspan = hwsflow;
+    erspan.type = MIRROR_SESSION_ERSPAN;
+    erspan.greType = 0x8949;
+    erspan.sampleRate = 0;
+    erspan.truncateSize = 0;
+    gMirrorOrch->m_syncdMirrors.emplace("ers1", erspan);
+
+    for (const string name : {"hws1", "ers1"})
+    {
+        SCOPED_TRACE(name);
+        auto& session = gMirrorOrch->m_syncdMirrors.at(name);
+        g_mirror_creates.clear();
+        g_mirror_sets.clear();
+        ASSERT_TRUE(gMirrorOrch->activateSession(name, session));
+        ASSERT_EQ(g_mirror_creates.size(), 1u);
+        EXPECT_EQ(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_MONITOR_PORT)->value.oid, recirc);
+        EXPECT_EQ(MacAddress(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_DST_MAC_ADDRESS)->value.mac), gMacAddress);
+        string value;
+        ASSERT_TRUE(state.hget(name, "monitor_port", value));
+        EXPECT_EQ(value, "Ethernet12");
+        ASSERT_TRUE(state.hget(name, "dst_mac", value));
+        EXPECT_EQ(value, gMacAddress.to_string());
+
+        // A new next hop keeps the recirc port and the router MAC.
+        session.neighborInfo.portId = portOid("Ethernet4");
+        session.neighborInfo.mac = MacAddress("00:11:22:33:44:66");
+        ASSERT_TRUE(gMirrorOrch->updateSessionDstPort(name, session));
+        ASSERT_TRUE(gMirrorOrch->updateSessionDstMac(name, session));
+        ASSERT_EQ(g_mirror_sets.size(), 2u);
+        for (const auto& attr : g_mirror_sets)
+        {
+            if (attr.id == SAI_MIRROR_SESSION_ATTR_MONITOR_PORT)
+                EXPECT_EQ(attr.value.oid, recirc);
+            else
+                EXPECT_EQ(MacAddress(attr.value.mac), gMacAddress);
+        }
+    }
 }
 
 class VlanFdbRecoveryTest : public SampleBindingTest
