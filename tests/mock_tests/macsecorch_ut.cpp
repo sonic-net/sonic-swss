@@ -14,6 +14,9 @@
 #undef protected
 #undef private
 
+#include "macsecpost.h"
+#include "notifications_orch_test_helper.h"
+
 extern sai_object_id_t gSwitchId;
 extern sai_macsec_api_t *sai_macsec_api;
 extern sai_acl_api_t    *sai_acl_api;
@@ -847,5 +850,70 @@ namespace macsecorch_test
         EXPECT_EQ(find_sc_attr(attrs,
                                SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_WINDOW),
                   nullptr);
+    }
+
+    /*
+     * ZMQ mode: MACsecOrch creates its POST completion consumer only while a
+     * switch level POST is in progress.  The POST status then reaches MACsecOrch
+     * through that in-process consumer, fed by on_switch_macsec_post_status_notify().
+     * The state is set and the mode switched before MACsecOrch is constructed,
+     * because that is when the consumer is created.
+     */
+    class MacsecOrchPostZmqTest : public MacsecOrchStaleSakTest
+    {
+    protected:
+        std::unique_ptr<notifications_orch_test::ScopedZmqMode> m_zmq;
+
+        void SetUp() override
+        {
+            m_zmq.reset(new notifications_orch_test::ScopedZmqMode());
+
+            DBConnector stateDb("STATE_DB", 0);
+            swss::setMacsecPostState(&stateDb, "switch-level-post-in-progress");
+
+            MacsecOrchStaleSakTest::SetUp();
+        }
+
+        void TearDown() override
+        {
+            MacsecOrchStaleSakTest::TearDown();
+
+            DBConnector stateDb("STATE_DB", 0);
+            Table postTable(&stateDb, STATE_FIPS_MACSEC_POST_TABLE_NAME);
+            postTable.del("sai");
+
+            m_zmq.reset();
+        }
+
+        void deliverSwitchPostStatus(sai_switch_macsec_post_status_t status)
+        {
+            auto *consumer = notifications_orch_test::getNotifierConsumer(orch.get(), "POST_COMPLETION__NOTIFICATIONS");
+            ASSERT_NE(consumer, nullptr);
+            ASSERT_TRUE(consumer->isInProcessDelivery());
+
+            on_switch_macsec_post_status_notify(gSwitchId, status);
+
+            ASSERT_TRUE(consumer->hasData());
+            ASSERT_TRUE(notifications_orch_test::runNotifier(orch.get(), "POST_COMPLETION__NOTIFICATIONS"));
+            ASSERT_FALSE(consumer->hasData());
+        }
+    };
+
+    TEST_F(MacsecOrchPostZmqTest, SwitchPostPassDeliveredInProcess)
+    {
+        ASSERT_EQ(swss::getMacsecPostState(state_db.get()), "switch-level-post-in-progress");
+
+        deliverSwitchPostStatus(SAI_SWITCH_MACSEC_POST_STATUS_PASS);
+
+        EXPECT_EQ(swss::getMacsecPostState(state_db.get()), "pass");
+    }
+
+    TEST_F(MacsecOrchPostZmqTest, SwitchPostFailDeliveredInProcess)
+    {
+        ASSERT_EQ(swss::getMacsecPostState(state_db.get()), "switch-level-post-in-progress");
+
+        deliverSwitchPostStatus(SAI_SWITCH_MACSEC_POST_STATUS_FAIL);
+
+        EXPECT_EQ(swss::getMacsecPostState(state_db.get()), "fail");
     }
 }

@@ -5,6 +5,7 @@
 #include "gmock/gmock.h"
 #include "dash/dashhaorch.h"
 #include "pbutils.h"
+#include "notifications_orch_test_helper.h"
 using namespace ::testing;
 
 extern redisReply *mockReply;
@@ -1327,5 +1328,127 @@ namespace dashhaorch_ut
         EXPECT_CALL(*mock_sai_dash_ha_api, remove_ha_scope)
             .Times(1).WillOnce(Return(SAI_STATUS_SUCCESS));
         RemoveHaScope();
+    }
+
+    /*
+     * DashHaOrch in ZMQ mode: ha_set_event and ha_scope_event reach DashHaOrch
+     * through its in-process consumers, fed by on_ha_set_event() and
+     * on_ha_scope_event().  The mode is set before the orchs are constructed,
+     * because that is when the consumer type is chosen.
+     */
+    class DashHaOrchZmqTest : public DashHaOrchTest
+    {
+    protected:
+        std::unique_ptr<notifications_orch_test::ScopedZmqMode> m_zmq;
+
+        void SetUp() override
+        {
+            m_zmq.reset(new notifications_orch_test::ScopedZmqMode());
+            DashHaOrchTest::SetUp();
+        }
+
+        void TearDown() override
+        {
+            DashHaOrchTest::TearDown();
+            m_zmq.reset();
+        }
+
+        void HaSetEventZmq(sai_object_id_t ha_set_id, sai_ha_set_event_t event_type)
+        {
+            auto *consumer = notifications_orch_test::getNotifierConsumer(m_dashHaOrch, "HA_SET_NOTIFICATIONS");
+            ASSERT_NE(consumer, nullptr);
+            ASSERT_TRUE(consumer->isInProcessDelivery());
+
+            sai_ha_set_event_data_t event;
+            memset(&event, 0, sizeof(event));
+            event.ha_set_id = ha_set_id;
+            event.event_type = event_type;
+
+            on_ha_set_event(1, &event);
+
+            ASSERT_TRUE(consumer->hasData());
+            ASSERT_TRUE(notifications_orch_test::runNotifier(m_dashHaOrch, "HA_SET_NOTIFICATIONS"));
+            ASSERT_FALSE(consumer->hasData());
+        }
+
+        void HaScopeEventZmq(sai_ha_scope_event_t event_type,
+                             sai_dash_ha_role_t ha_role,
+                             sai_dash_ha_state_t ha_state)
+        {
+            auto *consumer = notifications_orch_test::getNotifierConsumer(m_dashHaOrch, "HA_SCOPE_NOTIFICATIONS");
+            ASSERT_NE(consumer, nullptr);
+            ASSERT_TRUE(consumer->isInProcessDelivery());
+
+            sai_ha_scope_event_data_t event;
+            memset(&event, 0, sizeof(event));
+            event.ha_scope_id = m_dashHaOrch->getHaScopeEntries().begin()->second.ha_scope_id;
+            event.event_type = event_type;
+            event.ha_role = ha_role;
+            event.ha_state = ha_state;
+            event.flow_version = sai_uint32_t(0);
+
+            on_ha_scope_event(1, &event);
+
+            ASSERT_TRUE(consumer->hasData());
+            ASSERT_TRUE(notifications_orch_test::runNotifier(m_dashHaOrch, "HA_SCOPE_NOTIFICATIONS"));
+            ASSERT_FALSE(consumer->hasData());
+        }
+    };
+
+    TEST_F(DashHaOrchZmqTest, HaSetEventDeliveredInProcess)
+    {
+        sai_object_id_t ha_set_oid = 0x7000000000000001;
+        EXPECT_CALL(*mock_sai_dash_ha_api, create_ha_set)
+            .Times(1)
+            .WillOnce(DoAll(SetArgPointee<0>(ha_set_oid), Return(SAI_STATUS_SUCCESS)));
+        CreateHaSet();
+
+        auto ha_set_entry = m_dashHaOrch->getHaSetEntries().find("HA_SET_1");
+        ASSERT_NE(ha_set_entry, m_dashHaOrch->getHaSetEntries().end());
+        ASSERT_EQ(ha_set_entry->second.ha_set_id, ha_set_oid);
+
+        Table haSetState(m_dpu_state_db.get(), STATE_DASH_HA_SET_STATE_TABLE_NAME);
+        string up, down;
+
+        HaSetEventZmq(ha_set_oid, SAI_HA_SET_EVENT_DP_CHANNEL_UP);
+        ASSERT_TRUE(haSetState.hget("HA_SET_1", "dp_channel_is_alive", up));
+        EXPECT_FALSE(up.empty());
+
+        HaSetEventZmq(ha_set_oid, SAI_HA_SET_EVENT_DP_CHANNEL_DOWN);
+        ASSERT_TRUE(haSetState.hget("HA_SET_1", "dp_channel_is_alive", down));
+        EXPECT_FALSE(down.empty());
+        EXPECT_NE(up, down);
+
+        EXPECT_CALL(*mock_sai_dash_ha_api, remove_ha_set)
+            .Times(1)
+            .WillOnce(Return(SAI_STATUS_SUCCESS));
+        RemoveHaSet();
+    }
+
+    TEST_F(DashHaOrchZmqTest, HaScopeEventDeliveredInProcess)
+    {
+        CreateHaSet();
+        CreateHaScope();
+
+        auto scope = [this]() -> const auto & { return m_dashHaOrch->getHaScopeEntries().find("HA_SET_1")->second; };
+
+        EXPECT_EQ(to_sai(scope().metadata.ha_role()), SAI_DASH_HA_ROLE_DEAD);
+        EXPECT_TRUE(scope().metadata.disabled());
+
+        SetHaScopeHaRole();
+        HaScopeEventZmq(SAI_HA_SCOPE_EVENT_STATE_CHANGED, SAI_DASH_HA_ROLE_ACTIVE, SAI_DASH_HA_STATE_ACTIVE);
+        EXPECT_EQ(to_sai(scope().metadata.ha_role()), SAI_DASH_HA_ROLE_ACTIVE);
+        EXPECT_FALSE(scope().metadata.disabled());
+
+        SetHaScopeHaRole("standby");
+        HaScopeEventZmq(SAI_HA_SCOPE_EVENT_STATE_CHANGED, SAI_DASH_HA_ROLE_STANDBY, SAI_DASH_HA_STATE_STANDBY);
+        EXPECT_EQ(to_sai(scope().metadata.ha_role()), SAI_DASH_HA_ROLE_STANDBY);
+
+        SetHaScopeHaRole("standalone");
+        HaScopeEventZmq(SAI_HA_SCOPE_EVENT_STATE_CHANGED, SAI_DASH_HA_ROLE_STANDALONE, SAI_DASH_HA_STATE_STANDALONE);
+        EXPECT_EQ(to_sai(scope().metadata.ha_role()), SAI_DASH_HA_ROLE_STANDALONE);
+
+        RemoveHaScope();
+        RemoveHaSet();
     }
 }

@@ -8,6 +8,7 @@
 #include "mock_orchagent_main.h"
 #include "mock_table.h"
 #include "notifier.h"
+#include "notifications_orch_test_helper.h"
 
 extern string gMySwitchType;
 
@@ -541,6 +542,129 @@ namespace twamporch_test
         ASSERT_EQ(current_create_count + 1, create_twamp_session_count);
         ASSERT_EQ(current_remove_count + 1, remove_twamp_session_count);
         ASSERT_EQ(current_set_count + 1, set_twamp_session_count);
+    }
+
+    /*
+     * ZMQ mode: the twamp_session_event notification reaches TwampOrch through
+     * its in-process consumer, fed by on_twamp_session_event(), and the session
+     * statistics are updated.  TwampOrch is constructed while the mode is set,
+     * because that is when its consumer type is chosen.
+     */
+    TEST_F(TwampOrchTest, TwampOrchTestSessionEventDeliveredInProcess)
+    {
+        notifications_orch_test::ScopedZmqMode zmqMode;
+
+        string twampSessionName = "TEST_SENDER_ZMQ";
+
+        MockTwampOrch twampOrch;
+
+        auto *consumer = notifications_orch_test::getNotifierConsumer(&twampOrch.get(), "TWAMP_NOTIFICATIONS");
+        ASSERT_NE(consumer, nullptr);
+        ASSERT_TRUE(consumer->isInProcessDelivery());
+
+        // Create and start a TWAMP Light session
+        {
+            std::deque<KeyOpFieldsValuesTuple> tableKofvt;
+            tableKofvt.push_back(
+                {
+                    twampSessionName,
+                    SET_COMMAND,
+                    {
+                        {"mode",                "LIGHT"   },
+                        {"role",                "SENDER"  },
+                        {"src_ip",              "1.1.1.1" },
+                        {"src_udp_port",        "862"     },
+                        {"dst_ip",              "2.2.2.2" },
+                        {"dst_udp_port",        "863"     },
+                        {"packet_count",        "1000"    },
+                        {"tx_interval",         "10"      },
+                        {"timeout",             "10"      },
+                        {"statistics_interval", "20000"   },
+                        {"vrf_name",            "default" },
+                        {"dscp",                "0"       },
+                        {"ttl",                 "10"      },
+                        {"timestamp_format",    "ntp"     },
+                        {"padding_size",        "100"     },
+                        {"hw_lookup",           "true"    }
+                    }
+                }
+            );
+            twampOrch.doTwampTableTask(tableKofvt);
+
+            tableKofvt.clear();
+            tableKofvt.push_back({ twampSessionName, SET_COMMAND, { {"admin_state", "enabled"} } });
+            twampOrch.doTwampTableTask(tableKofvt);
+
+            string session_status;
+            ASSERT_TRUE(twampOrch.get().getSessionStatus(twampSessionName, session_status));
+            ASSERT_EQ(session_status, "active");
+        }
+
+        // Deliver a session event through the SAI callback path
+        {
+            sai_twamp_session_event_notification_data_t twamp_session_data;
+            sai_twamp_session_stat_t counters_ids[SAI_TWAMP_SESSION_STAT_DURATION_TS];
+            uint64_t counters[SAI_TWAMP_SESSION_STAT_DURATION_TS];
+            twamp_session_data.session_state = SAI_TWAMP_SESSION_STATE_INACTIVE;
+            twamp_session_data.twamp_session_id = (sai_object_id_t)0x1;
+            twamp_session_data.session_stats.index = 1;
+            twamp_session_data.session_stats.number_of_counters = 11;
+
+            counters_ids[0] = SAI_TWAMP_SESSION_STAT_RX_PACKETS;
+            counters_ids[1] = SAI_TWAMP_SESSION_STAT_RX_BYTE;
+            counters_ids[2] = SAI_TWAMP_SESSION_STAT_TX_PACKETS;
+            counters_ids[3] = SAI_TWAMP_SESSION_STAT_TX_BYTE;
+            counters_ids[4] = SAI_TWAMP_SESSION_STAT_DROP_PACKETS;
+            counters_ids[5] = SAI_TWAMP_SESSION_STAT_MAX_LATENCY;
+            counters_ids[6] = SAI_TWAMP_SESSION_STAT_MIN_LATENCY;
+            counters_ids[7] = SAI_TWAMP_SESSION_STAT_AVG_LATENCY;
+            counters_ids[8] = SAI_TWAMP_SESSION_STAT_MAX_JITTER;
+            counters_ids[9] = SAI_TWAMP_SESSION_STAT_MIN_JITTER;
+            counters_ids[10] = SAI_TWAMP_SESSION_STAT_AVG_JITTER;
+            counters[0] = 1000;
+            counters[1] = 100000;
+            counters[2] = 1000;
+            counters[3] = 100000;
+            counters[4] = 0;
+            counters[5] = 1987;
+            counters[6] = 1983;
+            counters[7] = 1984;
+            counters[8] = 2097;
+            counters[9] = 1896;
+            counters[10] = 1985;
+            twamp_session_data.session_stats.counters_ids = counters_ids;
+            twamp_session_data.session_stats.counters = counters;
+
+            on_twamp_session_event(1, &twamp_session_data);
+
+            ASSERT_TRUE(consumer->hasData());
+            ASSERT_TRUE(notifications_orch_test::runNotifier(&twampOrch.get(), "TWAMP_NOTIFICATIONS"));
+            ASSERT_FALSE(consumer->hasData());
+
+            TwampStatsTable twampStatistics = Portal::TwampOrchInternal::getTwampSessionStatistics(twampOrch.get());
+            ASSERT_TRUE(twampStatistics.find(twampSessionName) != twampStatistics.end());
+            ASSERT_EQ(twampStatistics[twampSessionName].rx_packets, 1000);
+            ASSERT_EQ(twampStatistics[twampSessionName].rx_bytes, 100000);
+            ASSERT_EQ(twampStatistics[twampSessionName].tx_packets, 1000);
+            ASSERT_EQ(twampStatistics[twampSessionName].tx_bytes, 100000);
+            ASSERT_EQ(twampStatistics[twampSessionName].drop_packets, 0);
+            ASSERT_EQ(twampStatistics[twampSessionName].max_latency, 1987);
+            ASSERT_EQ(twampStatistics[twampSessionName].min_latency, 1983);
+            ASSERT_EQ(twampStatistics[twampSessionName].avg_latency, 1984);
+            ASSERT_EQ(twampStatistics[twampSessionName].max_jitter, 2097);
+            ASSERT_EQ(twampStatistics[twampSessionName].min_jitter, 1896);
+            ASSERT_EQ(twampStatistics[twampSessionName].avg_jitter, 1985);
+        }
+
+        // Delete the session
+        {
+            std::deque<KeyOpFieldsValuesTuple> tableKofvt;
+            tableKofvt.push_back({ twampSessionName, DEL_COMMAND, { {} } });
+            twampOrch.doTwampTableTask(tableKofvt);
+
+            string session_status;
+            ASSERT_FALSE(twampOrch.get().getSessionStatus(twampSessionName, session_status));
+        }
     }
 
     TEST_F(TwampOrchTest, TwampOrchTestCreateDeleteSenderPacketCountMulti)
