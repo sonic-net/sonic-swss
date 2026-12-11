@@ -135,7 +135,7 @@ int main(int argc, char **argv)
         shared_ptr<vector<KeyOpFieldsValuesTuple>> zero_profiles_ptr = nullptr;
 
         DBConnector cfgDb("CONFIG_DB", 0, false, "", !dynamicMode && !pg_lookup_file.empty());
-        DBConnector stateDb("STATE_DB", 0, false, "", true);
+        DBConnector stateDb("STATE_DB", 0, false, "", dynamicMode);
         DBConnector applDb("APPL_DB", 0, false, "", true);
 
         if (dynamicMode)
