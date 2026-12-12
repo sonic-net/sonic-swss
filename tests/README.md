@@ -30,104 +30,101 @@ If your change only verifies SWSS→SAI programming (config in, SAI objects/attr
 ## Contents
 - [Prefer C++ mock tests over new VS tests](#prefer-c-mock-tests-over-new-vs-tests)
 - [Setting up your test environment](#setting-up-your-test-environment)
+  - [Prerequisites](#prerequisites)
+  - [Set up the host](#set-up-the-host)
+  - [Test your own `docker-sonic-vs` image](#test-your-own-docker-sonic-vs-image)
 - [Running the tests](#running-the-tests)
 - [Setting up a persistent testbed](#setting-up-a-persistent-testbed)
 - [Other useful test parameters](#other-useful-test-parameters)
 - [Known Issues/FAQs](#known-issues)
 
 ## Setting up your test environment
-### System Requirements
 
-  To set up your test environment, you will need:
+> [!IMPORTANT]
+> **These instructions support Ubuntu 22.04 (amd64) only.** This matches the
+> host that CI uses for the VS tests. The prebuilt SONiC packages that are
+> installed (for example `libswsscommon` and `libyang3`) are built for
+> Ubuntu 22.04 / Debian Bookworm libraries. On any other distribution or
+> release they can fail to install or behave differently, and the setup script
+> refuses to run there unless you pass `--skip-os-check`. If you use a
+> different OS, run the tests on an Ubuntu 22.04 VM instead.
 
-  - A machine running **Ubuntu 22.04**
-  - **Python 3**
+### Prerequisites
 
-  You can check these dependencies with the following commands:
+- **Ubuntu 22.04 (amd64)** with `sudo` rights.
+- **Docker CE.** Install it by following the
+  [official instructions](https://docs.docker.com/engine/install/ubuntu/),
+  then the [post-install steps](https://docs.docker.com/engine/install/linux-postinstall/).
+- **Internet access** to GitHub, Azure DevOps (`dev.azure.com/mssonic`) and PyPI.
 
-  ```bash
-  cat /etc/os-release | grep ".*22.04*"
-  uname -r | grep generic
-  python3 --version
-  ```
-### Team Kernel Module
+### Set up the host
 
-  **Note:**  
-  Check if the `team` kernel module is already installed by running:
-
-  ```bash
-  lsmod | grep team
-  ```
-
-  If the output is non-empty, you're good to proceed to the next step.  
-  If the output is empty, run the following script to install the necessary modules:
+From the root of your `sonic-swss` checkout, run:
 
 ```bash
-sudo .azure-pipelines/build_and_install_module.sh
+tests/setup_vs_test_host.sh --download-vs-image
 ```
 
-Once the script completes successfully, verify again:
+The script shows what it is going to install and asks for confirmation. It:
+
+1. Checks that the host is Ubuntu 22.04 (amd64) and that Docker is running.
+2. Loads the `team`, `vrf` and `macsec` kernel modules, building them with
+   [`build_and_install_module.sh`](../.azure-pipelines/build_and_install_module.sh)
+   if the running kernel does not provide them.
+3. Clones `sonic-swss-common` into `/tmp/sw-common` and runs its
+   [`buildenv_setup`](https://github.com/sonic-net/sonic-swss-common/tree/master/ci)
+   tool with the package lists in [`build-env/`](../build-env). This is the
+   same tool and configuration that CI uses, so the host gets the same apt and
+   pip packages and the same SONiC build artifacts (`libyang3`, `libswsscommon`,
+   `python3-swsscommon`, protobuf and `libdashapi`).
+4. Verifies the installed packages and the Python modules that the tests use.
+5. With `--download-vs-image`, downloads the latest `docker-sonic-vs.gz` for
+   the branch and loads it into Docker.
+
+During step 3, `dpkg` may print `dependency problems` errors; they are
+expected. The tool installs the downloaded `.deb` files with `dpkg -i` and
+then runs `apt-get install -f` to pull in their dependencies, just like CI.
+
+Re-running the script is safe; use it again to update the host to the latest
+CI artifacts. Useful options (see `tests/setup_vs_test_host.sh --help` for all):
+
+| Option | Purpose |
+|--------|---------|
+| `--dry-run` | Show what would be installed without changing anything |
+| `--yes` | Do not prompt (for non-interactive use) |
+| `--download-vs-image` | Download and load the latest `docker-sonic-vs` image for the branch |
+| `--vs-image FILE` | Load a `docker-sonic-vs.gz` you built or downloaded yourself |
+| `--vs-tag NAME:TAG` | Also tag the loaded image, then run pytest with `--imgname=NAME:TAG` |
+| `--branch BRANCH` | Use the artifacts and image of another branch (default: `master`) |
+
+To set up the host manually instead, run the `buildenv_setup` command that
+CI uses; see [`build-env/README.md`](../build-env/README.md) and
+[`test-docker-sonic-vs-template.yml`](../.azure-pipelines/test-docker-sonic-vs-template.yml).
+
+### Test your own `docker-sonic-vs` image
+
+To test SWSS or `sonic-buildimage` changes, build `target/docker-sonic-vs.gz`
+from `sonic-buildimage` (or download it from your PR's build artifacts), then
+load it under a name you can recognize:
 
 ```bash
-lsmod | grep team
+tests/setup_vs_test_host.sh --vs-image /path/to/docker-sonic-vs.gz --vs-tag docker-sonic-vs:my-change
+cd tests
+sudo pytest -v test_copp.py --imgname=docker-sonic-vs:my-change
 ```
 
-### Install Docker CE
-
-  Install [Docker CE](https://docs.docker.com/engine/install/ubuntu/) from the official documentation.
-
-  **Important:** Follow the [post-install instructions](https://docs.docker.com/engine/install/linux-postinstall/) to avoid needing `sudo` for Docker commands.
-  
-
-### Install External Dependencies
-
-  Install packages required for running the VS tests:
-
-```bash
-sudo apt-get install -y net-tools bridge-utils vlan libzmq3-dev libzmq5 \
-  libboost-serialization1.74.0 libboost1.74-dev libboost-dev \
-  libhiredis0.14 libyang-dev
-
-sudo apt install -y python3-pip net-tools bridge-utils ethtool vlan \
-  libnl-nf-3-200 libnl-cli-3-200
-
-sudo pip3 install docker pytest flaky redis distro dataclasses fstring \
-  exabgp docker lcov_cobertura
-```
-
-### Install DASH Dependencies (Ubuntu 22.04)
-
-[Download latest artifacts](https://dev.azure.com/mssonic/build/_build?definitionId=1055&_a=summary&repositoryFilter=158&branchFilter=11237%2C11237%2C11237%2C11237%2C11237)
-
-```bash
-sudo dpkg -i libdashapi.deb libprotobuf32.deb
-```
-
-### Install swsscommon
-
-[Download latest artifacts](https://sonic-build.azurewebsites.net/api/sonic/artifacts?branchName=master&definitionId=9&artifactName=sonic-swss-common.amd64.ubuntu22_04)
-
-```bash
-sudo dpkg -i libswsscommon.deb
-sudo dpkg -i python_swsscommon.deb
-```
-
-### Download the latest `docker-sonic-vs.gz` file from Azure build artifacts.
-
-```bash
-wget -O docker-sonic-vs.gz "https://sonic-build.azurewebsites.net/api/sonic/artifacts?branchName=master&platform=vs&target=target/docker-sonic-vs.gz"
-```
-  Load the image into Docker:
-
-```bash
-docker load < docker-sonic-vs.gz
-```
+Images built by `sonic-buildimage` load as `docker-sonic-vs:latest`, which
+replaces any image that already has that name, so tag images you want to keep.
 
 ## Running the tests
 ```
 cd sonic-swss/tests
 sudo pytest
 ```
+
+The tests run as root, so they use the Python packages that the setup script
+installs for root. By default they use the `docker-sonic-vs:latest` image; use
+`--imgname` to select another one.
 
 ## Setting up a persistent testbed
 For those developing new features for SWSS or the DVS framework, you might find it helpful to setup a persistent DVS container that you can inspect and make modifications to (e.g. using `dpkg -i` to install a new version of SWSS to test a new feature).
@@ -221,6 +218,33 @@ For those developing new features for SWSS or the DVS framework, you might find 
     ```
 
 ## Known Issues
+- Installing `libyang3` fails with `libyang3 : Depends: libc6 (>= 2.38) but 2.35-... is installed`.
+
+    SONiC publishes a Debian Bookworm and a Debian Trixie build of `libyang3`
+    with the **same file name** (`libyang3_<version>_amd64.deb`). The Trixie
+    build needs a newer glibc than Ubuntu 22.04 provides. Use
+    `tests/setup_vs_test_host.sh`, which installs the Bookworm build like CI
+    does, or take the package from the `target/debs/bookworm/` directory of the
+    `common-lib` artifact. Do not upgrade glibc.
+
+- The DVS container exits right after it starts, the tests fail with
+  `409 Client Error ... container ... is not running`, and `docker logs` of the
+  container shows:
+
+    ```
+    Error: Format string '/usr/lib/frr/bgpd -P 0 %(ENV_BGPD_GRACEFUL_RESTART_ARG)s ...' for 'program:bgpd.command' contains names ('ENV_BGPD_GRACEFUL_RESTART_ARG') which cannot be expanded.
+    ```
+
+    `docker-sonic-vs` images built before
+    [sonic-buildimage#30913](https://github.com/sonic-net/sonic-buildimage/pull/30913)
+    do not define `BGPD_GRACEFUL_RESTART_ARG`. Images loaded with
+    `tests/setup_vs_test_host.sh` are fixed automatically. For an image loaded
+    in another way, add the variable to it:
+
+    ```
+    printf 'FROM docker-sonic-vs:latest\nENV BGPD_GRACEFUL_RESTART_ARG=""\n' | docker build -t docker-sonic-vs:latest -
+    ```
+
 - The test run might abort before any cases are run:
     ```
     daall@baker:~/sonic-swss/tests$ sudo pytest test_acl.py 
