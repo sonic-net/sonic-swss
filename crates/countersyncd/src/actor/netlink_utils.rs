@@ -50,7 +50,7 @@ pub(crate) struct RcvbufOutcome {
     pub granted: usize,
 }
 
-fn set_int_sockopt(fd: RawFd, option: libc::c_int, value: libc::c_int) -> io::Result<()> {
+pub(super) fn set_int_sockopt(fd: RawFd, option: libc::c_int, value: libc::c_int) -> io::Result<()> {
     // SAFETY: `value` outlives the call and the length matches its type.
     let result = unsafe {
         libc::setsockopt(
@@ -68,7 +68,7 @@ fn set_int_sockopt(fd: RawFd, option: libc::c_int, value: libc::c_int) -> io::Re
     }
 }
 
-fn get_rcvbuf(fd: RawFd) -> io::Result<usize> {
+pub(super) fn get_int_sockopt(fd: RawFd, option: libc::c_int) -> io::Result<usize> {
     let mut value: libc::c_int = 0;
     let mut len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
     // SAFETY: `value` and `len` are valid for writes and `len` matches `value`.
@@ -76,7 +76,7 @@ fn get_rcvbuf(fd: RawFd) -> io::Result<usize> {
         libc::getsockopt(
             fd,
             libc::SOL_SOCKET,
-            libc::SO_RCVBUF,
+            option,
             (&mut value as *mut libc::c_int).cast(),
             &mut len,
         )
@@ -105,7 +105,7 @@ pub(crate) fn apply_socket_rcvbuf(fd: RawFd, bytes: usize) -> io::Result<RcvbufO
     };
     Ok(RcvbufOutcome {
         forced,
-        granted: get_rcvbuf(fd)?,
+        granted: get_int_sockopt(fd, libc::SO_RCVBUF)?,
     })
 }
 
@@ -372,7 +372,7 @@ mod tests {
         let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
         let requested = 1 << 20;
         let outcome = apply_socket_rcvbuf(socket.as_raw_fd(), requested).unwrap();
-        assert_eq!(outcome.granted, get_rcvbuf(socket.as_raw_fd()).unwrap());
+        assert_eq!(outcome.granted, get_int_sockopt(socket.as_raw_fd(), libc::SO_RCVBUF).unwrap());
         if outcome.forced {
             // SO_RCVBUFFORCE bypasses net.core.rmem_max; Linux doubles the value.
             assert!(outcome.granted >= requested * 2, "{outcome:?}");

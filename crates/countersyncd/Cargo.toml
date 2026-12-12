@@ -13,6 +13,11 @@ edition.workspace = true
 # enable it yet: the shared sonic-rust-deps module has no Arrow crates.
 default = ["local-storage"]
 benchmark = []
+# Optional remote sink. TLS uses the platform trust store or a configured CA.
+clickhouse = [
+    "reqwest/native-tls", "reqwest/stream", "dep:bytes", "dep:bytemuck", "dep:tokio-stream", "dep:base64",
+    "dep:hyper", "dep:hyper-util", "dep:hyper-tls", "dep:native-tls", "dep:tower-service",
+]
 local-storage = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:serde_json"]
 
 [dependencies]
@@ -34,6 +39,17 @@ libc = "0.2"
 # IPFIX/HFT wire decoding
 ahash = { workspace = true }
 byteorder = { workspace = true }
+bytes = { version = "1", optional = true }
+bytemuck = { version = "1", optional = true }
+tokio-stream = { workspace = true, optional = true }
+
+# The ClickHouse connection pool configures the TCP fd before handing it to TLS.
+base64 = { version = "0.22", optional = true }
+hyper = { version = "1", features = ["client", "http1"], optional = true }
+hyper-util = { version = "0.1", features = ["client-legacy", "http1", "tokio"], optional = true }
+hyper-tls = { version = "0.6", optional = true }
+native-tls = { version = "0.2", optional = true }
+tower-service = { version = "0.3", optional = true }
 
 # Logging and error handling
 log = { workspace = true }

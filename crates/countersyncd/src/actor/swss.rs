@@ -51,7 +51,14 @@ impl SwssActor {
     /// # Arguments
     /// * `template_recipient` - Channel sender for forwarding IPFIX templates to IPFIX actor
     pub fn new(template_recipient: Sender<IPFixTemplatesMessage>) -> Result<Self, String> {
-        let connect = DbConnector::new_unix(STATE_DB_ID, SOCK_PATH, 0)
+        Self::with_socket(template_recipient, SOCK_PATH)
+    }
+
+    pub(crate) fn with_socket(
+        template_recipient: Sender<IPFixTemplatesMessage>,
+        socket_path: &str,
+    ) -> Result<Self, String> {
+        let connect = DbConnector::new_unix(STATE_DB_ID, socket_path, 0)
             .map_err(|e| format!("Failed to create DB connection: {}", e))?;
         let session_table = SubscriberStateTable::new(
             connect,
