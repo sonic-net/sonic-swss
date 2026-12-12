@@ -357,6 +357,16 @@ namespace swss
         return removed;
     }
 
+    int64_t DBConnector::hdel(const std::string &key, const std::vector<std::string> &fields)
+    {
+        int64_t removed = 0;
+        for (const auto &field : fields)
+        {
+            removed += hdel(key, field);
+        }
+        return removed;
+    }
+
     void DBConnector::hset(const std::string &key, const std::string &field, const std::string &value)
     {
         FieldValueTuple fvp(field, value);
