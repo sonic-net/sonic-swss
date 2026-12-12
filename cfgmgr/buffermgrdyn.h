@@ -111,6 +111,7 @@ typedef struct {
     bool cable_length_refresh_pending = false;
     std::string mtu;
     std::string gearbox_model;
+    std::string oper_status = "down";
 
     bool auto_neg;
     std::string effective_speed;
