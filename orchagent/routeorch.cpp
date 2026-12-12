@@ -2653,6 +2653,22 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
             m_tunnelHostRouteRecreates.insert(make_pair(vrf_id, ipPrefix));
         }
 
+        if (vrf_id == gVirtualRouterId && ipPrefix.isFullMask())
+        {
+            MuxOrch* mux_orch = gDirectory.get<MuxOrch*>();
+            if (mux_orch)
+            {
+                if (it_route == m_syncdRoutes.at(vrf_id).end())
+                {
+                    mux_orch->updateMuxTunnelRoute(ipPrefix, true);
+                }
+                else
+                {
+                    m_muxTunnelRouteRecreates.insert(ipPrefix);
+                }
+            }
+        }
+
         if (blackhole)
         {
             route_attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
@@ -2758,6 +2774,10 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
     const sai_object_id_t& vrf_id = ctx.vrf_id;
     const IpPrefix& ipPrefix = ctx.ip_prefix;
     m_tunnelHostRouteRecreates.erase(make_pair(vrf_id, ipPrefix));
+    if (vrf_id == gVirtualRouterId)
+    {
+        m_muxTunnelRouteRecreates.erase(ipPrefix);
+    }
     bool isFineGrained = false;
     bool blackhole = false;
 
@@ -2859,10 +2879,16 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
         if (it_route == routeTableIter->second.end())
         {
             /* First time route addition pointing to FG nhg */
-            if (*it_status++ != SAI_STATUS_SUCCESS)
+            sai_status_t status = *it_status++;
+            if (status != SAI_STATUS_SUCCESS)
             {
                 SWSS_LOG_ERROR("Failed to create route %s with next hop(s) %s",
                         ipPrefix.to_string().c_str(), nextHops.to_string().c_str());
+                if (status != SAI_STATUS_ITEM_ALREADY_EXISTS &&
+                    vrf_id == gVirtualRouterId && ipPrefix.isFullMask() && mux_orch)
+                {
+                    mux_orch->updateMuxTunnelRoute(ipPrefix, false);
+                }
                 /* Clean up the newly created next hop group entry */
                 m_fgNhgOrch->removeFgNhg(vrf_id, ipPrefix);
                 return false;
@@ -2961,6 +2987,11 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
         {
             SWSS_LOG_ERROR("Failed to create route %s with next hop(s) %s",
                     ipPrefix.to_string().c_str(), nextHops.to_string().c_str());
+
+            if (vrf_id == gVirtualRouterId && ipPrefix.isFullMask() && mux_orch)
+            {
+                mux_orch->updateMuxTunnelRoute(ipPrefix, false);
+            }
 
             /* Check that the next hop group is not owned by NhgOrch. */
             if (ctx.nhg_index.empty() && ctx.prot_nhg_key.empty() && nextHops.getSize() > 1)
@@ -3501,6 +3532,15 @@ bool RouteOrch::removeRoutePost(const RouteBulkContext& ctx)
         {
             /* Neighbors that stepped aside for a host route over a tunnel come back */
             m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+        }
+
+        if (vrf_id == gVirtualRouterId && ipPrefix.isFullMask() && !m_muxTunnelRouteRecreates.count(ipPrefix))
+        {
+            MuxOrch* mux_orch = gDirectory.get<MuxOrch*>();
+            if (mux_orch)
+            {
+                mux_orch->updateMuxTunnelRoute(ipPrefix, false);
+            }
         }
 
         /* Notify about the route next hop removal */

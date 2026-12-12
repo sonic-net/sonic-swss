@@ -2121,6 +2121,106 @@ class TestMuxTunnel(TestMuxTunnelBase):
 
         self.create_and_test_soc(appdb, asicdb, dvs, dvs_route)
 
+    def test_route_orch_host_route_coexists_with_mux_neighbor(
+            self, dvs, dvs_route, setup, setup_vlan, setup_mux_cable,
+            setup_tunnel, setup_peer_switch, neighbor_cleanup, testlog
+    ):
+        """
+        Verify a RouteOrch-owned /32 host route coexists with a mux neighbor on
+        the same IP across Standby <-> Active transitions and subsequent route
+        next-hop SET updates without triggering SAI_STATUS_NOT_EXECUTED, and
+        that withdrawing the RouteOrch route on Standby restores the mux tunnel
+        route.
+        """
+        appdb = swsscommon.DBConnector(swsscommon.APPL_DB, dvs.redis_sock, 0)
+        asicdb = dvs.get_asic_db()
+
+        vip_ip = "192.168.0.210"
+        vip_prefix = vip_ip + self.IPV4_MASK
+        vip_mac = "00:00:00:00:00:21"
+        nh1_mac = "00:00:00:00:00:01"
+        nh2_mac = "00:00:00:00:00:03"
+        marker = "MUX_VIP_ROUTE_COEXISTENCE_MARKER"
+
+        try:
+            dvs.runcmd(['sh', '-c', f'logger {marker}'])
+
+            self.set_mux_state(appdb, "Ethernet0", "active")
+            self.set_mux_state(appdb, "Ethernet8", "active")
+            self.set_mux_state(appdb, "Ethernet4", "standby")
+
+            self.add_fdb(dvs, "Ethernet0", "00-00-00-00-00-01")
+            self.add_fdb(dvs, "Ethernet4", "00-00-00-00-00-21")
+            self.add_fdb(dvs, "Ethernet8", "00-00-00-00-00-03")
+
+            self.add_neighbor(dvs, self.SERV1_IPV4, nh1_mac)
+            self.add_neighbor(dvs, self.SERV3_IPV4, nh2_mac)
+            self.check_neigh_in_asic_db(asicdb, self.SERV1_IPV4)
+            self.check_neigh_in_asic_db(asicdb, self.SERV3_IPV4)
+
+            # Seed a standby mux neighbor so MuxTunnel0 encap next-hop exists.
+            self.add_neighbor(dvs, self.SERV2_IPV4, vip_mac)
+            dvs_route.check_asicdb_route_entries([self.SERV2_IPV4 + self.IPV4_MASK])
+            self.check_tnl_nexthop_in_asic_db(asicdb)
+
+            # 1. Program a RouteOrch /32 VIP route pointing to SERV1_IPV4.
+            self.add_route(dvs, vip_prefix, [self.SERV1_IPV4])
+            rt_keys = dvs_route.check_asicdb_route_entries([vip_prefix])
+            assert self.check_route_nexthop(dvs_route, asicdb, vip_prefix, self.SERV1_IPV4)
+
+            # 2. Learn ARP for the same VIP IP on standby Ethernet4; RouteOrch route must remain intact.
+            self.add_neighbor(dvs, vip_ip, vip_mac)
+            time.sleep(1)
+            assert self.check_route_nexthop(dvs_route, asicdb, vip_prefix, self.SERV1_IPV4)
+
+            # 3. Transition Ethernet4 Standby -> Active: MuxOrch must NOT delete RouteOrch's /32 SAI route.
+            self.set_mux_state(appdb, "Ethernet4", "active")
+            self.check_neigh_in_asic_db(asicdb, vip_ip)
+            dvs_route.check_asicdb_route_entries([vip_prefix])
+            assert self.check_route_nexthop(dvs_route, asicdb, vip_prefix, self.SERV1_IPV4)
+
+            # 4. Update RouteOrch /32 route next-hop (SET in ASIC_DB): must succeed without SAI errors.
+            self.add_route(dvs, vip_prefix, [self.SERV3_IPV4])
+            status, _ = wait_for_result(
+                lambda: (self.check_route_nexthop(dvs_route, asicdb, vip_prefix, self.SERV3_IPV4), None),
+                PollingConfig(polling_interval=0.05, timeout=5.0, strict=False)
+            )
+            assert status, f"Route {vip_prefix} did not update to next-hop {self.SERV3_IPV4}"
+
+            # 5. Transition Ethernet4 Active -> Standby, then withdraw RouteOrch route:
+            #    MuxOrch must restore the standby tunnel route for vip_prefix.
+            self.set_mux_state(appdb, "Ethernet4", "standby")
+            self.check_neigh_in_asic_db(asicdb, vip_ip, expected=False)
+            assert self.check_route_nexthop(dvs_route, asicdb, vip_prefix, self.SERV3_IPV4)
+
+            self.del_route(dvs, vip_prefix)
+            rt_keys = dvs_route.check_asicdb_route_entries([vip_prefix])
+            self.check_nexthop_in_asic_db(asicdb, rt_keys[0], standby=True)
+
+            # 6. Transition Ethernet4 Standby -> Active: MuxOrch removes its restored tunnel route.
+            self.set_mux_state(appdb, "Ethernet4", "active")
+            dvs_route.check_asicdb_deleted_route_entries([vip_prefix])
+
+            _, err_cnt = dvs.runcmd([
+                'sh', '-c',
+                f"awk '/{marker}/,0' /var/log/syslog | grep -E 'Encountered failure in set operation|Failed to set route' | wc -l"
+            ])
+            assert int(err_cnt.strip()) == 0, (
+                f"Unexpected SAI route set failure in syslog (count={err_cnt.strip()})"
+            )
+        finally:
+            self.del_route(dvs, vip_prefix)
+            self.del_neighbor(dvs, vip_ip)
+            self.del_neighbor(dvs, self.SERV1_IPV4)
+            self.del_neighbor(dvs, self.SERV2_IPV4)
+            self.del_neighbor(dvs, self.SERV3_IPV4)
+            self.del_fdb(dvs, "00-00-00-00-00-01")
+            self.del_fdb(dvs, "00-00-00-00-00-21")
+            self.del_fdb(dvs, "00-00-00-00-00-03")
+            self.set_mux_state(appdb, "Ethernet0", "active")
+            self.set_mux_state(appdb, "Ethernet4", "active")
+            self.set_mux_state(appdb, "Ethernet8", "active")
+
     def test_warm_boot_mux_state(
             self, dvs, dvs_route, setup_vlan, setup_mux_cable, setup_tunnel,
             setup_peer_switch, neighbor_cleanup, testlog
