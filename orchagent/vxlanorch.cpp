@@ -150,8 +150,9 @@ create_tunnel_map(MAP_T map_t)
         /* A switch may lack some map types (e.g. VLAN maps on an L3 VNI only
          * device). The tunnel is created with the maps that exist, and an
          * entry for a missing map is refused in create_tunnel_map_entry(). */
-        SWSS_LOG_WARN("Tunnel map type %s is not supported",
-                      sai_serialize_enum(attr.value.s32, &sai_metadata_enum_sai_tunnel_map_type_t).c_str());
+        SWSS_LOG_WARN("Tunnel map type %s is not supported, SAI status: %s (%d)",
+                      sai_serialize_enum(attr.value.s32, &sai_metadata_enum_sai_tunnel_map_type_t).c_str(),
+                      sai_serialize_status(status).c_str(), status);
         return SAI_NULL_OBJECT_ID;
     }
     if (status != SAI_STATUS_SUCCESS)
@@ -159,7 +160,9 @@ create_tunnel_map(MAP_T map_t)
         task_process_status handle_status = handleSaiCreateStatus(SAI_API_TUNNEL, status);
         if (handle_status != task_success)
         {
-            SWSS_LOG_ERROR("Can't create tunnel map object");
+            SWSS_LOG_ERROR("Can't create tunnel map of type %s, SAI status: %s (%d)",
+                           sai_serialize_enum(attr.value.s32, &sai_metadata_enum_sai_tunnel_map_type_t).c_str(),
+                           sai_serialize_status(status).c_str(), status);
             return SAI_NULL_OBJECT_ID;
         }
     }
@@ -181,7 +184,8 @@ remove_tunnel_map(sai_object_id_t tunnel_map_id)
         task_process_status handle_status = handleSaiRemoveStatus(SAI_API_TUNNEL, status);
         if (handle_status != task_success)
         {
-            SWSS_LOG_ERROR("Can't remove a tunnel map object");
+            SWSS_LOG_ERROR("Can't remove tunnel map 0x%" PRIx64 ", SAI status: %s (%d)",
+                           tunnel_map_id, sai_serialize_status(status).c_str(), status);
             return false;
         }
     }
@@ -243,7 +247,11 @@ static sai_object_id_t create_tunnel_map_entry(
         task_process_status handle_status = handleSaiCreateStatus(SAI_API_TUNNEL, status);
         if (handle_status != task_success)
         {
-            SWSS_LOG_ERROR("Can't create a tunnel map entry object");
+            SWSS_LOG_ERROR("Can't create tunnel map entry of type %s, map_id 0x%" PRIx64
+                           ", vni %u, vlan %hu, object_id 0x%" PRIx64 ", encap %s, SAI status: %s (%d)",
+                           sai_serialize_enum(tunnel_map_type(map_t), &sai_metadata_enum_sai_tunnel_map_type_t).c_str(),
+                           tunnel_map_id, vni, vlan_id, obj_id, encap ? "true" : "false",
+                           sai_serialize_status(status).c_str(), status);
             return SAI_NULL_OBJECT_ID;
         }
     }
@@ -265,7 +273,8 @@ void remove_tunnel_map_entry(sai_object_id_t obj_id)
         task_process_status handle_status = handleSaiRemoveStatus(SAI_API_TUNNEL, status);
         if (handle_status != task_success)
         {
-            SWSS_LOG_ERROR("Can't delete a tunnel map entry object");
+            SWSS_LOG_ERROR("Can't delete tunnel map entry 0x%" PRIx64 ", SAI status: %s (%d)",
+                           obj_id, sai_serialize_status(status).c_str(), status);
         }
     }
 }
@@ -315,6 +324,7 @@ static sai_status_t create_nexthop_tunnel(
 // Create Tunnel
 static sai_object_id_t
 create_tunnel(
+    const std::string& tunnel_name,
     struct tunnel_ids_t* ids,
     sai_ip_address_t *src_ip,
     sai_ip_address_t *dst_ip,
@@ -369,7 +379,7 @@ create_tunnel(
      * map types or every map create failed. Some SAIs reject such a tunnel. */
     if (num_map == 0 && num_emap == 0)
     {
-        SWSS_LOG_WARN("No tunnel maps to attach; not creating the tunnel");
+        SWSS_LOG_WARN("No tunnel maps to attach to tunnel '%s'", tunnel_name.c_str());
         return SAI_NULL_OBJECT_ID;
     }
 
@@ -439,7 +449,13 @@ create_tunnel(
         task_process_status handle_status = handleSaiCreateStatus(SAI_API_TUNNEL, status);
         if (handle_status != task_success)
         {
-            SWSS_LOG_ERROR("Can't create a tunnel object");
+            SWSS_LOG_ERROR("Can't create tunnel '%s', underlay_rif 0x%" PRIx64
+                           ", peer_mode %s, src_ip %s, dst_ip %s, decap_maps %hhu, encap_maps %hhu"
+                           ", encap_ttl %hhu, SAI status: %s (%d)",
+                           tunnel_name.c_str(), underlay_rif, p2p && dst_ip ? "P2P" : "P2MP",
+                           src_ip ? sai_serialize_ip_address(*src_ip).c_str() : "none",
+                           p2p && dst_ip ? sai_serialize_ip_address(*dst_ip).c_str() : "none",
+                           num_map, num_emap, encap_ttl, sai_serialize_status(status).c_str(), status);
             return SAI_NULL_OBJECT_ID;
         }
     }
@@ -458,7 +474,8 @@ remove_tunnel(sai_object_id_t tunnel_id)
             task_process_status handle_status = handleSaiRemoveStatus(SAI_API_TUNNEL, status);
             if (handle_status != task_success)
             {
-                SWSS_LOG_ERROR("Can't remove a tunnel object");
+                SWSS_LOG_ERROR("Can't remove tunnel 0x%" PRIx64 ", SAI status: %s (%d)",
+                               tunnel_id, sai_serialize_status(status).c_str(), status);
                 return false;
             }
         }
@@ -527,7 +544,11 @@ create_tunnel_termination(
         task_process_status handle_status = handleSaiCreateStatus(SAI_API_TUNNEL, status);
         if (handle_status != task_success)
         {
-            SWSS_LOG_ERROR("Can't create a tunnel term table object");
+            SWSS_LOG_ERROR("Can't create tunnel termination, tunnel_id 0x%" PRIx64
+                           ", vrf_id 0x%" PRIx64 ", local_ip %s, remote_ip %s, SAI status: %s (%d)",
+                           tunnel_oid, default_vrid, sai_serialize_ip_address(srcip).c_str(),
+                           dstip ? sai_serialize_ip_address(*dstip).c_str() : "none",
+                           sai_serialize_status(status).c_str(), status);
             return SAI_NULL_OBJECT_ID;
         }
     }
@@ -546,7 +567,8 @@ remove_tunnel_termination(sai_object_id_t term_table_id)
             task_process_status handle_status = handleSaiRemoveStatus(SAI_API_TUNNEL, status);
             if (handle_status != task_success)
             {
-                SWSS_LOG_ERROR("Can't remove a tunnel term table object");
+                SWSS_LOG_ERROR("Can't remove tunnel termination 0x%" PRIx64 ", SAI status: %s (%d)",
+                               term_table_id, sai_serialize_status(status).c_str(), status);
                 return false;
             }
         }
@@ -683,23 +705,27 @@ bool VxlanTunnel::removeNextHop(IpAddress& ipAddr, MacAddress macAddress, uint32
         return false;
     }
 
-    SWSS_LOG_INFO("remove NH tunnel for ip %s, mac %s, vni %d, ref_count %d",
-                    ipAddr.to_string().c_str(), macAddress.to_string().c_str(), vni,
-                    nh_tunnels_[key].ref_count);
+    auto& next_hop = it->second;
+    const auto ref_count_before = next_hop.ref_count;
+    SWSS_LOG_INFO("remove NH tunnel for ip %s, mac %s, vni %u, ref_count %d",
+                  ipAddr.to_string().c_str(), macAddress.to_string().c_str(), vni, ref_count_before);
 
-    //Decrement ref count if already exists
-    nh_tunnels_[key].ref_count --;
+    next_hop.ref_count--;
 
-    if (!nh_tunnels_[key].ref_count)
+    if (next_hop.ref_count == 0)
     {
-        sai_status_t status = sai_next_hop_api->remove_next_hop(nh_tunnels_[key].nh_id);
+        sai_status_t status = sai_next_hop_api->remove_next_hop(next_hop.nh_id);
         if (status != SAI_STATUS_SUCCESS)
         {
             task_process_status handle_status = handleSaiRemoveStatus(SAI_API_NEXT_HOP, status);
             if (handle_status != task_success)
             {
-                SWSS_LOG_ERROR("delete NH tunnel for ip '%s', mac '%s' vni %d failed",
-                            ipAddr.to_string().c_str(), macAddress.to_string().c_str(), vni);
+                SWSS_LOG_ERROR("Can't remove VXLAN next hop 0x%" PRIx64 " for tunnel '%s'"
+                               ", tunnel_id 0x%" PRIx64 ", term_id 0x%" PRIx64
+                               ", ip %s, mac %s, vni %u, ref_count before %d after %d, SAI status: %s (%d)",
+                               next_hop.nh_id, tunnel_name_.c_str(), ids_.tunnel_id, ids_.tunnel_term_id,
+                               ipAddr.to_string().c_str(), macAddress.to_string().c_str(), vni,
+                               ref_count_before, next_hop.ref_count, sai_serialize_status(status).c_str(), status);
                 return false;
             }
         }
@@ -787,8 +813,17 @@ bool VxlanTunnel::deleteMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src)
 
     catch (const std::runtime_error& error)
     {
-        SWSS_LOG_ERROR("Error deleting mapper %s: %s", tunnel_name_.c_str(), error.what());
+        SWSS_LOG_ERROR("Error deleting mappers for tunnel '%s', mapper_list 0x%hhx, map_src %d: %s",
+                       tunnel_name_.c_str(), mapper_list, static_cast<int>(map_src), error.what());
         return false;
+    }
+
+    if (!success)
+    {
+        SWSS_LOG_ERROR("Can't delete all mappers for tunnel '%s', mapper_list 0x%hhx, map_src %d"
+                       ", decap_mappers 0x%hhx, encap_mappers 0x%hhx",
+                       tunnel_name_.c_str(), mapper_list, static_cast<int>(map_src),
+                       decap_dedicated_mappers_, encap_dedicated_mappers_);
     }
 
     return success;
@@ -897,7 +932,8 @@ bool VxlanTunnel::createMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src)
 
     catch (const std::runtime_error& error)
     {
-        SWSS_LOG_ERROR("Error creating tunnel %s: %s", tunnel_name_.c_str(), error.what());
+        SWSS_LOG_ERROR("Error creating mappers for tunnel '%s', mapper_list 0x%hhx, map_src %d: %s",
+                       tunnel_name_.c_str(), mapper_list, static_cast<int>(map_src), error.what());
         return false;
     }
 
@@ -945,12 +981,16 @@ bool VxlanTunnel::deleteTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src,
 
     catch (const std::runtime_error& error)
     {
-        SWSS_LOG_ERROR("Error deleting tunnel %s: %s", tunnel_name_.c_str(), error.what());
+        SWSS_LOG_ERROR("Error deleting tunnel '%s': %s", tunnel_name_.c_str(), error.what());
         return false;
     }
 
     if (!success)
     {
+        SWSS_LOG_ERROR("Can't fully delete tunnel '%s', remaining tunnel_id 0x%" PRIx64
+                       ", term_id 0x%" PRIx64 ", mapper_list 0x%hhx, map_src %d",
+                       tunnel_name_.c_str(), ids_.tunnel_id, ids_.tunnel_term_id,
+                       mapper_list, static_cast<int>(map_src));
         return false;
     }
 
@@ -982,7 +1022,8 @@ bool VxlanTunnel::createTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src,
             SWSS_LOG_WARN("creation src = %d",src_creation_);
         }
 
-        ids_.tunnel_id = create_tunnel(&ids_, &ips, ip, gUnderlayIfId, p2p, decap_ttl_mode_, encap_ttl);
+        ids_.tunnel_id = create_tunnel(tunnel_name_, &ids_, &ips, ip, gUnderlayIfId, p2p,
+                                      decap_ttl_mode_, encap_ttl);
 
         if (ids_.tunnel_id != SAI_NULL_OBJECT_ID)
         {
@@ -1019,7 +1060,11 @@ bool VxlanTunnel::createTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src,
 
     catch (const std::runtime_error& error)
     {
-        SWSS_LOG_ERROR("Error creating tunnel %s: %s", tunnel_name_.c_str(), error.what());
+        SWSS_LOG_ERROR("Error creating tunnel '%s', src_ip %s, dst_ip %s, mapper_list 0x%hhx, map_src %d"
+                       ", with_term %s, encap_ttl %hhu, tunnel_id 0x%" PRIx64 ", term_id 0x%" PRIx64 ": %s",
+                       tunnel_name_.c_str(), src_ip_.to_string().c_str(), dst_ip_.to_string().c_str(),
+                       mapper_list, static_cast<int>(map_src), with_term ? "true" : "false",
+                       encap_ttl, ids_.tunnel_id, ids_.tunnel_term_id, error.what());
         return false;
     }
 
@@ -1553,9 +1598,10 @@ VxlanTunnelOrch::createNextHopTunnel(string tunnelName, IpAddress& ipAddr,
         // handleSaiCreateStatus() maps some statuses (e.g. ITEM_NOT_FOUND) to task_success,
         // but no next hop exists and sairedis has already released nh_id, so never cache it.
         handleSaiCreateStatus(SAI_API_NEXT_HOP, status);
-        SWSS_LOG_ERROR("NH vxlan tunnel create failed for %s, ip %s, mac %s, vni %d, rv:%d",
-                    tunnelName.c_str(), ipAddr.to_string().c_str(),
-                    macAddress.to_string().c_str(), vni, status);
+        SWSS_LOG_ERROR("Can't create VXLAN next hop for tunnel '%s', tunnel_id 0x%" PRIx64
+                       ", ip %s, mac %s, vni %u, SAI status: %s (%d)",
+                       tunnelName.c_str(), tunnel_id, ipAddr.to_string().c_str(),
+                       macAddress.to_string().c_str(), vni, sai_serialize_status(status).c_str(), status);
         return SAI_NULL_OBJECT_ID;
     }
 
