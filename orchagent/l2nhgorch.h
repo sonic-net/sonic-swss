@@ -33,6 +33,7 @@ private:
         string ip;
         int ref_count;
         string source_vtep;
+        bool move_pending = false;
     };
     unordered_map<string, l2nhg_vtep_info> m_nhg_vtep;
 
@@ -41,8 +42,15 @@ private:
      */
     struct NhIds
     {
-        sai_object_id_t nhgm_oid;
-        sai_object_id_t nh_oid;
+        sai_object_id_t nhgm_oid = SAI_NULL_OBJECT_ID;
+        sai_object_id_t nh_oid = SAI_NULL_OBJECT_ID;
+        sai_object_id_t tunnel_oid = SAI_NULL_OBJECT_ID;
+        string remote_vtep;
+
+        bool isProgrammed() const
+        {
+            return nhgm_oid != SAI_NULL_OBJECT_ID && nh_oid != SAI_NULL_OBJECT_ID;
+        }
     };
 
     struct l2nhg_nh_info
@@ -67,10 +75,9 @@ private:
     bool deleteL2NextHopGroup(string nhg_id);
     bool addL2NextHopGroupEntry(string nhg_id, string nh_ids, string source_vtep = "");
 
-    bool removeSaiNextHop(NhIds nh_ids);
-    pair<sai_object_id_t, sai_object_id_t> createSaiNextHop(sai_object_id_t l2_nhg_id,
-                                                            sai_object_id_t tunnel_id,
-                                                            const string& remote_vtep_ip);
+    bool removeSaiNextHop(const l2nhg_nh_info& group, NhIds& nh_ids);
+    NhIds createSaiNextHop(const l2nhg_nh_info& group, sai_object_id_t tunnel_id,
+                           const string& remote_vtep_ip);
     bool removeSaiNextHopGroup(sai_object_id_t l2_nhg_id);
     sai_object_id_t createSaiNextHopGroup();
 
