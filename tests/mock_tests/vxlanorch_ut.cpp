@@ -7,6 +7,7 @@
 #define protected public
 
 #include "directory.h"
+#include "warm_restart.h"
 #include "orch.h"
 #include "vxlanorch.h"
 #include "portsorch.h"
@@ -715,6 +716,228 @@ namespace vxlanorch_test
         auto created = createTunnels(VxlanTunnelTTLMode::PIPE);
         ASSERT_EQ(created.size(), 3u);
         expectDecap(created, 2, SAI_TUNNEL_TTL_MODE_PIPE_MODEL);
+    }
+
+    /*
+     * The SAI lists UNIFORM encap but rejects it on create (Spectrum-1 VxLAN). The P2MP tunnel is
+     * created again with PIPE 255, and later tunnels go straight to PIPE. Only a PIPE create that
+     * succeeds marks UNIFORM unsupported.
+     */
+    class VxlanTtlUniformRejectedTest : public VxlanTtlModeTest
+    {
+        protected:
+            std::vector<Created> created;
+            sai_status_t uniform_status = SAI_STATUS_FAILURE;
+            sai_status_t pipe_status = SAI_STATUS_SUCCESS;
+
+            void expectTunnelCreates(int times)
+            {
+                EXPECT_CALL(mock_sai_tunnel_, create_tunnel_map(_, _, _, _))
+                    .Times(::testing::AnyNumber())
+                    .WillRepeatedly(DoAll(SetArgPointee<0>(vxlan_tunnel_map_oid), Return(SAI_STATUS_SUCCESS)));
+                EXPECT_CALL(mock_sai_tunnel_, create_tunnel(_, _, _, _))
+                    .Times(times)
+                    .WillRepeatedly(Invoke([this](sai_object_id_t *tunnel_id, sai_object_id_t,
+                                                  uint32_t attr_count, const sai_attribute_t *attr_list) -> sai_status_t {
+                        Created c;
+                        for (uint32_t i = 0; i < attr_count; i++)
+                        {
+                            if (attr_list[i].id == SAI_TUNNEL_ATTR_ENCAP_TTL_VAL)
+                            {
+                                c.attrs[attr_list[i].id] = attr_list[i].value.u8;
+                            }
+                            else if (attr_list[i].id == SAI_TUNNEL_ATTR_PEER_MODE ||
+                                     attr_list[i].id == SAI_TUNNEL_ATTR_ENCAP_TTL_MODE ||
+                                     attr_list[i].id == SAI_TUNNEL_ATTR_DECAP_TTL_MODE)
+                            {
+                                c.attrs[attr_list[i].id] = attr_list[i].value.s32;
+                            }
+                        }
+                        created.push_back(c);
+                        if (c.at(SAI_TUNNEL_ATTR_ENCAP_TTL_MODE) == SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL)
+                        {
+                            return uniform_status;
+                        }
+                        *tunnel_id = vxlan_tunnel_oid;
+                        return pipe_status;
+                    }));
+                EXPECT_CALL(mock_sai_tunnel_, create_tunnel_term_table_entry(_, _, _, _))
+                    .Times(::testing::AnyNumber())
+                    .WillRepeatedly(DoAll(SetArgPointee<0>(vxlan_tunnel_term_table_entry_oid), Return(SAI_STATUS_SUCCESS)));
+                EXPECT_CALL(mock_sai_tunnel_, remove_tunnel_term_table_entry(_))
+                    .Times(::testing::AnyNumber())
+                    .WillRepeatedly(Return(SAI_STATUS_SUCCESS));
+                EXPECT_CALL(mock_sai_tunnel_, remove_tunnel(_))
+                    .Times(::testing::AnyNumber())
+                    .WillRepeatedly(Return(SAI_STATUS_SUCCESS));
+                EXPECT_CALL(mock_sai_tunnel_, remove_tunnel_map(_))
+                    .Times(::testing::AnyNumber())
+                    .WillRepeatedly(Return(SAI_STATUS_SUCCESS));
+            }
+    };
+
+    TEST_F(VxlanTtlUniformRejectedTest, FallsBackToPipeAndKeepsPipe)
+    {
+        sai_enum_cap_ut::EnumValuesCapabilityOverrideGuard caps(ttlCaps(SAI_STATUS_SUCCESS,
+            {SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL, SAI_TUNNEL_TTL_MODE_PIPE_MODEL},
+            {SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL, SAI_TUNNEL_TTL_MODE_PIPE_MODEL}));
+        initSwitchOrch();
+        initVxlanOrch();
+        VxlanTunnelOrch* vxlan_orch = gDirectory.get<VxlanTunnelOrch*>();
+        EXPECT_TRUE(vxlan_orch->isEncapTtlUniformSupported());
+        setSaiFailureStatus(false);
+
+        VxlanTunnel* sip_tunnel = new VxlanTunnel("evpn_sip", IpAddress("10.1.0.1"), IpAddress("0.0.0.0"),
+                                                  TNL_CREATION_SRC_EVPN);
+        vxlan_orch->addTunnel("evpn_sip", sip_tunnel);
+        expectTunnelCreates(3);
+
+        uint8_t mapper_list = 0;
+        TUNNELMAP_SET_VLAN(mapper_list);
+        TUNNELMAP_SET_VRF(mapper_list);
+        EXPECT_TRUE(sip_tunnel->createTunnelHw(mapper_list, TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP));
+        EXPECT_TRUE(sip_tunnel->isActive());
+        EXPECT_EQ(sip_tunnel->getTunnelId(), vxlan_tunnel_oid);
+        EXPECT_FALSE(vxlan_orch->isEncapTtlUniformSupported());
+        EXPECT_EQ(encapUniformCapable(), "false");
+        std::string error;
+        EXPECT_FALSE(getSaiFailureStatus(error)) << error;
+
+        EXPECT_TRUE(sip_tunnel->createDynamicDIPTunnel("20.1.0.1", TUNNEL_USER_IMR));
+
+        ASSERT_EQ(created.size(), 3u);
+        EXPECT_EQ(created[0].at(SAI_TUNNEL_ATTR_ENCAP_TTL_MODE), SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL);
+        EXPECT_EQ(created[1].at(SAI_TUNNEL_ATTR_PEER_MODE), SAI_TUNNEL_PEER_MODE_P2MP);
+        EXPECT_EQ(created[2].at(SAI_TUNNEL_ATTR_PEER_MODE), SAI_TUNNEL_PEER_MODE_P2P);
+        expectEncapPipe255({created[1], created[2]});
+        expectDecap({created[1], created[2]}, 2, SAI_TUNNEL_TTL_MODE_PIPE_MODEL);
+
+        EXPECT_TRUE(sip_tunnel->deleteDynamicDIPTunnel("20.1.0.1", TUNNEL_USER_IMR, true));
+        sip_tunnel->deleteTunnelHw(mapper_list, TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP);
+        vxlan_orch->delTunnel("evpn_sip");
+    }
+
+    TEST_F(VxlanTtlUniformRejectedTest, KeepsUniformWhenPipeAlsoFails)
+    {
+        sai_enum_cap_ut::EnumValuesCapabilityOverrideGuard caps(ttlCaps(SAI_STATUS_SUCCESS,
+            {SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL, SAI_TUNNEL_TTL_MODE_PIPE_MODEL},
+            {SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL, SAI_TUNNEL_TTL_MODE_PIPE_MODEL}));
+        initSwitchOrch();
+        initVxlanOrch();
+        VxlanTunnelOrch* vxlan_orch = gDirectory.get<VxlanTunnelOrch*>();
+        setSaiFailureStatus(false);
+
+        VxlanTunnel* sip_tunnel = new VxlanTunnel("evpn_sip", IpAddress("10.1.0.1"), IpAddress("0.0.0.0"),
+                                                  TNL_CREATION_SRC_EVPN);
+        vxlan_orch->addTunnel("evpn_sip", sip_tunnel);
+        pipe_status = SAI_STATUS_FAILURE;
+        expectTunnelCreates(2);
+
+        uint8_t mapper_list = 0;
+        TUNNELMAP_SET_VLAN(mapper_list);
+        TUNNELMAP_SET_VRF(mapper_list);
+        EXPECT_FALSE(sip_tunnel->createTunnelHw(mapper_list, TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP));
+        EXPECT_FALSE(sip_tunnel->isActive());
+        EXPECT_TRUE(vxlan_orch->isEncapTtlUniformSupported());
+        EXPECT_EQ(encapUniformCapable(), "true");
+        ASSERT_EQ(created.size(), 2u);
+        EXPECT_EQ(created[0].at(SAI_TUNNEL_ATTR_ENCAP_TTL_MODE), SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL);
+        EXPECT_EQ(created[1].at(SAI_TUNNEL_ATTR_ENCAP_TTL_MODE), SAI_TUNNEL_TTL_MODE_PIPE_MODEL);
+
+        setSaiFailureStatus(false);
+        vxlan_orch->delTunnel("evpn_sip");
+    }
+
+    /*
+     * A UNIFORM create that fails for lack of resources is not a rejection of the mode: no PIPE
+     * retry, and UNIFORM stays supported.
+     */
+    TEST_F(VxlanTtlUniformRejectedTest, KeepsUniformOnResourceFailure)
+    {
+        sai_enum_cap_ut::EnumValuesCapabilityOverrideGuard caps(ttlCaps(SAI_STATUS_SUCCESS,
+            {SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL, SAI_TUNNEL_TTL_MODE_PIPE_MODEL},
+            {SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL, SAI_TUNNEL_TTL_MODE_PIPE_MODEL}));
+        initSwitchOrch();
+        initVxlanOrch();
+        VxlanTunnelOrch* vxlan_orch = gDirectory.get<VxlanTunnelOrch*>();
+        setSaiFailureStatus(false);
+
+        VxlanTunnel* sip_tunnel = new VxlanTunnel("evpn_sip", IpAddress("10.1.0.1"), IpAddress("0.0.0.0"),
+                                                  TNL_CREATION_SRC_EVPN);
+        vxlan_orch->addTunnel("evpn_sip", sip_tunnel);
+        uniform_status = SAI_STATUS_INSUFFICIENT_RESOURCES;
+        expectTunnelCreates(1);
+
+        uint8_t mapper_list = 0;
+        TUNNELMAP_SET_VLAN(mapper_list);
+        TUNNELMAP_SET_VRF(mapper_list);
+        EXPECT_FALSE(sip_tunnel->createTunnelHw(mapper_list, TUNNEL_MAP_USE_DEDICATED_ENCAP_DECAP));
+        EXPECT_TRUE(vxlan_orch->isEncapTtlUniformSupported());
+        EXPECT_EQ(encapUniformCapable(), "true");
+        ASSERT_EQ(created.size(), 1u);
+        EXPECT_EQ(created[0].at(SAI_TUNNEL_ATTR_ENCAP_TTL_MODE), SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL);
+
+        setSaiFailureStatus(false);
+        vxlan_orch->delTunnel("evpn_sip");
+    }
+
+    /*
+     * A warm start replays the tunnels in INIT_VIEW, where a UNIFORM create succeeds whatever the ASIC
+     * holds. UNIFORM is kept only when STATE_DB records VXLAN_ENCAP_TTL_UNIFORM_CAPABLE=true: an image
+     * without the capability check left PIPE tunnels and no record. A cold start trusts the query.
+     */
+    class VxlanTtlWarmStartTest : public VxlanTtlModeTest
+    {
+        protected:
+            // recorded is the VXLAN_ENCAP_TTL_UNIFORM_CAPABLE value before the start, nullptr for none.
+            VxlanTunnelOrch* start(const char *recorded, bool warm)
+            {
+                sai_enum_cap_ut::EnumValuesCapabilityOverrideGuard caps(ttlCaps(SAI_STATUS_SUCCESS,
+                    {SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL, SAI_TUNNEL_TTL_MODE_PIPE_MODEL},
+                    {SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL, SAI_TUNNEL_TTL_MODE_PIPE_MODEL}));
+                initSwitchOrch();
+                Table table(m_state_db.get(), "SWITCH_CAPABILITY");
+                if (recorded)
+                {
+                    table.hset("switch", "VXLAN_ENCAP_TTL_UNIFORM_CAPABLE", recorded);
+                }
+                else
+                {
+                    table.hdel("switch", "VXLAN_ENCAP_TTL_UNIFORM_CAPABLE");
+                }
+                swss::WarmStart::getInstance().m_enabled = warm;
+                initVxlanOrch();
+                swss::WarmStart::getInstance().m_enabled = false;
+                return gDirectory.get<VxlanTunnelOrch*>();
+            }
+    };
+
+    TEST_F(VxlanTtlWarmStartTest, WarmStartKeepsRecordedUniform)
+    {
+        VxlanTunnelOrch* vxlan_orch = start("true", true);
+        EXPECT_TRUE(vxlan_orch->isEncapTtlUniformSupported());
+        EXPECT_EQ(encapUniformCapable(), "true");
+    }
+
+    TEST_F(VxlanTtlWarmStartTest, WarmStartKeepsRecordedPipe)
+    {
+        VxlanTunnelOrch* vxlan_orch = start("false", true);
+        EXPECT_FALSE(vxlan_orch->isEncapTtlUniformSupported());
+        EXPECT_EQ(encapUniformCapable(), "false");
+    }
+
+    TEST_F(VxlanTtlWarmStartTest, WarmStartWithoutRecordUsesPipe)
+    {
+        VxlanTunnelOrch* vxlan_orch = start(nullptr, true);
+        EXPECT_FALSE(vxlan_orch->isEncapTtlUniformSupported());
+        EXPECT_EQ(encapUniformCapable(), "false");
+    }
+
+    TEST_F(VxlanTtlWarmStartTest, ColdStartTrustsTheQuery)
+    {
+        VxlanTunnelOrch* vxlan_orch = start("false", false);
+        EXPECT_TRUE(vxlan_orch->isEncapTtlUniformSupported());
+        EXPECT_EQ(encapUniformCapable(), "true");
     }
 
     TEST_F(VxlanOrchTest, TunnelTerminationCreateFailure)

@@ -320,7 +320,8 @@ create_tunnel(
     sai_object_id_t underlay_rif,
     bool p2p,
     VxlanTunnelTTLMode decap_ttl_mode,
-    sai_uint8_t encap_ttl)
+    sai_uint8_t encap_ttl,
+    sai_status_t *rejected_status = nullptr)
 {
     sai_attribute_t attr;
     std::vector<sai_attribute_t> tunnel_attrs;
@@ -436,6 +437,14 @@ create_tunnel(
                           );
     if (status != SAI_STATUS_SUCCESS)
     {
+        // The SAI rejected the attributes and the caller retries with others; not a SAI failure.
+        if (rejected_status != nullptr &&
+            (status == SAI_STATUS_FAILURE || status == SAI_STATUS_NOT_SUPPORTED ||
+             SAI_STATUS_IS_ATTR_NOT_SUPPORTED(status) || SAI_STATUS_IS_INVALID_ATTR_VALUE(status)))
+        {
+            *rejected_status = status;
+            return SAI_NULL_OBJECT_ID;
+        }
         task_process_status handle_status = handleSaiCreateStatus(SAI_API_TUNNEL, status);
         if (handle_status != task_success)
         {
@@ -958,7 +967,21 @@ bool VxlanTunnel::createTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src,
             decap_ttl_mode = VxlanTunnelTTLMode::PIPE;
         }
 
-        ids_.tunnel_id = create_tunnel(&ids_, &ips, ip, gUnderlayIfId, p2p, decap_ttl_mode, encap_ttl);
+        // A SAI can list UNIFORM encap and still reject it for VxLAN: then create with PIPE.
+        sai_status_t uniform_status = SAI_STATUS_SUCCESS;
+        ids_.tunnel_id = create_tunnel(&ids_, &ips, ip, gUnderlayIfId, p2p, decap_ttl_mode, encap_ttl,
+                                       encap_ttl == 0 ? &uniform_status : nullptr);
+        if (uniform_status != SAI_STATUS_SUCCESS)
+        {
+            ids_.tunnel_id = create_tunnel(&ids_, &ips, ip, gUnderlayIfId, p2p, decap_ttl_mode,
+                                           DEFAULT_TUNNEL_ENCAP_TTL);
+            if (ids_.tunnel_id != SAI_NULL_OBJECT_ID)
+            {
+                SWSS_LOG_WARN("Tunnel %s: the SAI rejected uniform encap TTL mode (%s), using pipe for all tunnels",
+                              tunnel_name_.c_str(), sai_serialize_status(uniform_status).c_str());
+                tunnel_orch->setEncapTtlUniformUnsupported();
+            }
+        }
 
         if (ids_.tunnel_id != SAI_NULL_OBJECT_ID)
         {
@@ -1357,6 +1380,16 @@ static bool queryTunnelTtlUniform(sai_attr_id_t attr_id, bool& answered)
     return false;
 }
 
+void VxlanTunnelOrch::setEncapTtlUniformUnsupported(void)
+{
+    m_encapTtlUniformSupported = false;
+    if (gSwitchOrch)
+    {
+        gSwitchOrch->set_switch_capability({FieldValueTuple(SWITCH_CAPABILITY_TABLE_VXLAN_ENCAP_TTL_UNIFORM_CAPABLE,
+                                                            "false")});
+    }
+}
+
 VxlanTunnelOrch::VxlanTunnelOrch(DBConnector *statedb, DBConnector *db, const std::string& tableName) :
                                  Orch2(db, tableName, request_),
                                  m_stateVxlanTable(statedb, STATE_VXLAN_TUNNEL_TABLE_NAME)
@@ -1392,6 +1425,21 @@ VxlanTunnelOrch::VxlanTunnelOrch(DBConnector *statedb, DBConnector *db, const st
     m_encapTtlUniformSupported = queryTunnelTtlUniform(SAI_TUNNEL_ATTR_ENCAP_TTL_MODE, answered);
     SWSS_LOG_NOTICE("VxLAN encap TTL mode: %s%s", m_encapTtlUniformSupported ? "uniform" : "pipe",
                     answered ? "" : " (capability query failed)");
+    // A warm start replays the tunnels in INIT_VIEW, where a rejected UNIFORM create still succeeds and
+    // a mode change would make APPLY_VIEW recreate the tunnel. Keep UNIFORM only if the last run used it.
+    if (m_encapTtlUniformSupported && WarmStart::isWarmStart())
+    {
+        string recorded;
+        if (gSwitchOrch)
+        {
+            gSwitchOrch->get_switch_capability(SWITCH_CAPABILITY_TABLE_VXLAN_ENCAP_TTL_UNIFORM_CAPABLE, recorded);
+        }
+        if (recorded != "true")
+        {
+            m_encapTtlUniformSupported = false;
+            SWSS_LOG_NOTICE("VxLAN encap TTL mode: pipe, kept from before the warm start");
+        }
+    }
     if (gSwitchOrch)
     {
         gSwitchOrch->set_switch_capability({FieldValueTuple(SWITCH_CAPABILITY_TABLE_VXLAN_ENCAP_TTL_UNIFORM_CAPABLE,

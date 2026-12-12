@@ -205,7 +205,7 @@ public:
 
     bool deleteMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src);
     bool createMapperHw(uint8_t mapper_list, tunnel_map_use_t map_src);
-    // encap_ttl 0: UNIFORM encap where the SAI supports it, else PIPE with DEFAULT_TUNNEL_ENCAP_TTL.
+    // encap_ttl 0: UNIFORM encap where the SAI supports and accepts it, else PIPE with DEFAULT_TUNNEL_ENCAP_TTL.
     // Non-zero: PIPE with that TTL.
     bool createTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src, bool with_term = true, sai_uint8_t encap_ttl=0);
     bool deleteTunnelHw(uint8_t mapper_list, tunnel_map_use_t map_src, bool with_term = true);
@@ -385,6 +385,8 @@ public:
     {
         return m_decapTtlUniformSupported;
     }
+    // A tunnel create with UNIFORM encap was rejected where PIPE succeeded.
+    void setEncapTtlUniformUnsupported(void);
 
 
 private:
