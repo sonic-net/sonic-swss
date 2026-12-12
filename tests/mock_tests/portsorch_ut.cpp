@@ -6319,6 +6319,246 @@ namespace portsorch_test
 
         ASSERT_FALSE(gPortsOrch->getPort("Vlan200", vlan));
     }
+
+    /*
+     * vlanmgrd may write a DEL and a SET of the same VLAN member before orchagent
+     * pops the key, and ProducerStateTable merges them into one SET for an existing
+     * member. If the tagging mode is changed, the VLAN member must be re-created.
+     */
+    struct PortsOrchVlanMemberTests : PortsOrchTest {};
+    TEST_F(PortsOrchVlanMemberTests, VlanMemberRecreatedOnMergedDelAndSet)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+        Table vlanMemberTable = Table(m_app_db.get(), APP_VLAN_MEMBER_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        string testPort = ports.begin()->first;
+        const sai_vlan_id_t vlanId = 600;
+
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // Add testPort to Vlan600 as tagged
+        vlanTable.set("Vlan600",
+            {
+                {"admin_status", "up"},
+                {"mtu", "9100"}
+            }
+        );
+        string vlanMemberKey = string("Vlan600") + vlanMemberTable.getTableNameSeparator() + testPort;
+        vlanMemberTable.set(vlanMemberKey, { {"tagging_mode", "tagged"} });
+
+        gPortsOrch->addExistingData(&vlanTable);
+        gPortsOrch->addExistingData(&vlanMemberTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort(testPort, port));
+        ASSERT_EQ(gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_mode, SAI_VLAN_TAGGING_MODE_TAGGED);
+        ASSERT_EQ(port.m_port_vlan_id, DEFAULT_PORT_VLAN_ID) << "PVID should not change for tagged member";
+        sai_object_id_t taggedMemberId = gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_member_id;
+
+        // vlanmgrd removes the member and adds it back as untagged before orchagent
+        // pops the key, the DEL and SET are merged into one SET
+        ProducerStateTable vlanMemberProducer(m_app_db.get(), APP_VLAN_MEMBER_TABLE_NAME);
+        vlanMemberProducer.del(vlanMemberKey);
+        vlanMemberProducer.set(vlanMemberKey, { {"tagging_mode", "untagged"} });
+        gPortsOrch->addExistingData(&vlanMemberTable);
+
+        auto vlanMemberConsumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_MEMBER_TABLE_NAME));
+        {
+            vector<string> ts;
+            vlanMemberConsumer->dumpPendingTasks(ts);
+            ASSERT_EQ(ts.size(), 1u) << "Only the merged SET should reach orchagent";
+            ASSERT_NE(ts[0].find(vlanMemberKey + "|SET"), string::npos)
+                << "Pending task should be the SET for " << vlanMemberKey
+                << ", got: " << ts[0];
+        }
+
+        // VLAN member should be re-created and PVID set
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        ASSERT_TRUE(gPortsOrch->getPort(testPort, port));
+        ASSERT_EQ(gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_mode, SAI_VLAN_TAGGING_MODE_UNTAGGED);
+        ASSERT_NE(gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_member_id, taggedMemberId)
+            << "VLAN member should be re-created with the new tagging mode";
+        ASSERT_EQ(port.m_port_vlan_id, vlanId) << "PVID should be set for untagged member";
+
+        // Set the same tagging mode again, VLAN member should be kept
+        sai_object_id_t untaggedMemberId = gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_member_id;
+        vlanMemberProducer.set(vlanMemberKey, { {"tagging_mode", "untagged"} });
+        gPortsOrch->addExistingData(&vlanMemberTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        ASSERT_EQ(gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_member_id, untaggedMemberId)
+            << "Duplicate entry should not re-create VLAN member";
+
+        // Remove the VLAN member, saivs state persists across tests in one process
+        std::deque<KeyOpFieldsValuesTuple> vlanMemberDelEntries;
+        vlanMemberDelEntries.push_back({vlanMemberKey, DEL_COMMAND, {}});
+        vlanMemberConsumer->addToSync(vlanMemberDelEntries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        ASSERT_EQ(gPortsOrch->m_portVlanMember.count(testPort), 0u);
+
+        // Verify all VLAN tasks completed
+        for (auto tableName : {APP_VLAN_TABLE_NAME, APP_VLAN_MEMBER_TABLE_NAME})
+        {
+            vector<string> ts;
+            auto exec = gPortsOrch->getExecutor(tableName);
+            auto consumer = static_cast<Consumer *>(exec);
+            consumer->dumpPendingTasks(ts);
+            ASSERT_TRUE(ts.empty()) << "No pending task expected: " << tableName;
+        }
+    }
+
+    /*
+     * If removing the existing VLAN member fails on a tagging mode change, the
+     * member must be kept and the task retried until the removal succeeds.
+     * Uses a distinct port/VLAN from VlanMemberRecreatedOnMergedDelAndSet because saivs
+     * state persists across tests in one process.
+     */
+    TEST_F(PortsOrchVlanMemberTests, VlanMemberTaggingModeChangeRemoveFailure)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+        Table vlanMemberTable = Table(m_app_db.get(), APP_VLAN_MEMBER_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        ASSERT_GE(ports.size(), 2u) << "Need at least two ports for this test";
+        auto portIt = ports.begin();
+        ++portIt;
+        string testPort = portIt->first;
+        const sai_vlan_id_t vlanId = 601;
+
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        // Add testPort to Vlan601 as tagged
+        vlanTable.set("Vlan601",
+            {
+                {"admin_status", "up"},
+                {"mtu", "9100"}
+            }
+        );
+        string vlanMemberKey = string("Vlan601") + vlanMemberTable.getTableNameSeparator() + testPort;
+        vlanMemberTable.set(vlanMemberKey, { {"tagging_mode", "tagged"} });
+
+        gPortsOrch->addExistingData(&vlanTable);
+        gPortsOrch->addExistingData(&vlanMemberTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        ASSERT_EQ(gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_mode, SAI_VLAN_TAGGING_MODE_TAGGED);
+        sai_object_id_t taggedMemberId = gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_member_id;
+
+        // Change tagged to untagged while SAI fails to remove the VLAN member
+        auto original_api = sai_vlan_api->remove_vlan_member;
+        auto vlanSpy = SpyOn<SAI_API_VLAN, SAI_OBJECT_TYPE_VLAN_MEMBER>(&sai_vlan_api->remove_vlan_member);
+        vlanSpy->callFake([&](sai_object_id_t) -> sai_status_t {
+                return SAI_STATUS_OBJECT_IN_USE;
+            }
+        );
+
+        vlanMemberTable.set(vlanMemberKey, { {"tagging_mode", "untagged"} });
+        gPortsOrch->addExistingData(&vlanMemberTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        sai_vlan_api->remove_vlan_member = original_api;
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort(testPort, port));
+        ASSERT_EQ(gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_mode, SAI_VLAN_TAGGING_MODE_TAGGED);
+        ASSERT_EQ(gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_member_id, taggedMemberId)
+            << "VLAN member should be kept when its removal fails";
+        ASSERT_EQ(port.m_port_vlan_id, DEFAULT_PORT_VLAN_ID);
+
+        vector<string> ts;
+        auto vlanMemberConsumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_MEMBER_TABLE_NAME));
+        vlanMemberConsumer->dumpPendingTasks(ts);
+        ASSERT_EQ(ts.size(), 1u) << "Task should be kept for retry";
+
+        // Retry after SAI recovers, VLAN member should be re-created as untagged
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        ASSERT_TRUE(gPortsOrch->getPort(testPort, port));
+        ASSERT_EQ(gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_mode, SAI_VLAN_TAGGING_MODE_UNTAGGED);
+        ASSERT_NE(gPortsOrch->m_portVlanMember[testPort][vlanId].vlan_member_id, taggedMemberId);
+        ASSERT_EQ(port.m_port_vlan_id, vlanId);
+
+        // Remove the VLAN member, saivs state persists across tests in one process
+        std::deque<KeyOpFieldsValuesTuple> vlanMemberDelEntries;
+        vlanMemberDelEntries.push_back({vlanMemberKey, DEL_COMMAND, {}});
+        vlanMemberConsumer->addToSync(vlanMemberDelEntries);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        ASSERT_EQ(gPortsOrch->m_portVlanMember.count(testPort), 0u);
+
+        for (auto tableName : {APP_VLAN_TABLE_NAME, APP_VLAN_MEMBER_TABLE_NAME})
+        {
+            ts.clear();
+            auto exec = gPortsOrch->getExecutor(tableName);
+            auto consumer = static_cast<Consumer *>(exec);
+            consumer->dumpPendingTasks(ts);
+            ASSERT_TRUE(ts.empty()) << "No pending task expected: " << tableName;
+        }
+    }
+
+    /* addVlanMember() rejects an unknown tagging mode from any caller instead of creating a tagged member. */
+    TEST_F(PortsOrchVlanMemberTests, AddVlanMemberInvalidTaggingMode)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        string testPort = ports.begin()->first;
+
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { } });
+
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        vlanTable.set("Vlan602",
+            {
+                {"admin_status", "up"},
+                {"mtu", "9100"}
+            }
+        );
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port port, vlan;
+        ASSERT_TRUE(gPortsOrch->getPort(testPort, port));
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan602", vlan));
+        ASSERT_TRUE(gPortsOrch->addBridgePort(port));
+
+        string taggingMode = "invalid";
+        ASSERT_FALSE(gPortsOrch->addVlanMember(vlan, port, taggingMode));
+
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan602", vlan));
+        ASSERT_FALSE(gPortsOrch->isVlanMember(vlan, port));
+        ASSERT_EQ(gPortsOrch->m_portVlanMember.count(testPort), 0u);
+    }
+
 // ============================================================================
 // PFC Hardware Watchdog Tests
 // ============================================================================
