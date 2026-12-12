@@ -34,6 +34,10 @@
 #define MIRROR_SESSION_DST_PORT             "dst_port"
 #define MIRROR_SESSION_DIRECTION            "direction"
 #define MIRROR_SESSION_TYPE                 "type"
+#define MIRROR_SESSION_UDP_SRC_PORT         "udp_src_port"
+#define MIRROR_SESSION_UDP_DST_PORT         "udp_dst_port"
+#define MIRROR_SESSION_SAMPLE_RATE          "sample_rate"
+#define MIRROR_SESSION_TRUNCATE_SIZE        "truncate_size"
 #define PORT_MIRROR_SAMPLE_TABLE "PORT_MIRROR_SAMPLE"
 
 // PORT_MIRROR_SAMPLE.truncate_size, in bytes.
@@ -42,6 +46,8 @@ static constexpr uint32_t TRUNCATE_SIZE_MAX = 9216;
 
 #define MIRROR_SESSION_DEFAULT_VLAN_PRI 0
 #define MIRROR_SESSION_DEFAULT_VLAN_CFI 0
+#define MIRROR_SESSION_DEFAULT_TRUNCATE_SIZE 128
+#define MIRROR_SESSION_HWSFLOW_UDP_PORT 6343
 #define MIRROR_SESSION_IP_HDR_VER_4     4
 #define MIRROR_SESSION_IP_HDR_VER_6     6
 #define MIRROR_SESSION_DSCP_SHIFT       2
@@ -55,6 +61,7 @@ static constexpr uint32_t TRUNCATE_SIZE_MAX = 9216;
 extern sai_switch_api_t *sai_switch_api;
 extern sai_mirror_api_t *sai_mirror_api;
 extern sai_port_api_t *sai_port_api;
+extern sai_lag_api_t *sai_lag_api;
 extern sai_samplepacket_api_t *sai_samplepacket_api;
 
 extern sai_object_id_t  gSwitchId;
@@ -66,6 +73,10 @@ using namespace std::rel_ops;
 MirrorEntry::MirrorEntry(const string& platform) :
         status(false),
         type(MIRROR_SESSION_ERSPAN),
+        udpSrcPort(MIRROR_SESSION_HWSFLOW_UDP_PORT),
+        udpDstPort(MIRROR_SESSION_HWSFLOW_UDP_PORT),
+        sampleRate(0),
+        truncateSize(0),
         dscp(8),
         ttl(255),
         queue(0),
@@ -275,6 +286,12 @@ bool MirrorOrch::getSessionOid(const string& name, sai_object_id_t& oid)
     return true;
 }
 
+bool MirrorOrch::isHwsflowSession(const string& name)
+{
+    auto session = m_syncdMirrors.find(name);
+    return session != m_syncdMirrors.end() && session->second.type == MIRROR_SESSION_HWSFLOW;
+}
+
 bool MirrorOrch::increaseRefCount(const string& name)
 {
     SWSS_LOG_ENTER();
@@ -430,6 +447,9 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
 
     bool src_ip_initialized = false;
     bool dst_ip_initialized = false;
+    bool gre_type_initialized = false;
+    bool queue_initialized = false;
+    bool hwsflow_field_initialized = false;
 
     string platform = getenv("platform") ? getenv("platform") : "";
     MirrorEntry entry(platform);
@@ -450,6 +470,7 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
             else if (fvField(i) == MIRROR_SESSION_GRE_TYPE)
             {
                 entry.greType = to_uint<uint16_t>(fvValue(i));
+                gre_type_initialized = true;
             }
             else if (fvField(i) == MIRROR_SESSION_DSCP)
             {
@@ -462,6 +483,7 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
             else if (fvField(i) == MIRROR_SESSION_QUEUE)
             {
                 entry.queue = to_uint<uint8_t>(fvValue(i));
+                queue_initialized = true;
                 if (entry.queue >= m_maxNumTC)
                 {
                     SWSS_LOG_ERROR("Failed to get valid queue %s", fvValue(i).c_str());
@@ -513,6 +535,31 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
             {
                 entry.type = fvValue(i);
             }
+            else if (fvField(i) == MIRROR_SESSION_UDP_SRC_PORT)
+            {
+                entry.udpSrcPort = to_uint<uint16_t>(fvValue(i));
+                hwsflow_field_initialized = true;
+            }
+            else if (fvField(i) == MIRROR_SESSION_UDP_DST_PORT)
+            {
+                entry.udpDstPort = to_uint<uint16_t>(fvValue(i));
+                hwsflow_field_initialized = true;
+            }
+            else if (fvField(i) == MIRROR_SESSION_SAMPLE_RATE)
+            {
+                // stoul() wraps "-1" to UINT32_MAX on 32-bit platforms.
+                if (fvValue(i).find('-') != string::npos)
+                {
+                    throw invalid_argument("negative sample_rate " + fvValue(i));
+                }
+                entry.sampleRate = to_uint<uint32_t>(fvValue(i));
+                hwsflow_field_initialized = true;
+            }
+            else if (fvField(i) == MIRROR_SESSION_TRUNCATE_SIZE)
+            {
+                entry.truncateSize = to_uint<uint32_t>(fvValue(i), TRUNCATE_SIZE_MIN, TRUNCATE_SIZE_MAX);
+                hwsflow_field_initialized = true;
+            }
             else
             {
                 SWSS_LOG_ERROR("Failed to parse session %s configuration. Unknown attribute %s", key.c_str(), fvField(i).c_str());
@@ -534,6 +581,42 @@ task_process_status MirrorOrch::createEntry(const string& key, const vector<Fiel
     if (src_ip_initialized && dst_ip_initialized && entry.srcIp.getIp().family != entry.dstIp.getIp().family)
     {
         SWSS_LOG_ERROR("Address family of source and destination IPs is different");
+        return task_process_status::task_invalid_entry;
+    }
+
+    if (entry.type == MIRROR_SESSION_HWSFLOW)
+    {
+        if (!m_switchOrch->isMirrorSessionHwsflowCapable())
+        {
+            SWSS_LOG_ERROR("HWSFLOW mirror session type not reported by SAI, rejecting session %s", key.c_str());
+            if (!entry.policer.empty()) m_policerOrch->decreaseRefCount(entry.policer);
+            return task_process_status::task_invalid_entry;
+        }
+        if (!src_ip_initialized || !dst_ip_initialized || entry.sampleRate < 2 ||
+            gre_type_initialized || queue_initialized || !entry.policer.empty() ||
+            (!entry.direction.empty() && entry.direction != MIRROR_BOTH_DIRECTION) ||
+            entry.sourceConfigured || !entry.dst_port.empty())
+        {
+            SWSS_LOG_ERROR("Invalid HWSFLOW session %s configuration", key.c_str());
+            if (!entry.policer.empty()) m_policerOrch->decreaseRefCount(entry.policer);
+            return task_process_status::task_invalid_entry;
+        }
+        if (!m_switchOrch->isMirrorSessionSampleRateSupported() ||
+            (entry.truncateSize && !m_switchOrch->isMirrorSessionTruncationSupported()))
+        {
+            SWSS_LOG_ERROR("Mirror session sample rate or truncation not reported by SAI, rejecting session %s", key.c_str());
+            return task_process_status::task_invalid_entry;
+        }
+        // Without SAI truncation support, an unset truncate_size leaves TRUNCATE_SIZE off the session.
+        if (!entry.truncateSize && m_switchOrch->isMirrorSessionTruncationSupported())
+        {
+            entry.truncateSize = MIRROR_SESSION_DEFAULT_TRUNCATE_SIZE;
+        }
+    }
+    else if (hwsflow_field_initialized)
+    {
+        SWSS_LOG_ERROR("udp_src_port, udp_dst_port, sample_rate and truncate_size apply to HWSFLOW sessions only, rejecting session %s", key.c_str());
+        if (!entry.policer.empty()) m_policerOrch->decreaseRefCount(entry.policer);
         return task_process_status::task_invalid_entry;
     }
 
@@ -648,7 +731,7 @@ void MirrorOrch::setSessionState(const string& name, const MirrorEntry& session,
     if (attr.empty() || attr == MIRROR_SESSION_MONITOR_PORT)
     {
         Port port;
-        if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN))
+        if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN || session.type == MIRROR_SESSION_HWSFLOW))
         {
              if (!m_portsOrch->getRecircPort(port, Port::Role::Rec))
              {
@@ -665,7 +748,7 @@ void MirrorOrch::setSessionState(const string& name, const MirrorEntry& session,
 
     if (attr.empty() || attr == MIRROR_SESSION_DST_MAC_ADDRESS)
     {
-        if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN))
+        if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN || session.type == MIRROR_SESSION_HWSFLOW))
         {
              value = gMacAddress.to_string();
         } else
@@ -701,6 +784,31 @@ void MirrorOrch::removeSessionState(const string& name)
 	SWSS_LOG_ENTER();
 
 	m_mirrorTable.del(name);
+}
+
+// SAI tags only ENHANCED_REMOTE sessions, so an HWSFLOW datagram would leave a tagged VLAN member untagged.
+bool MirrorOrch::isHwsflowTaggedMonitor(const string& name, MirrorEntry& session, Port member)
+{
+    vlan_members_t vlanMembers;
+    if (session.type != MIRROR_SESSION_HWSFLOW || gMySwitchType == "voq" ||
+        !m_portsOrch->getPortVlanMembers(member, vlanMembers))
+    {
+        session.taggedMonitorLogged = false;
+        return false;
+    }
+    const auto vlanMember = vlanMembers.find(session.neighborInfo.port.m_vlan_info.vlan_id);
+    if (vlanMember == vlanMembers.end() || vlanMember->second.vlan_mode != SAI_VLAN_TAGGING_MODE_TAGGED)
+    {
+        session.taggedMonitorLogged = false;
+        return false;
+    }
+    if (!session.taggedMonitorLogged)
+    {
+        SWSS_LOG_ERROR("HWSFLOW session %s cannot export through %s, a tagged member of %s",
+                       name.c_str(), member.m_alias.c_str(), session.neighborInfo.port.m_alias.c_str());
+    }
+    session.taggedMonitorLogged = true;
+    return true;
 }
 
 bool MirrorOrch::getNeighborInfo(const string& name, MirrorEntry& session)
@@ -780,11 +888,11 @@ bool MirrorOrch::getNeighborInfo(const string& name, MirrorEntry& session)
 
             // Recover the VLAN member monitor port picked before warm reboot
             // since the FDB entries are not yet learned on the hardware
+            Port member;
             if (m_recoverySessionMap.find(name) != m_recoverySessionMap.end())
             {
                 string alias = tokenize(m_recoverySessionMap[name],
                         state_db_key_delimiter, 1)[0];
-                Port member;
                 m_portsOrch->getPort(alias, member);
 
                 SWSS_LOG_NOTICE("Recover mirror session %s with VLAN member port %s",
@@ -793,7 +901,6 @@ bool MirrorOrch::getNeighborInfo(const string& name, MirrorEntry& session)
             }
             else
             {
-                Port member;
                 if (!m_fdbOrch->getPort(session.neighborInfo.mac,
                             session.neighborInfo.port.m_vlan_info.vlan_id, member))
                 {
@@ -809,7 +916,7 @@ bool MirrorOrch::getNeighborInfo(const string& name, MirrorEntry& session)
                 }
             }
 
-            return true;
+            return !isHwsflowTaggedMonitor(name, session, member);
         }
         case Port::SYSTEM:
         {
@@ -1058,12 +1165,15 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
         }
         attrs.push_back(attr);
 
+        const bool hwsflow = session.type == MIRROR_SESSION_HWSFLOW;
+
         attr.id = SAI_MIRROR_SESSION_ATTR_TYPE;
-        attr.value.s32 = SAI_MIRROR_SESSION_TYPE_ENHANCED_REMOTE;
+        attr.value.s32 = hwsflow ? SAI_MIRROR_SESSION_TYPE_SFLOW : SAI_MIRROR_SESSION_TYPE_ENHANCED_REMOTE;
         attrs.push_back(attr);
 
         // Add the VLAN header when the packet is sent out from a VLAN
-        if (session.neighborInfo.port.m_type == Port::VLAN)
+        // (VLAN_HEADER_VALID is valid only on ENHANCED_REMOTE, see saimirror.h)
+        if (!hwsflow && session.neighborInfo.port.m_type == Port::VLAN)
         {
             attr.id = SAI_MIRROR_SESSION_ATTR_VLAN_HEADER_VALID;
             attr.value.booldata = true;
@@ -1086,9 +1196,12 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
             attrs.push_back(attr);
         }
 
-        attr.id = SAI_MIRROR_SESSION_ATTR_ERSPAN_ENCAPSULATION_TYPE;
-        attr.value.s32 = SAI_ERSPAN_ENCAPSULATION_TYPE_MIRROR_L3_GRE_TUNNEL;
-        attrs.push_back(attr);
+        if (!hwsflow)
+        {
+            attr.id = SAI_MIRROR_SESSION_ATTR_ERSPAN_ENCAPSULATION_TYPE;
+            attr.value.s32 = SAI_ERSPAN_ENCAPSULATION_TYPE_MIRROR_L3_GRE_TUNNEL;
+            attrs.push_back(attr);
+        }
 
         attr.id = SAI_MIRROR_SESSION_ATTR_IPHDR_VERSION;
         attr.value.u8 = session.dstIp.isV4() ? MIRROR_SESSION_IP_HDR_VER_4 : MIRROR_SESSION_IP_HDR_VER_6;
@@ -1118,7 +1231,7 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
 
         attr.id = SAI_MIRROR_SESSION_ATTR_DST_MAC_ADDRESS;
         // Use router mac as mirror dst mac in voq switch.
-        if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN))
+        if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN || session.type == MIRROR_SESSION_HWSFLOW))
         {
              memcpy(attr.value.mac, gMacAddress.getMac(), sizeof(sai_mac_t));
         }
@@ -1128,9 +1241,33 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
         }
         attrs.push_back(attr);
 
-        attr.id = SAI_MIRROR_SESSION_ATTR_GRE_PROTOCOL_TYPE;
-        attr.value.u16 = session.greType;
-        attrs.push_back(attr);
+        if (hwsflow)
+        {
+            attr.id = SAI_MIRROR_SESSION_ATTR_UDP_SRC_PORT;
+            attr.value.u16 = session.udpSrcPort;
+            attrs.push_back(attr);
+
+            attr.id = SAI_MIRROR_SESSION_ATTR_UDP_DST_PORT;
+            attr.value.u16 = session.udpDstPort;
+            attrs.push_back(attr);
+
+            attr.id = SAI_MIRROR_SESSION_ATTR_SAMPLE_RATE;
+            attr.value.u32 = session.sampleRate;
+            attrs.push_back(attr);
+
+            if (session.truncateSize)
+            {
+                attr.id = SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE;
+                attr.value.u16 = (uint16_t)session.truncateSize;
+                attrs.push_back(attr);
+            }
+        }
+        else
+        {
+            attr.id = SAI_MIRROR_SESSION_ATTR_GRE_PROTOCOL_TYPE;
+            attr.value.u16 = session.greType;
+            attrs.push_back(attr);
+        }
     }
 
     if (!session.policer.empty())
@@ -1171,7 +1308,7 @@ bool MirrorOrch::activateSession(const string& name, MirrorEntry& session)
         }
     }
 
-    if (session.type == MIRROR_SESSION_ERSPAN)
+    if (session.type == MIRROR_SESSION_ERSPAN || session.type == MIRROR_SESSION_HWSFLOW)
     {
         session.programmedDestination = session.resolvedDestination();
     }
@@ -1289,7 +1426,7 @@ bool MirrorOrch::updateSessionDstMac(const string& name, MirrorEntry& session)
 
     sai_attribute_t attr;
     attr.id = SAI_MIRROR_SESSION_ATTR_DST_MAC_ADDRESS;
-    if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN))
+    if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN || session.type == MIRROR_SESSION_HWSFLOW))
     {
          memcpy(attr.value.mac, gMacAddress.getMac(), sizeof(sai_mac_t));
     } else
@@ -1450,7 +1587,7 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
         SWSS_LOG_ERROR("Invalid sampled binding %s: %s", key.c_str(), error.what());
         return task_invalid_entry;
     }
-    if (binding.rate == 0 || binding.session.empty())
+    if (binding.session.empty())
     {
         return task_invalid_entry;
     }
@@ -1492,6 +1629,16 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
     {
         return task_invalid_entry;
     }
+    // A binding of an HWSFLOW session has no rate or truncation; any other binding has a rate.
+    // reconcileSampleBinding() rejects the same mismatch when the session arrives after the binding.
+    if (session != m_syncdMirrors.end() &&
+        (session->second.type == MIRROR_SESSION_HWSFLOW ? binding.rate || binding.truncate : !binding.rate))
+    {
+        SWSS_LOG_ERROR("Sampled binding %s: %s", key.c_str(),
+                       session->second.type == MIRROR_SESSION_HWSFLOW ?
+                       "sample_rate and truncate_size come from the HWSFLOW session" : "sample_rate is not set");
+        return task_invalid_entry;
+    }
     Port port;
     if (m_portsOrch->getPort(binding.port, port) && port.m_type != Port::PHY && port.m_type != Port::LAG)
     {
@@ -1507,27 +1654,45 @@ task_process_status MirrorOrch::setSampleBinding(const string& key, const vector
     return task_success;
 }
 
-sai_status_t MirrorOrch::createSamplePacket(const string& name, SampleBinding& binding)
+sai_status_t MirrorOrch::createSamplePacket(const string& name, SampleBinding& binding, const MirrorEntry& session)
 {
     if (binding.samplepacketId != SAI_NULL_OBJECT_ID)
     {
         return SAI_STATUS_SUCCESS;
     }
+    // HWSFLOW samples and truncates at the mirror session. The port bind still needs a SamplePacket,
+    // so it carries the session rate. Truncation stays on the session to match the SAI model.
+    // All bindings of one session share its SamplePacket.
+    bool hwsflow = session.type == MIRROR_SESSION_HWSFLOW;
+    if (hwsflow)
+    {
+        for (const auto& item : m_sampleBindings)
+        {
+            if (item.second.session == binding.session && item.second.samplepacketId != SAI_NULL_OBJECT_ID)
+            {
+                binding.samplepacketId = item.second.samplepacketId;
+                increaseRefCount(binding.session);
+                return SAI_STATUS_SUCCESS;
+            }
+        }
+    }
+    uint32_t rate = hwsflow ? session.sampleRate : binding.rate;
+    uint32_t truncate = hwsflow ? 0 : binding.truncate;
     vector<sai_attribute_t> attrs;
     sai_attribute_t attr{};
     attr.id = SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE;
-    attr.value.u32 = binding.rate;
+    attr.value.u32 = rate;
     attrs.push_back(attr);
     attr.id = SAI_SAMPLEPACKET_ATTR_TYPE;
     attr.value.s32 = SAI_SAMPLEPACKET_TYPE_MIRROR_SESSION;
     attrs.push_back(attr);
-    if (binding.truncate)
+    if (truncate)
     {
         attr.id = SAI_SAMPLEPACKET_ATTR_TRUNCATE_ENABLE;
         attr.value.booldata = true;
         attrs.push_back(attr);
         attr.id = SAI_SAMPLEPACKET_ATTR_TRUNCATE_SIZE;
-        attr.value.u32 = binding.truncate;
+        attr.value.u32 = truncate;
         attrs.push_back(attr);
     }
     sai_object_id_t oid = SAI_NULL_OBJECT_ID;
@@ -1560,11 +1725,16 @@ bool MirrorOrch::clearSampleAttachment(const string& key, SampleBinding& binding
     sai_attribute_t attr{};
     if (attachment.mirrorSet)
     {
-        attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLE_MIRROR_SESSION :
-                                   SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION;
+        if (attachment.lag)
+            attr.id = binding.ingress ? SAI_LAG_ATTR_INGRESS_SAMPLE_MIRROR_SESSION_LIST :
+                                       SAI_LAG_ATTR_EGRESS_SAMPLE_MIRROR_SESSION_LIST;
+        else
+            attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLE_MIRROR_SESSION :
+                                       SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION;
         attr.value.objlist.count = 0;
         attr.value.objlist.list = nullptr;
-        if (sai_port_api->set_port_attribute(port, &attr) != SAI_STATUS_SUCCESS)
+        if ((attachment.lag ? sai_lag_api->set_lag_attribute(port, &attr) :
+                              sai_port_api->set_port_attribute(port, &attr)) != SAI_STATUS_SUCCESS)
         {
             return false;
         }
@@ -1572,10 +1742,15 @@ bool MirrorOrch::clearSampleAttachment(const string& key, SampleBinding& binding
     }
     if (attachment.sampleSet)
     {
-        attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE :
-                                   SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+        if (attachment.lag)
+            attr.id = binding.ingress ? SAI_LAG_ATTR_INGRESS_SAMPLEPACKET_ENABLE :
+                                       SAI_LAG_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+        else
+            attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE :
+                                       SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
         attr.value.oid = SAI_NULL_OBJECT_ID;
-        if (sai_port_api->set_port_attribute(port, &attr) != SAI_STATUS_SUCCESS)
+        if ((attachment.lag ? sai_lag_api->set_lag_attribute(port, &attr) :
+                              sai_port_api->set_port_attribute(port, &attr)) != SAI_STATUS_SUCCESS)
         {
             return false;
         }
@@ -1601,7 +1776,13 @@ bool MirrorOrch::clearSampleBinding(const string& key, SampleBinding& binding)
     }
     if (binding.samplepacketId != SAI_NULL_OBJECT_ID)
     {
-        auto status = sai_samplepacket_api->remove_samplepacket(binding.samplepacketId);
+        // Remove the SamplePacket only if no other binding uses it.
+        bool shared = false;
+        for (const auto& item : m_sampleBindings)
+        {
+            shared |= &item.second != &binding && item.second.samplepacketId == binding.samplepacketId;
+        }
+        auto status = shared ? SAI_STATUS_SUCCESS : sai_samplepacket_api->remove_samplepacket(binding.samplepacketId);
         if (status != SAI_STATUS_SUCCESS &&
             status != SAI_STATUS_ITEM_NOT_FOUND && status != SAI_STATUS_ADDR_NOT_FOUND)
         {
@@ -1615,7 +1796,34 @@ bool MirrorOrch::clearSampleBinding(const string& key, SampleBinding& binding)
     return true;
 }
 
-MirrorOrch::SamplePorts MirrorOrch::resolveSamplePorts(const string& alias) const
+// SAI forbids member port sampling, in either direction, while the LAG samples. So where the SAI can
+// sample at the LAG in either direction, an HWSFLOW binding on the LAG never falls back to the members.
+bool MirrorOrch::isSampledLag(const SampleBinding& binding, const MirrorEntry& session) const
+{
+    Port source;
+    return session.type == MIRROR_SESSION_HWSFLOW &&
+           m_portsOrch->getPort(binding.port, source) && source.m_type == Port::LAG &&
+           (m_switchOrch->isLagIngressSampleMirrorSupported() || m_switchOrch->isLagEgressSampleMirrorSupported());
+}
+
+bool MirrorOrch::bindsLagObject(const SampleBinding& binding, const MirrorEntry& session) const
+{
+    return isSampledLag(binding, session) &&
+           (binding.ingress ? m_switchOrch->isLagIngressSampleMirrorSupported() :
+                              m_switchOrch->isLagEgressSampleMirrorSupported());
+}
+
+// Where the SAI samples at the LAG, a member port cannot be bound on its own.
+bool MirrorOrch::isSampledLagMember(const SampleBinding& binding, const MirrorEntry& session) const
+{
+    Port source;
+    return session.type == MIRROR_SESSION_HWSFLOW &&
+           m_portsOrch->getPort(binding.port, source) && source.m_type == Port::PHY &&
+           source.m_lag_member_id != SAI_NULL_OBJECT_ID &&
+           (m_switchOrch->isLagIngressSampleMirrorSupported() || m_switchOrch->isLagEgressSampleMirrorSupported());
+}
+
+MirrorOrch::SamplePorts MirrorOrch::resolveSamplePorts(const string& alias, bool lagBind) const
 {
     SamplePorts desired;
     Port source;
@@ -1627,6 +1835,10 @@ MirrorOrch::SamplePorts MirrorOrch::resolveSamplePorts(const string& alias) cons
     if (source.m_type == Port::PHY)
     {
         desired.emplace(source.m_port_id, source.m_alias);
+    }
+    else if (lagBind)
+    {
+        desired.emplace(source.m_lag_id, source.m_alias);
     }
     else if (source.m_type == Port::LAG)
     {
@@ -1643,7 +1855,8 @@ MirrorOrch::SamplePorts MirrorOrch::resolveSamplePorts(const string& alias) cons
     return desired;
 }
 
-bool MirrorOrch::samplePortsAvailable(const string& key, const SampleBinding& binding, const SamplePorts& ports) const
+bool MirrorOrch::samplePortsAvailable(const string& key, const SampleBinding& binding, const SamplePorts& ports,
+                                      bool lagBind) const
 {
     for (const auto& port : ports)
     {
@@ -1652,14 +1865,45 @@ bool MirrorOrch::samplePortsAvailable(const string& key, const SampleBinding& bi
         {
             return false;
         }
+        // SAI forbids member port sampling, in either direction, while the LAG samples.
+        Port source;
+        vector<Port> members;
+        if (lagBind && m_portsOrch->getPort(port.second, source))
+        {
+            m_portsOrch->getLagMember(source, members);
+        }
+        else if (!lagBind && m_portsOrch->getPort(port.second, source) && source.m_lag_id != SAI_NULL_OBJECT_ID)
+        {
+            members.emplace_back(source);
+        }
+        for (const auto& member : members)
+        {
+            const auto conflict = lagBind ? member.m_port_id : member.m_lag_id;
+            for (bool ingress : {true, false})
+            {
+                const auto other = m_sampleOwners.find({conflict, ingress});
+                if (other != m_sampleOwners.end() && other->second != key)
+                {
+                    return false;
+                }
+            }
+        }
         if (binding.attachments.count(port.first) || m_isWarmRestoreStage)
         {
             continue;
         }
 
         sai_attribute_t attr{};
-        attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
-        if (sai_port_api->get_port_attribute(port.first, 1, &attr) == SAI_STATUS_SUCCESS &&
+        if (lagBind)
+        {
+            attr.id = binding.ingress ? SAI_LAG_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_LAG_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+        }
+        else
+        {
+            attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+        }
+        if ((lagBind ? sai_lag_api->get_lag_attribute(port.first, 1, &attr) :
+                       sai_port_api->get_port_attribute(port.first, 1, &attr)) == SAI_STATUS_SUCCESS &&
             attr.value.oid != SAI_NULL_OBJECT_ID && attr.value.oid != binding.samplepacketId)
         {
             return false;
@@ -1669,27 +1913,35 @@ bool MirrorOrch::samplePortsAvailable(const string& key, const SampleBinding& bi
 }
 
 sai_status_t MirrorOrch::attachSamplePort(const string& key, SampleBinding& binding, sai_object_id_t oid,
-                                          const string& alias, sai_object_id_t sessionId)
+                                          const string& alias, sai_object_id_t sessionId, bool lagBind)
 {
     m_sampleOwners[{oid, binding.ingress}] = key;
     auto& attachment = binding.attachments[oid];
     attachment.alias = alias;
+    attachment.lag = lagBind;
     m_portsOrch->increasePortRefCount(alias);
 
     sai_attribute_t attr{};
-    attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+    if (lagBind)
+        attr.id = binding.ingress ? SAI_LAG_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_LAG_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+    else
+        attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
     attr.value.oid = binding.samplepacketId;
-    auto status = sai_port_api->set_port_attribute(oid, &attr);
+    auto status = lagBind ? sai_lag_api->set_lag_attribute(oid, &attr) : sai_port_api->set_port_attribute(oid, &attr);
     if (status != SAI_STATUS_SUCCESS)
     {
         return status;
     }
     attachment.sampleSet = true;
 
-    attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLE_MIRROR_SESSION : SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION;
+    if (lagBind)
+        attr.id = binding.ingress ? SAI_LAG_ATTR_INGRESS_SAMPLE_MIRROR_SESSION_LIST :
+                                   SAI_LAG_ATTR_EGRESS_SAMPLE_MIRROR_SESSION_LIST;
+    else
+        attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLE_MIRROR_SESSION : SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION;
     attr.value.objlist.count = 1;
     attr.value.objlist.list = &sessionId;
-    status = sai_port_api->set_port_attribute(oid, &attr);
+    status = lagBind ? sai_lag_api->set_lag_attribute(oid, &attr) : sai_port_api->set_port_attribute(oid, &attr);
     if (status != SAI_STATUS_SUCCESS)
     {
         return status;
@@ -1711,19 +1963,57 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
         return false;
     }
 
-    if ((binding.ingress && !m_switchOrch->isPortIngressSampleMirrorSupported()) ||
-        (!binding.ingress && !m_switchOrch->isPortEgressSampleMirrorSupported()) ||
-        (binding.truncate && !m_switchOrch->isSamplepacketTruncationSupported()))
+    if (isSampledLagMember(binding, session->second))
+    {
+        if (!binding.lagMemberLogged)
+        {
+            SWSS_LOG_ERROR("Sampled binding %s: %s is a PortChannel member; bind the PortChannel",
+                           key.c_str(), binding.port.c_str());
+        }
+        binding.lagMemberLogged = true;
+        return clearSampleBinding(key, binding);
+    }
+    binding.lagMemberLogged = false;
+
+    const bool lagBind = bindsLagObject(binding, session->second);
+    const char *reason = nullptr;
+    if (!lagBind && isSampledLag(binding, session->second))
+    {
+        reason = binding.ingress ? "the SAI does not support ingress sample mirroring on a PortChannel" :
+                                   "the SAI does not support egress sample mirroring on a PortChannel";
+    }
+    else if (!lagBind && binding.ingress && !m_switchOrch->isPortIngressSampleMirrorSupported())
+    {
+        reason = "the SAI does not support ingress sample mirroring on a port";
+    }
+    else if (!lagBind && !binding.ingress && !m_switchOrch->isPortEgressSampleMirrorSupported())
+    {
+        reason = "the SAI does not support egress sample mirroring on a port";
+    }
+    else if (binding.truncate && !m_switchOrch->isSamplepacketTruncationSupported())
+    {
+        reason = "the SAI does not support SamplePacket truncation";
+    }
+    if (session->second.type == MIRROR_SESSION_HWSFLOW ? binding.rate || binding.truncate : !binding.rate)
+    {
+        // The same mismatch is rejected in setSampleBinding() when the session is already known.
+        SWSS_LOG_ERROR("Sampled binding %s is rejected: %s", key.c_str(),
+                       session->second.type == MIRROR_SESSION_HWSFLOW ?
+                       "sample_rate and truncate_size come from the HWSFLOW session" : "sample_rate is not set");
+        binding.programmingRejected = true;
+        return clearSampleBinding(key, binding);
+    }
+    if (reason)
     {
         if (!binding.unsupportedLogged)
         {
-            SWSS_LOG_ERROR("Unsupported sampling capability for binding %s", key.c_str());
+            SWSS_LOG_ERROR("Sampled binding %s is not programmed: %s", key.c_str(), reason);
         }
         binding.unsupportedLogged = true;
         return true;
     }
 
-    const auto desired = resolveSamplePorts(binding.port);
+    const auto desired = resolveSamplePorts(binding.port, lagBind);
     if (desired.empty())
     {
         return clearSampleBinding(key, binding);
@@ -1736,12 +2026,23 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
             binding.cleanupPending = true;
         }
     }
-    if (binding.cleanupPending || !samplePortsAvailable(key, binding, desired))
+    if (binding.cleanupPending)
     {
         return false;
     }
+    if (!samplePortsAvailable(key, binding, desired, lagBind))
+    {
+        if (!binding.waitLogged)
+        {
+            SWSS_LOG_NOTICE("Sampled binding %s waits: %s, its PortChannel or a member is already sampled",
+                            key.c_str(), binding.port.c_str());
+        }
+        binding.waitLogged = true;
+        return false;
+    }
+    binding.waitLogged = false;
 
-    auto status = createSamplePacket(key, binding);
+    auto status = createSamplePacket(key, binding, session->second);
     if (status != SAI_STATUS_SUCCESS)
     {
         binding.programmingRejected = handleSaiCreateStatus(SAI_API_SAMPLEPACKET, status) != task_need_retry;
@@ -1753,7 +2054,7 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
         {
             continue;
         }
-        status = attachSamplePort(key, binding, port.first, port.second, session->second.sessionId);
+        status = attachSamplePort(key, binding, port.first, port.second, session->second.sessionId, lagBind);
         if (status != SAI_STATUS_SUCCESS)
         {
             SWSS_LOG_ERROR("Failed to attach sampled binding %s on %s: %d; rolling back",
@@ -1848,7 +2149,7 @@ bool MirrorOrch::updateSessionDstPort(const string& name, MirrorEntry& session)
     sai_attribute_t attr;
     attr.id = SAI_MIRROR_SESSION_ATTR_MONITOR_PORT;
     // Set monitor port to recirc port in voq switch.
-    if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN))
+    if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN || session.type == MIRROR_SESSION_HWSFLOW))
     {
          if (!m_portsOrch->getRecircPort(port, Port::Role::Rec))
          {
@@ -1897,6 +2198,13 @@ bool MirrorOrch::updateSessionType(const string& name, MirrorEntry& session)
 
     sai_attribute_t attr;
     vector<sai_attribute_t> attrs;
+
+    // VLAN_HEADER_VALID is valid only on ENHANCED_REMOTE, see saimirror.h
+    if (session.type == MIRROR_SESSION_HWSFLOW)
+    {
+        setSessionState(name, session, MIRROR_SESSION_VLAN_ID);
+        return true;
+    }
 
     if (session.neighborInfo.port.m_type == Port::VLAN)
     {
@@ -2106,7 +2414,15 @@ void MirrorOrch::updateFdb(const FdbUpdate& update)
                 name.c_str(), update.port.m_alias.c_str());
 
         // Get the new monitor port
-        if (update.add)
+        if (update.add && isHwsflowTaggedMonitor(name, session, update.port))
+        {
+            if (session.status)
+            {
+                deactivateSession(name, session);
+            }
+            session.neighborInfo.portId = update.port.m_port_id;
+        }
+        else if (update.add)
         {
             if (session.status)
             {

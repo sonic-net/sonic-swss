@@ -16,9 +16,12 @@
 #include <arpa/inet.h>
 #include <cstring>
 
+extern std::string gMySwitchType;
+
 extern sai_samplepacket_api_t *sai_samplepacket_api;
 extern sai_port_api_t *sai_port_api;
 extern sai_mirror_api_t *sai_mirror_api;
+extern sai_lag_api_t *sai_lag_api;
 
 namespace mirrororch_test
 {
@@ -808,6 +811,508 @@ TEST_F(SampleBindingTest, LagMemberRemovalSkipsInactiveExport)
     EXPECT_FALSE(getSaiFailureStatus(error)) << error;
 }
 
+struct MirrorSessionCreate
+{
+    sai_object_id_t oid;
+    vector<sai_attribute_t> attrs;
+    const sai_attribute_t* find(sai_attr_id_t id) const
+    {
+        for (const auto& attr : attrs)
+            if (attr.id == id) return &attr;
+        return nullptr;
+    }
+};
+static vector<MirrorSessionCreate> g_mirror_creates;
+static vector<pair<sai_object_id_t, sai_attribute_t>> g_lag_sets;
+static sai_status_t g_mirror_create_status;
+
+static sai_status_t recordCreateMirrorSession(sai_object_id_t *oid, sai_object_id_t, uint32_t count,
+                                              const sai_attribute_t *attrs)
+{
+    if (g_mirror_create_status != SAI_STATUS_SUCCESS) return g_mirror_create_status;
+    *oid = 0x9000 + g_mirror_creates.size();
+    g_mirror_creates.push_back({*oid, vector<sai_attribute_t>(attrs, attrs + count)});
+    return SAI_STATUS_SUCCESS;
+}
+
+static sai_status_t recordSetLagAttribute(sai_object_id_t lag, const sai_attribute_t *attr)
+{
+    g_lag_sets.emplace_back(lag, *attr);
+    return SAI_STATUS_SUCCESS;
+}
+
+static sai_status_t nullGetLagAttribute(sai_object_id_t, uint32_t count, sai_attribute_t *attrs)
+{
+    for (uint32_t i = 0; i < count; i++) attrs[i].value.oid = SAI_NULL_OBJECT_ID;
+    return SAI_STATUS_SUCCESS;
+}
+
+class HwsflowSessionTest : public SampleBindingTest
+{
+protected:
+    const sai_object_id_t lagOid = 0x2000000000abcdULL;
+    sai_mirror_api_t savedMirrorApi;
+    sai_lag_api_t savedLagApi;
+    void PostSetUp() override
+    {
+        SampleBindingTest::PostSetUp();
+        savedMirrorApi = *sai_mirror_api;
+        savedLagApi = *sai_lag_api;
+        sai_mirror_api->create_mirror_session = recordCreateMirrorSession;
+        sai_lag_api->set_lag_attribute = recordSetLagAttribute;
+        sai_lag_api->get_lag_attribute = nullGetLagAttribute;
+        g_mirror_creates.clear();
+        g_lag_sets.clear();
+        g_mirror_create_status = SAI_STATUS_SUCCESS;
+        gSwitchOrch->m_mirrorSessionHwsflowSupported = true;
+        gSwitchOrch->m_mirrorSessionSampleRateSupported = true;
+        gSwitchOrch->m_mirrorSessionTruncationSupported = true;
+        gSwitchOrch->m_lagIngressSampleMirrorSupported = true;
+        gSwitchOrch->m_lagEgressSampleMirrorSupported = true;
+    }
+    void PreTearDown() override
+    {
+        SampleBindingTest::PreTearDown();
+        *sai_mirror_api = savedMirrorApi;
+        *sai_lag_api = savedLagApi;
+    }
+    // An inactive HWSFLOW session with a resolved next hop.
+    MirrorEntry& addSession()
+    {
+        MirrorEntry entry("");
+        entry.type = MIRROR_SESSION_HWSFLOW;
+        entry.srcIp = IpAddress("10.0.0.1");
+        entry.dstIp = IpAddress("10.0.0.2");
+        entry.udpSrcPort = 6400;
+        entry.udpDstPort = 6344;
+        entry.sampleRate = 1024;
+        entry.truncateSize = 128;
+        entry.neighborInfo.portId = portOid("Ethernet8");
+        entry.neighborInfo.port.m_type = Port::PHY;
+        entry.sessionId = SAI_NULL_OBJECT_ID;
+        return gMirrorOrch->m_syncdMirrors.emplace("hws1", entry).first->second;
+    }
+    vector<FieldValueTuple> hwsflowFields()
+    {
+        return {{"mirror_session", "hws1"}, {"admin_state", "up"}};
+    }
+    uint32_t samplepacketRate(const string& port)
+    {
+        sai_attribute_t attr{};
+        attr.id = SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE;
+        EXPECT_EQ(sai_samplepacket_api->get_samplepacket_attribute(sampleOn(port), 1, &attr), SAI_STATUS_SUCCESS);
+        return attr.value.u32;
+    }
+    // Returns 0 for a samplepacket created without truncation: libsaivs has no value to return.
+    uint32_t samplepacketTruncate(const string& port)
+    {
+        sai_attribute_t attr{};
+        attr.id = SAI_SAMPLEPACKET_ATTR_TRUNCATE_SIZE;
+        return sai_samplepacket_api->get_samplepacket_attribute(sampleOn(port), 1, &attr) == SAI_STATUS_SUCCESS ?
+               attr.value.u32 : 0;
+    }
+};
+
+TEST_F(HwsflowSessionTest, SessionSamplesAndTruncatesAndSamplePacketsCarryOnlyTheSessionRate)
+{
+    auto& session = addSession();
+    ASSERT_TRUE(gMirrorOrch->activateSession("hws1", session));
+    ASSERT_EQ(g_mirror_creates.size(), 1u);
+    const auto& created = g_mirror_creates[0];
+    EXPECT_EQ(created.find(SAI_MIRROR_SESSION_ATTR_TYPE)->value.s32, SAI_MIRROR_SESSION_TYPE_SFLOW);
+    EXPECT_EQ(created.find(SAI_MIRROR_SESSION_ATTR_UDP_SRC_PORT)->value.u16, 6400);
+    EXPECT_EQ(created.find(SAI_MIRROR_SESSION_ATTR_UDP_DST_PORT)->value.u16, 6344);
+    EXPECT_EQ(created.find(SAI_MIRROR_SESSION_ATTR_GRE_PROTOCOL_TYPE), nullptr);
+    ASSERT_NE(created.find(SAI_MIRROR_SESSION_ATTR_SAMPLE_RATE), nullptr);
+    ASSERT_NE(created.find(SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE), nullptr);
+    EXPECT_EQ(created.find(SAI_MIRROR_SESSION_ATTR_SAMPLE_RATE)->value.u32, 1024u);
+    EXPECT_EQ(created.find(SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE)->value.u16, 128);
+
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", hwsflowFields()), task_success);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet4|rx", hwsflowFields()), task_success);
+    EXPECT_EQ(g_mirror_creates.size(), 1u);
+    EXPECT_EQ(sampleOn("Ethernet0"), sampleOn("Ethernet4"));
+    for (const string port : {"Ethernet0", "Ethernet4"})
+    {
+        EXPECT_EQ(samplepacketRate(port), 1024u);
+        EXPECT_EQ(samplepacketTruncate(port), 0u);
+    }
+}
+
+TEST_F(HwsflowSessionTest, BindingsShareOneSamplePacketUntilTheLastIsRemoved)
+{
+    auto& session = addSession();
+    ASSERT_TRUE(gMirrorOrch->activateSession("hws1", session));
+    const vector<string> ports{"Ethernet0", "Ethernet4", "Ethernet12", "Ethernet16", "Ethernet20"};
+    for (const auto& port : ports)
+    {
+        writeBinding(port + "|rx", hwsflowFields());
+    }
+    const auto shared = sampleOn(ports[0]);
+    ASSERT_NE(shared, SAI_NULL_OBJECT_ID);
+    for (const auto& port : ports)
+    {
+        EXPECT_EQ(sampleOn(port), shared);
+    }
+
+    sai_attribute_t attr{};
+    attr.id = SAI_SAMPLEPACKET_ATTR_SAMPLE_RATE;
+    for (size_t i = 0; i + 1 < ports.size(); i++)
+    {
+        remove(ports[i] + "|rx");
+        EXPECT_EQ(sampleOn(ports[i]), SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(sai_samplepacket_api->get_samplepacket_attribute(shared, 1, &attr), SAI_STATUS_SUCCESS);
+    }
+    remove(ports.back() + "|rx");
+    EXPECT_NE(sai_samplepacket_api->get_samplepacket_attribute(shared, 1, &attr), SAI_STATUS_SUCCESS);
+}
+
+TEST_F(HwsflowSessionTest, SessionWithoutTruncateSizeSendsNoTruncateSize)
+{
+    auto& session = addSession();
+    session.truncateSize = 0;
+    ASSERT_TRUE(gMirrorOrch->activateSession("hws1", session));
+    ASSERT_EQ(g_mirror_creates.size(), 1u);
+    EXPECT_EQ(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_TRUNCATE_SIZE), nullptr);
+    EXPECT_NE(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_SAMPLE_RATE), nullptr);
+}
+
+// activateSession returns false to ask for a retry and true when a retry will not help.
+TEST_F(HwsflowSessionTest, SessionCreateRetriesOnlyWhenTheSaiIsOutOfResources)
+{
+    const sai_status_t retried[] = {SAI_STATUS_INSUFFICIENT_RESOURCES, SAI_STATUS_TABLE_FULL, SAI_STATUS_NO_MEMORY};
+    const sai_status_t failed[] = {SAI_STATUS_NOT_SUPPORTED, SAI_STATUS_INVALID_PARAMETER, SAI_STATUS_INVALID_ATTR_VALUE_0};
+    auto& session = addSession();
+    for (sai_status_t status : retried)
+    {
+        g_mirror_create_status = status;
+        EXPECT_FALSE(gMirrorOrch->activateSession("hws1", session)) << status;
+        EXPECT_FALSE(session.status);
+    }
+    for (sai_status_t status : failed)
+    {
+        g_mirror_create_status = status;
+        EXPECT_TRUE(gMirrorOrch->activateSession("hws1", session)) << status;
+        EXPECT_FALSE(session.status);
+    }
+    EXPECT_TRUE(g_mirror_creates.empty());
+
+    g_mirror_create_status = SAI_STATUS_SUCCESS;
+    ASSERT_TRUE(gMirrorOrch->activateSession("hws1", session));
+    EXPECT_TRUE(session.status);
+    EXPECT_EQ(g_mirror_creates.size(), 1u);
+}
+
+TEST_F(HwsflowSessionTest, LagBindsTheLagObjectOnlyWhenCapable)
+{
+    auto& session = addSession();
+    session.status = true;
+    session.sessionId = 0x9000;
+    Port lag("PortChannel9", Port::LAG);
+    lag.m_lag_id = lagOid;
+    lag.m_members.insert("Ethernet0");
+    gPortsOrch->setPort(lag.m_alias, lag);
+    auto lagSet = [&](sai_attr_id_t id) {
+        for (const auto& set : g_lag_sets)
+            if (set.first == lagOid && set.second.id == id) return true;
+        return false;
+    };
+
+    // Port sampling capability is not needed when the LAG object is bound.
+    gSwitchOrch->m_portIngressSampleMirrorSupported = false;
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|rx", hwsflowFields()), task_success);
+    EXPECT_TRUE(lagSet(SAI_LAG_ATTR_INGRESS_SAMPLEPACKET_ENABLE));
+    EXPECT_TRUE(lagSet(SAI_LAG_ATTR_INGRESS_SAMPLE_MIRROR_SESSION_LIST));
+    EXPECT_EQ(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(gMirrorOrch->m_sampleBindings.at("PortChannel9|rx").attachments.count(lagOid), 1u);
+
+    g_lag_sets.clear();
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|tx", hwsflowFields()), task_success);
+    EXPECT_TRUE(lagSet(SAI_LAG_ATTR_EGRESS_SAMPLEPACKET_ENABLE));
+    EXPECT_TRUE(lagSet(SAI_LAG_ATTR_EGRESS_SAMPLE_MIRROR_SESSION_LIST));
+    EXPECT_EQ(sampleOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+
+    // LAG sampling in one direction blocks member port sampling in both, so a LAG
+    // that can sample in only one direction leaves the other direction unbound.
+    gSwitchOrch->m_portIngressSampleMirrorSupported = true;
+    gSwitchOrch->m_lagEgressSampleMirrorSupported = false;
+    remove("PortChannel9|rx");
+    remove("PortChannel9|tx");
+    g_lag_sets.clear();
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|rx", hwsflowFields()), task_success);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|tx", hwsflowFields()), task_success);
+    EXPECT_TRUE(lagSet(SAI_LAG_ATTR_INGRESS_SAMPLE_MIRROR_SESSION_LIST));
+    EXPECT_FALSE(lagSet(SAI_LAG_ATTR_EGRESS_SAMPLE_MIRROR_SESSION_LIST));
+    EXPECT_EQ(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(sampleOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+    EXPECT_TRUE(gMirrorOrch->m_sampleBindings.at("PortChannel9|tx").attachments.empty());
+    EXPECT_TRUE(gMirrorOrch->m_sampleRetries.empty());
+
+    // Without LAG sampling in either direction, the member ports are bound.
+    gSwitchOrch->m_lagIngressSampleMirrorSupported = false;
+    remove("PortChannel9|rx");
+    remove("PortChannel9|tx");
+    g_lag_sets.clear();
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|rx", hwsflowFields()), task_success);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|tx", hwsflowFields()), task_success);
+    EXPECT_TRUE(g_lag_sets.empty());
+    EXPECT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+    EXPECT_NE(sampleOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+
+    // An ERSPAN session binds the member ports.
+    gSwitchOrch->m_lagIngressSampleMirrorSupported = true;
+    gSwitchOrch->m_lagEgressSampleMirrorSupported = true;
+    remove("PortChannel9|rx");
+    remove("PortChannel9|tx");
+    g_lag_sets.clear();
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|rx", fields()), task_success);
+    EXPECT_TRUE(g_lag_sets.empty());
+    EXPECT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+}
+
+TEST_F(HwsflowSessionTest, LagMemberStaysUnboundWhereTheLagIsSampled)
+{
+    auto& session = addSession();
+    session.status = true;
+    session.sessionId = 0x9000;
+    Port member;
+    ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", member));
+    member.m_lag_member_id = 0x1b00;
+    gPortsOrch->setPort(member.m_alias, member);
+    // LAG sampling in one direction is enough to block both directions on a member.
+    gSwitchOrch->m_lagEgressSampleMirrorSupported = false;
+
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", hwsflowFields()), task_success);
+    EXPECT_EQ(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+    EXPECT_TRUE(gMirrorOrch->m_sampleRetries.empty());
+
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|tx", hwsflowFields()), task_success);
+    EXPECT_EQ(sampleOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+    EXPECT_TRUE(gMirrorOrch->m_sampleRetries.empty());
+
+    member.m_lag_member_id = SAI_NULL_OBJECT_ID;
+    gPortsOrch->setPort(member.m_alias, member);
+    gMirrorOrch->syncSampleBindings();
+    EXPECT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+    EXPECT_NE(sampleOn("Ethernet0", false), SAI_NULL_OBJECT_ID);
+}
+
+// A SAI can instead reject the LAG member create while the port samples; PortsOrch owns that path.
+TEST_F(HwsflowSessionTest, SampledPortJoiningASampledLagIsUnbound)
+{
+    auto& session = addSession();
+    session.status = true;
+    session.sessionId = 0x9000;
+    Port lag("PortChannel9", Port::LAG);
+    lag.m_lag_id = lagOid;
+    lag.m_members.insert("Ethernet0");
+    gPortsOrch->setPort(lag.m_alias, lag);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("PortChannel9|rx", hwsflowFields()), task_success);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet4|rx", hwsflowFields()), task_success);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet4|tx", hwsflowFields()), task_success);
+    ASSERT_NE(sampleOn("Ethernet4"), SAI_NULL_OBJECT_ID);
+    ASSERT_NE(sampleOn("Ethernet4", false), SAI_NULL_OBJECT_ID);
+
+    Port member;
+    ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", member));
+    member.m_lag_member_id = 0x1b04;
+    gPortsOrch->setPort(member.m_alias, member);
+    lag.m_members.insert("Ethernet4");
+    gPortsOrch->setPort(lag.m_alias, lag);
+    gMirrorOrch->updateLagMember({lag, member, true});
+
+    EXPECT_EQ(sampleOn("Ethernet4"), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(sampleOn("Ethernet4", false), SAI_NULL_OBJECT_ID);
+    EXPECT_TRUE(gMirrorOrch->m_sampleRetries.empty());
+    const auto& lagBinding = gMirrorOrch->m_sampleBindings.at("PortChannel9|rx");
+    EXPECT_EQ(lagBinding.attachments.size(), 1u);
+    EXPECT_EQ(lagBinding.attachments.count(lagOid), 1u);
+}
+
+TEST_F(HwsflowSessionTest, SessionRejectedWithoutSaiCapabilityOrWithErspanFields)
+{
+    const vector<FieldValueTuple> valid{{"type", "HWSFLOW"}, {"src_ip", "1.1.1.1"}, {"dst_ip", "2.2.2.2"},
+                                        {"sample_rate", "1024"}, {"truncate_size", "128"},
+                                        {"udp_src_port", "6400"}, {"udp_dst_port", "6344"}};
+    gSwitchOrch->m_mirrorSessionHwsflowSupported = false;
+    EXPECT_EQ(gMirrorOrch->createEntry("hws2", valid), task_invalid_entry);
+    gSwitchOrch->m_mirrorSessionHwsflowSupported = true;
+    gSwitchOrch->m_mirrorSessionSampleRateSupported = false;
+    EXPECT_EQ(gMirrorOrch->createEntry("hws2", valid), task_invalid_entry);
+    gSwitchOrch->m_mirrorSessionSampleRateSupported = true;
+    gSwitchOrch->m_mirrorSessionTruncationSupported = false;
+    EXPECT_EQ(gMirrorOrch->createEntry("hws2", valid), task_invalid_entry);
+    gSwitchOrch->m_mirrorSessionTruncationSupported = true;
+
+    gPolicerOrch->m_syncdPolicers["policer1"] = 0x1;
+    gPolicerOrch->m_policerRefCounts["policer1"] = 0;
+    for (const FieldValueTuple& field : vector<FieldValueTuple>{{"gre_type", "0x88be"}, {"policer", "policer1"},
+                                                               {"queue", "0"}, {"direction", "RX"},
+                                                               {"direction", "TX"}, {"src_port", "Ethernet0"}})
+    {
+        auto fields = valid;
+        fields.push_back(field);
+        EXPECT_EQ(gMirrorOrch->createEntry("hws2", fields), task_invalid_entry) << fvField(field);
+    }
+    EXPECT_EQ(gPolicerOrch->m_policerRefCounts["policer1"], 0);
+
+    auto withoutRate = valid;
+    withoutRate.erase(withoutRate.begin() + 3);
+    EXPECT_EQ(gMirrorOrch->createEntry("hws2", withoutRate), task_invalid_entry);
+    auto negativeRate = valid;
+    fvValue(negativeRate[3]) = "-1";
+    EXPECT_EQ(gMirrorOrch->createEntry("hws2", negativeRate), task_invalid_entry);
+    EXPECT_EQ(gMirrorOrch->createEntry("erspan2", {{"type", "ERSPAN"}, {"src_ip", "1.1.1.1"}, {"dst_ip", "2.2.2.2"},
+                                                   {"sample_rate", "1024"}}), task_invalid_entry);
+    EXPECT_FALSE(gMirrorOrch->sessionExists("hws2"));
+
+    ASSERT_EQ(gMirrorOrch->createEntry("hws2", valid), task_success);
+    const auto& session = gMirrorOrch->m_syncdMirrors.at("hws2");
+    EXPECT_EQ(session.sampleRate, 1024u);
+    EXPECT_EQ(session.truncateSize, 128u);
+    EXPECT_EQ(session.udpSrcPort, 6400);
+    EXPECT_EQ(session.udpDstPort, 6344);
+    EXPECT_EQ(gMirrorOrch->deleteEntry("hws2"), task_success);
+
+    auto withoutTruncate = valid;
+    withoutTruncate.erase(withoutTruncate.begin() + 4);
+    ASSERT_EQ(gMirrorOrch->createEntry("hws2", withoutTruncate), task_success);
+    EXPECT_EQ(gMirrorOrch->m_syncdMirrors.at("hws2").truncateSize, 128u);
+    EXPECT_EQ(gMirrorOrch->deleteEntry("hws2"), task_success);
+
+    // Without SAI truncation support, only an explicit truncate_size is rejected.
+    gSwitchOrch->m_mirrorSessionTruncationSupported = false;
+    ASSERT_EQ(gMirrorOrch->createEntry("hws2", withoutTruncate), task_success);
+    EXPECT_EQ(gMirrorOrch->m_syncdMirrors.at("hws2").truncateSize, 0u);
+    EXPECT_EQ(gMirrorOrch->deleteEntry("hws2"), task_success);
+    gSwitchOrch->m_mirrorSessionTruncationSupported = true;
+
+    // YANG defaults direction to BOTH. An HWSFLOW session accepts it and ignores it.
+    auto withBoth = valid;
+    withBoth.emplace_back("direction", "BOTH");
+    ASSERT_EQ(gMirrorOrch->createEntry("hws2", withBoth), task_success);
+    EXPECT_EQ(gMirrorOrch->deleteEntry("hws2"), task_success);
+}
+
+TEST_F(HwsflowSessionTest, BindingTakesItsRateFromTheSession)
+{
+    auto& session = addSession();
+    session.status = true;
+    session.sessionId = 0x9000;
+
+    // Only an HWSFLOW session allows a binding without a rate.
+    EXPECT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", {{"mirror_session", "export1"}, {"admin_state", "up"}}),
+              task_invalid_entry);
+
+    // A binding with its own rate or truncation is rejected on an HWSFLOW session.
+    auto withRate = hwsflowFields();
+    withRate.emplace_back("sample_rate", "512");
+    EXPECT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", withRate), task_invalid_entry);
+    auto withTruncate = hwsflowFields();
+    withTruncate.emplace_back("truncate_size", "128");
+    EXPECT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", withTruncate), task_invalid_entry);
+
+    Table(m_config_db.get(), "PORT_MIRROR_SAMPLE").set("Ethernet0|rx", hwsflowFields());
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", hwsflowFields()), task_success);
+    EXPECT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+    const auto sessionOid = gMirrorOrch->m_syncdMirrors.at("hws1").sessionId;
+    setAdmin("Ethernet0|rx", "down");
+    EXPECT_EQ(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(gMirrorOrch->m_sampleBindings.at("Ethernet0|rx").samplepacketId, SAI_NULL_OBJECT_ID);
+    setAdmin("Ethernet0|rx", "up");
+    EXPECT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(gMirrorOrch->m_syncdMirrors.at("hws1").sessionId, sessionOid);
+}
+
+// The bindings rejected above when their session is known are also rejected when it arrives later.
+TEST_F(HwsflowSessionTest, LateSessionRejectsAMismatchedBinding)
+{
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet4|rx", {{"mirror_session", "late"}, {"admin_state", "up"}}),
+              task_success);
+    MirrorEntry erspan("");
+    erspan.type = MIRROR_SESSION_ERSPAN;
+    erspan.status = true;
+    erspan.sessionId = 0x9001;
+    gMirrorOrch->m_syncdMirrors.emplace("late", erspan);
+
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx",
+                                            {{"mirror_session", "hws1"}, {"sample_rate", "512"}, {"admin_state", "up"}}),
+              task_success);
+    auto& session = addSession();
+    session.status = true;
+    session.sessionId = 0x9000;
+
+    gMirrorOrch->syncSampleBindings();
+    for (const string port : {"Ethernet4", "Ethernet0"})
+    {
+        EXPECT_EQ(sampleOn(port), SAI_NULL_OBJECT_ID);
+        EXPECT_TRUE(gMirrorOrch->m_sampleBindings.at(port + "|rx").programmingRejected);
+        EXPECT_EQ(gMirrorOrch->m_sampleRetries.count(port + "|rx"), 0u);
+    }
+}
+
+static vector<sai_attribute_t> g_mirror_sets;
+
+static sai_status_t recordSetMirrorSession(sai_object_id_t, const sai_attribute_t *attr)
+{
+    g_mirror_sets.push_back(*attr);
+    return SAI_STATUS_SUCCESS;
+}
+
+TEST_F(HwsflowSessionTest, VoqSessionExportsThroughTheRecircPortWithTheRouterMac)
+{
+    struct SwitchTypeGuard
+    {
+        string saved = gMySwitchType;
+        ~SwitchTypeGuard() { gMySwitchType = saved; gPortsOrch->m_recircPortRole.erase("Ethernet12"); }
+    } guard;
+    gMySwitchType = "voq";
+    gPortsOrch->m_recircPortRole["Ethernet12"] = Port::Role::Rec;
+    const auto recirc = portOid("Ethernet12");
+    sai_mirror_api->set_mirror_session_attribute = recordSetMirrorSession;
+    Table state(m_state_db.get(), STATE_MIRROR_SESSION_TABLE_NAME);
+
+    auto& hwsflow = addSession();
+    hwsflow.neighborInfo.mac = MacAddress("00:11:22:33:44:55");
+    MirrorEntry erspan = hwsflow;
+    erspan.type = MIRROR_SESSION_ERSPAN;
+    erspan.greType = 0x8949;
+    erspan.sampleRate = 0;
+    erspan.truncateSize = 0;
+    gMirrorOrch->m_syncdMirrors.emplace("ers1", erspan);
+
+    for (const string name : {"hws1", "ers1"})
+    {
+        SCOPED_TRACE(name);
+        auto& session = gMirrorOrch->m_syncdMirrors.at(name);
+        g_mirror_creates.clear();
+        g_mirror_sets.clear();
+        ASSERT_TRUE(gMirrorOrch->activateSession(name, session));
+        ASSERT_EQ(g_mirror_creates.size(), 1u);
+        EXPECT_EQ(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_MONITOR_PORT)->value.oid, recirc);
+        EXPECT_EQ(MacAddress(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_DST_MAC_ADDRESS)->value.mac), gMacAddress);
+        string value;
+        ASSERT_TRUE(state.hget(name, "monitor_port", value));
+        EXPECT_EQ(value, "Ethernet12");
+        ASSERT_TRUE(state.hget(name, "dst_mac", value));
+        EXPECT_EQ(value, gMacAddress.to_string());
+
+        // A new next hop keeps the recirc port and the router MAC.
+        session.neighborInfo.portId = portOid("Ethernet4");
+        session.neighborInfo.mac = MacAddress("00:11:22:33:44:66");
+        ASSERT_TRUE(gMirrorOrch->updateSessionDstPort(name, session));
+        ASSERT_TRUE(gMirrorOrch->updateSessionDstMac(name, session));
+        ASSERT_EQ(g_mirror_sets.size(), 2u);
+        for (const auto& attr : g_mirror_sets)
+        {
+            if (attr.id == SAI_MIRROR_SESSION_ATTR_MONITOR_PORT)
+                EXPECT_EQ(attr.value.oid, recirc);
+            else
+                EXPECT_EQ(MacAddress(attr.value.mac), gMacAddress);
+        }
+    }
+}
+
 class VlanFdbRecoveryTest : public SampleBindingTest
 {
 protected:
@@ -1084,6 +1589,66 @@ TEST_P(SharedExportRecoveryTest, WithdrawalSuspendsExistingAndNewMirrorRules)
 }
 
 INSTANTIATE_TEST_SUITE_P(WithdrawalPhases, SharedExportRecoveryTest, ::testing::Bool());
+
+TEST_F(HwsflowSessionTest, RecreatedSessionRecoveryUpdatesTheMonitorPort)
+{
+    auto& session = addSession();
+    const NextHopKey viaB(session.dstIp, "Ethernet8");
+    const NextHopKey viaC(session.dstIp, "Ethernet4");
+    const MacAddress mac("00:11:22:33:44:55");
+    auto routeVia = [&](const NextHopKey* nextHop) {
+        for (const auto& key : {viaB, viaC})
+        {
+            gNeighOrch->m_syncdNeighbors.erase(key);
+            gNeighOrch->m_syncdNextHops.erase(key);
+        }
+        if (nextHop)
+        {
+            session.nexthopInfo.nexthop = *nextHop;
+            gNeighOrch->m_syncdNeighbors[*nextHop].mac = mac;
+            gNeighOrch->m_syncdNextHops[*nextHop] = {SAI_NULL_OBJECT_ID, 0, 0};
+        }
+        gMirrorOrch->updateSession("hws1", session);
+    };
+    MirrorApiOverride api;
+    static vector<sai_object_id_t> monitorPorts;
+    monitorPorts.clear();
+    api.api.set_mirror_session_attribute = [](sai_object_id_t, const sai_attribute_t* attr) -> sai_status_t {
+        if (attr->id == SAI_MIRROR_SESSION_ATTR_MONITOR_PORT)
+        {
+            monitorPorts.push_back(attr->value.oid);
+        }
+        return SAI_STATUS_SUCCESS;
+    };
+    api.api.remove_mirror_session = [](sai_object_id_t) -> sai_status_t { return SAI_STATUS_SUCCESS; };
+
+    routeVia(&viaC);
+    ASSERT_TRUE(session.status);
+    ASSERT_EQ(gMirrorOrch->setSampleBinding("Ethernet0|rx", hwsflowFields()), task_success);
+    routeVia(&viaB);
+    ASSERT_EQ(monitorPorts.back(), portOid("Ethernet8"));
+
+    // Route lost, then the session is re-created on C.
+    routeVia(nullptr);
+    ASSERT_FALSE(session.status);
+    routeVia(&viaC);
+    ASSERT_TRUE(session.status);
+    ASSERT_EQ(g_mirror_creates.back().find(SAI_MIRROR_SESSION_ATTR_MONITOR_PORT)->value.oid, portOid("Ethernet4"));
+
+    // Route lost again with a failed binding detach, then the route returns to B before the retry.
+    g_fail_samplepacket_enable_set = true;
+    routeVia(nullptr);
+    ASSERT_TRUE(session.status);
+    ASSERT_EQ(gMirrorOrch->m_pendingExportDeactivations.count("hws1"), 1u);
+    g_fail_samplepacket_enable_set = false;
+    monitorPorts.clear();
+    routeVia(&viaB);
+
+    ASSERT_TRUE(session.status);
+    ASSERT_FALSE(monitorPorts.empty());
+    EXPECT_EQ(monitorPorts.back(), portOid("Ethernet8"));
+    EXPECT_NE(sampleOn("Ethernet0"), SAI_NULL_OBJECT_ID);
+}
 
     class MirrorOrchHwResourcesTest : public MirrorOrchTest
     {
