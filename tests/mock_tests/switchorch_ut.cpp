@@ -10,6 +10,9 @@
 #include "mock_response_publisher.h"
 #include "switchorch.h"
 
+#include <algorithm>
+#include <sys/timerfd.h>
+
 extern void on_switch_asic_sdk_health_event(sai_object_id_t switch_id,
                                             sai_switch_asic_sdk_health_severity_t severity,
                                             sai_timespec_t timestamp,
@@ -70,6 +73,18 @@ namespace switchorch_test
     sai_object_id_t _ut_removed_switch_tunnel;
     int _ut_remove_switch_tunnel_count;
 
+    struct TemperatureSensorReadings
+    {
+        vector<int32_t> temperatures;
+        int32_t maximum = 0;
+        int32_t average = 0;
+        map<sai_attr_id_t, sai_status_t> statuses;
+        map<sai_attr_id_t, size_t> calls;
+        vector<uint32_t> listBufferSizes;
+    };
+
+    map<sai_object_id_t, TemperatureSensorReadings> _ut_temperature_sensors;
+
     sai_status_t _ut_stub_remove_switch_tunnel(_In_ sai_object_id_t switch_tunnel_id)
     {
         _ut_removed_switch_tunnel = switch_tunnel_id;
@@ -127,6 +142,55 @@ namespace switchorch_test
         _In_ uint32_t attr_count,
         _Inout_ sai_attribute_t *attr_list)
     {
+        if (attr_count == 1 && !_ut_temperature_sensors.empty())
+        {
+            auto &attr = attr_list[0];
+            if (attr.id == SAI_SWITCH_ATTR_MAX_NUMBER_OF_TEMP_SENSORS ||
+                attr.id == SAI_SWITCH_ATTR_TEMP_LIST ||
+                attr.id == SAI_SWITCH_ATTR_MAX_TEMP ||
+                attr.id == SAI_SWITCH_ATTR_AVERAGE_TEMP)
+            {
+                auto it = _ut_temperature_sensors.find(switch_id);
+                if (it == _ut_temperature_sensors.end())
+                {
+                    ADD_FAILURE() << "Temperature query for unexpected switch " << switch_id;
+                    return SAI_STATUS_INVALID_OBJECT_ID;
+                }
+
+                auto &readings = it->second;
+                readings.calls[attr.id]++;
+                auto status = readings.statuses.find(attr.id);
+                if (status != readings.statuses.end() && status->second != SAI_STATUS_SUCCESS)
+                {
+                    return status->second;
+                }
+
+                switch (attr.id)
+                {
+                case SAI_SWITCH_ATTR_MAX_NUMBER_OF_TEMP_SENSORS:
+                    attr.value.u8 = static_cast<uint8_t>(readings.temperatures.size());
+                    break;
+                case SAI_SWITCH_ATTR_TEMP_LIST:
+                    readings.listBufferSizes.push_back(attr.value.s32list.count);
+                    if (attr.value.s32list.count < readings.temperatures.size())
+                    {
+                        attr.value.s32list.count = static_cast<uint32_t>(readings.temperatures.size());
+                        return SAI_STATUS_BUFFER_OVERFLOW;
+                    }
+                    copy(readings.temperatures.begin(), readings.temperatures.end(), attr.value.s32list.list);
+                    attr.value.s32list.count = static_cast<uint32_t>(readings.temperatures.size());
+                    break;
+                case SAI_SWITCH_ATTR_MAX_TEMP:
+                    attr.value.s32 = readings.maximum;
+                    break;
+                case SAI_SWITCH_ATTR_AVERAGE_TEMP:
+                    attr.value.s32 = readings.average;
+                    break;
+                }
+                return SAI_STATUS_SUCCESS;
+            }
+        }
+
         if (attr_count == 1 && attr_list[0].id == SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC)
         {
             if (_ut_vxlan_router_mac_get_fails)
@@ -199,11 +263,13 @@ namespace switchorch_test
         {
             TableConnector stateDbSwitchTable(m_state_db.get(), "SWITCH_CAPABILITY");
             TableConnector conf_asic_sensors(m_config_db.get(), CFG_ASIC_SENSORS_TABLE_NAME);
+            TableConnector conf_gearbox_sensors(m_config_db.get(), CFG_GEARBOX_SENSORS_TABLE_NAME);
             TableConnector app_switch_table(m_app_db.get(),  APP_SWITCH_TABLE_NAME);
             TableConnector conf_suppress_asic_sdk_health_categories(m_config_db.get(), CFG_SUPPRESS_ASIC_SDK_HEALTH_EVENT_NAME);
 
             vector<TableConnector> switch_tables = {
                 conf_asic_sensors,
+                conf_gearbox_sensors,
                 conf_suppress_asic_sdk_health_categories,
                 app_switch_table
             };
@@ -264,6 +330,368 @@ namespace switchorch_test
             ut_helper::uninitSaiApi();
         }
     };
+
+    constexpr sai_object_id_t phy1SwitchId = 0x2100000000000001;
+    constexpr sai_object_id_t phy2SwitchId = 0x2100000000000002;
+    const string asicSensorsTimer = "ASIC_SENSORS_POLL_TIMER";
+    const string gearboxSensorsTimer = "GEARBOX_SENSORS_POLL_TIMER";
+
+    struct SwitchOrchSensorsTest : public SwitchOrchTest
+    {
+        void setReadings(sai_object_id_t oid, const vector<int32_t> &temperatures,
+                         int32_t maximum, int32_t average)
+        {
+            auto &readings = _ut_temperature_sensors[oid];
+            readings.temperatures = temperatures;
+            readings.maximum = maximum;
+            readings.average = average;
+        }
+
+        void SetUp() override
+        {
+            SwitchOrchTest::SetUp();
+            _ut_temperature_sensors.clear();
+            setReadings(gSwitchId, {41, 43, 45}, 45, 43);
+            setReadings(phy1SwitchId, {51, 53}, 53, 52);
+            setReadings(phy2SwitchId, {61, 63, 65, 67}, 67, 64);
+            _ut_temperature_sensors[phy1SwitchId].statuses[SAI_SWITCH_ATTR_MAX_TEMP] = SAI_STATUS_NOT_SUPPORTED;
+            _ut_temperature_sensors[phy2SwitchId].statuses[SAI_SWITCH_ATTR_AVERAGE_TEMP] = SAI_STATUS_NOT_IMPLEMENTED;
+            _hook_sai_apis();
+
+            Table gearbox(m_app_db.get(), "_GEARBOX_TABLE");
+            gearbox.set("phy:1", {{"phy_oid", sai_serialize_object_id(phy1SwitchId)}});
+            gearbox.set("phy:2", {{"phy_oid", sai_serialize_object_id(phy2SwitchId)}});
+
+            // Only top-level PHY rows with an OID are discoverable. These OIDs
+            // deliberately do not exist in the SAI stub, so querying one fails.
+            const vector<FieldValueTuple> ignoredOid = {{"phy_oid", "oid:0xdead"}};
+            gearbox.set("phy:1:lanes:0", ignoredOid);
+            gearbox.set("phy:2:ports:0", ignoredOid);
+            gearbox.set("interface:Ethernet0", ignoredOid);
+            gearbox.set("GearboxConfigDone", ignoredOid);
+            gearbox.set("phy:3", {{"name", "not-initialized"}});
+            gearbox.set("phy:4", {{"phy_oid", ""}});
+        }
+
+        void TearDown() override
+        {
+            _unhook_sai_apis();
+            _ut_temperature_sensors.clear();
+            SwitchOrchTest::TearDown();
+        }
+
+        void configurePoller(const string &table, const string &key,
+                             const string &field, const string &value)
+        {
+            auto consumer = dynamic_cast<Consumer *>(gSwitchOrch->getExecutor(table));
+            ASSERT_NE(consumer, nullptr);
+            consumer->addToSync({{key, SET_COMMAND, {{field, value}}}});
+            static_cast<Orch *>(gSwitchOrch)->doTask();
+            EXPECT_TRUE(consumer->m_toSync.empty());
+        }
+
+        void poll(const string &timerName)
+        {
+            auto executor = dynamic_cast<ExecutableTimer *>(gSwitchOrch->getExecutor(timerName));
+            ASSERT_NE(executor, nullptr);
+            executor->execute();
+        }
+
+        void expectTimerInterval(const string &timerName, time_t seconds)
+        {
+            auto executor = dynamic_cast<ExecutableTimer *>(gSwitchOrch->getExecutor(timerName));
+            ASSERT_NE(executor, nullptr);
+            itimerspec interval{};
+            ASSERT_EQ(timerfd_gettime(executor->getSelectableTimer()->getFd(), &interval), 0);
+            EXPECT_EQ(interval.it_interval.tv_sec, seconds);
+            EXPECT_EQ(interval.it_interval.tv_nsec, 0);
+            if (seconds == 0)
+            {
+                EXPECT_EQ(interval.it_value.tv_sec, 0);
+                EXPECT_EQ(interval.it_value.tv_nsec, 0);
+            }
+            else
+            {
+                EXPECT_TRUE(interval.it_value.tv_sec != 0 || interval.it_value.tv_nsec != 0);
+            }
+        }
+
+        void expectRow(const string &tableName, const string &key,
+                       const map<string, string> &expected)
+        {
+            Table table(m_state_db.get(), tableName);
+            vector<FieldValueTuple> fields;
+            ASSERT_TRUE(table.get(key, fields)) << tableName << ":" << key;
+            map<string, string> actual(fields.begin(), fields.end());
+            EXPECT_EQ(actual, expected) << tableName << ":" << key;
+        }
+
+        void enablePollers()
+        {
+            configurePoller(CFG_ASIC_SENSORS_TABLE_NAME, ASIC_SENSORS_POLLER_STATUS, "admin_status", "enable");
+            configurePoller(CFG_GEARBOX_SENSORS_TABLE_NAME, GEARBOX_SENSORS_POLLER_STATUS, "admin_status", "enable");
+        }
+    };
+
+    TEST_F(SwitchOrchSensorsTest, DiscoversPhysAndPreservesAsicTemperatureOutput)
+    {
+        initSwitchOrch();
+
+        Table asic(m_state_db.get(), ASIC_TEMPERATURE_INFO_TABLE_NAME);
+        Table gearbox(m_state_db.get(), STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME);
+        vector<string> keys;
+        asic.getKeys(keys);
+        EXPECT_EQ(keys, vector<string>({""}));
+        gearbox.getKeys(keys);
+        sort(keys.begin(), keys.end());
+        EXPECT_EQ(keys, vector<string>({"phy:1", "phy:2"}));
+        expectRow(ASIC_TEMPERATURE_INFO_TABLE_NAME, "",
+                  {{"temperature_0", "0"}, {"temperature_1", "0"}, {"temperature_2", "0"},
+                   {"maximum_temperature", "0"}, {"average_temperature", "0"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:1",
+                  {{"temperature_0", "0"}, {"temperature_1", "0"},
+                   {"maximum_temperature", "0"}, {"average_temperature", "0"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:2",
+                  {{"temperature_0", "0"}, {"temperature_1", "0"}, {"temperature_2", "0"}, {"temperature_3", "0"},
+                   {"maximum_temperature", "0"}, {"average_temperature", "0"}});
+
+        enablePollers();
+        poll(gearboxSensorsTimer);
+        poll(asicSensorsTimer);
+        expectRow(ASIC_TEMPERATURE_INFO_TABLE_NAME, "",
+                  {{"temperature_0", "41"}, {"temperature_1", "43"}, {"temperature_2", "45"},
+                   {"maximum_temperature", "45"}, {"average_temperature", "43"}});
+        // Unsupported summaries retain their initialized value without affecting
+        // the other summary, the other PHY, or the ASIC's legacy row and fields.
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:1",
+                  {{"temperature_0", "51"}, {"temperature_1", "53"},
+                   {"maximum_temperature", "0"}, {"average_temperature", "52"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:2",
+                  {{"temperature_0", "61"}, {"temperature_1", "63"}, {"temperature_2", "65"}, {"temperature_3", "67"},
+                   {"maximum_temperature", "67"}, {"average_temperature", "0"}});
+
+        setReadings(gSwitchId, {42, 44, 46}, 46, 44);
+        setReadings(phy1SwitchId, {54, 56}, 56, 55);
+        setReadings(phy2SwitchId, {62, 64, 66, 68}, 68, 65);
+        poll(gearboxSensorsTimer);
+        poll(asicSensorsTimer);
+        expectRow(ASIC_TEMPERATURE_INFO_TABLE_NAME, "",
+                  {{"temperature_0", "42"}, {"temperature_1", "44"}, {"temperature_2", "46"},
+                   {"maximum_temperature", "46"}, {"average_temperature", "44"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:1",
+                  {{"temperature_0", "54"}, {"temperature_1", "56"},
+                   {"maximum_temperature", "0"}, {"average_temperature", "55"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:2",
+                  {{"temperature_0", "62"}, {"temperature_1", "64"}, {"temperature_2", "66"}, {"temperature_3", "68"},
+                   {"maximum_temperature", "68"}, {"average_temperature", "0"}});
+
+        for (auto oid : {gSwitchId, phy1SwitchId, phy2SwitchId})
+        {
+            auto &readings = _ut_temperature_sensors[oid];
+            EXPECT_EQ(readings.calls[SAI_SWITCH_ATTR_MAX_NUMBER_OF_TEMP_SENSORS], 1U);
+            EXPECT_EQ(readings.listBufferSizes, vector<uint32_t>(3, static_cast<uint32_t>(readings.temperatures.size())));
+            EXPECT_EQ(readings.calls[SAI_SWITCH_ATTR_MAX_TEMP], oid == phy1SwitchId ? 1U : 2U);
+            EXPECT_EQ(readings.calls[SAI_SWITCH_ATTR_AVERAGE_TEMP], oid == phy2SwitchId ? 1U : 2U);
+        }
+    }
+
+    TEST_F(SwitchOrchSensorsTest, PollerEnableDisableAndIntervalsAreIndependent)
+    {
+        initSwitchOrch();
+        auto asicCalls = _ut_temperature_sensors[gSwitchId].calls;
+        auto phy1Calls = _ut_temperature_sensors[phy1SwitchId].calls;
+        auto phy2Calls = _ut_temperature_sensors[phy2SwitchId].calls;
+        poll(asicSensorsTimer);
+        poll(gearboxSensorsTimer);
+        EXPECT_EQ(_ut_temperature_sensors[gSwitchId].calls, asicCalls);
+        EXPECT_EQ(_ut_temperature_sensors[phy1SwitchId].calls, phy1Calls);
+        EXPECT_EQ(_ut_temperature_sensors[phy2SwitchId].calls, phy2Calls);
+        expectTimerInterval(asicSensorsTimer, 0);
+        expectTimerInterval(gearboxSensorsTimer, 0);
+
+        // An ASIC setting in the gearbox table (and vice versa) is ignored.
+        configurePoller(CFG_GEARBOX_SENSORS_TABLE_NAME, ASIC_SENSORS_POLLER_STATUS, "admin_status", "enable");
+        configurePoller(CFG_ASIC_SENSORS_TABLE_NAME, GEARBOX_SENSORS_POLLER_INTERVAL, "interval", "1");
+        expectTimerInterval(asicSensorsTimer, 0);
+        expectTimerInterval(gearboxSensorsTimer, 0);
+
+        configurePoller(CFG_ASIC_SENSORS_TABLE_NAME, ASIC_SENSORS_POLLER_INTERVAL, "interval", "13");
+        configurePoller(CFG_ASIC_SENSORS_TABLE_NAME, ASIC_SENSORS_POLLER_STATUS, "admin_status", "enable");
+        poll(asicSensorsTimer);
+        poll(gearboxSensorsTimer);
+        expectTimerInterval(asicSensorsTimer, 13);
+        expectTimerInterval(gearboxSensorsTimer, 0);
+        EXPECT_EQ(_ut_temperature_sensors[gSwitchId].calls[SAI_SWITCH_ATTR_TEMP_LIST], 2U);
+        EXPECT_EQ(_ut_temperature_sensors[phy1SwitchId].calls, phy1Calls);
+        EXPECT_EQ(_ut_temperature_sensors[phy2SwitchId].calls, phy2Calls);
+
+        configurePoller(CFG_GEARBOX_SENSORS_TABLE_NAME, GEARBOX_SENSORS_POLLER_INTERVAL, "interval", "7");
+        configurePoller(CFG_GEARBOX_SENSORS_TABLE_NAME, GEARBOX_SENSORS_POLLER_STATUS, "admin_status", "enable");
+        poll(gearboxSensorsTimer);
+        expectTimerInterval(asicSensorsTimer, 13);
+        expectTimerInterval(gearboxSensorsTimer, 7);
+
+        // Interval changes are applied by that poller's next callback only.
+        configurePoller(CFG_GEARBOX_SENSORS_TABLE_NAME, GEARBOX_SENSORS_POLLER_INTERVAL, "interval", "19");
+        phy1Calls = _ut_temperature_sensors[phy1SwitchId].calls;
+        phy2Calls = _ut_temperature_sensors[phy2SwitchId].calls;
+        poll(asicSensorsTimer);
+        expectTimerInterval(asicSensorsTimer, 13);
+        expectTimerInterval(gearboxSensorsTimer, 7);
+        EXPECT_EQ(_ut_temperature_sensors[phy1SwitchId].calls, phy1Calls);
+        EXPECT_EQ(_ut_temperature_sensors[phy2SwitchId].calls, phy2Calls);
+        poll(gearboxSensorsTimer);
+        expectTimerInterval(gearboxSensorsTimer, 19);
+
+        configurePoller(CFG_ASIC_SENSORS_TABLE_NAME, ASIC_SENSORS_POLLER_INTERVAL, "interval", "23");
+        asicCalls = _ut_temperature_sensors[gSwitchId].calls;
+        poll(gearboxSensorsTimer);
+        expectTimerInterval(asicSensorsTimer, 13);
+        expectTimerInterval(gearboxSensorsTimer, 19);
+        EXPECT_EQ(_ut_temperature_sensors[gSwitchId].calls, asicCalls);
+        poll(asicSensorsTimer);
+        expectTimerInterval(asicSensorsTimer, 23);
+
+        // Disabling ASIC polling must leave both PHYs polling at their interval.
+        configurePoller(CFG_ASIC_SENSORS_TABLE_NAME, ASIC_SENSORS_POLLER_STATUS, "admin_status", "disable");
+        asicCalls = _ut_temperature_sensors[gSwitchId].calls;
+        setReadings(gSwitchId, {42, 44, 46}, 46, 44);
+        setReadings(phy1SwitchId, {54, 56}, 56, 55);
+        setReadings(phy2SwitchId, {62, 64, 66, 68}, 68, 65);
+        poll(asicSensorsTimer);
+        poll(gearboxSensorsTimer);
+        expectTimerInterval(asicSensorsTimer, 0);
+        expectTimerInterval(gearboxSensorsTimer, 19);
+        EXPECT_EQ(_ut_temperature_sensors[gSwitchId].calls, asicCalls);
+        expectRow(ASIC_TEMPERATURE_INFO_TABLE_NAME, "",
+                  {{"temperature_0", "41"}, {"temperature_1", "43"}, {"temperature_2", "45"},
+                   {"maximum_temperature", "45"}, {"average_temperature", "43"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:1",
+                  {{"temperature_0", "54"}, {"temperature_1", "56"},
+                   {"maximum_temperature", "0"}, {"average_temperature", "55"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:2",
+                  {{"temperature_0", "62"}, {"temperature_1", "64"}, {"temperature_2", "66"}, {"temperature_3", "68"},
+                   {"maximum_temperature", "68"}, {"average_temperature", "0"}});
+
+        // Re-enable ASIC polling, disable gearbox polling, and retain intervals.
+        configurePoller(CFG_ASIC_SENSORS_TABLE_NAME, ASIC_SENSORS_POLLER_STATUS, "admin_status", "enable");
+        configurePoller(CFG_GEARBOX_SENSORS_TABLE_NAME, GEARBOX_SENSORS_POLLER_STATUS, "admin_status", "disable");
+        phy1Calls = _ut_temperature_sensors[phy1SwitchId].calls;
+        phy2Calls = _ut_temperature_sensors[phy2SwitchId].calls;
+        setReadings(phy1SwitchId, {71, 73}, 73, 72);
+        setReadings(phy2SwitchId, {81, 83, 85, 87}, 87, 84);
+        poll(gearboxSensorsTimer);
+        poll(asicSensorsTimer);
+        expectTimerInterval(asicSensorsTimer, 23);
+        expectTimerInterval(gearboxSensorsTimer, 0);
+        EXPECT_EQ(_ut_temperature_sensors[phy1SwitchId].calls, phy1Calls);
+        EXPECT_EQ(_ut_temperature_sensors[phy2SwitchId].calls, phy2Calls);
+        expectRow(ASIC_TEMPERATURE_INFO_TABLE_NAME, "",
+                  {{"temperature_0", "42"}, {"temperature_1", "44"}, {"temperature_2", "46"},
+                   {"maximum_temperature", "46"}, {"average_temperature", "44"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:1",
+                  {{"temperature_0", "54"}, {"temperature_1", "56"},
+                   {"maximum_temperature", "0"}, {"average_temperature", "55"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:2",
+                  {{"temperature_0", "62"}, {"temperature_1", "64"}, {"temperature_2", "66"}, {"temperature_3", "68"},
+                   {"maximum_temperature", "68"}, {"average_temperature", "0"}});
+
+        configurePoller(CFG_GEARBOX_SENSORS_TABLE_NAME, GEARBOX_SENSORS_POLLER_STATUS, "admin_status", "enable");
+        poll(gearboxSensorsTimer);
+        expectTimerInterval(asicSensorsTimer, 23);
+        expectTimerInterval(gearboxSensorsTimer, 19);
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:1",
+                  {{"temperature_0", "71"}, {"temperature_1", "73"},
+                   {"maximum_temperature", "0"}, {"average_temperature", "72"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:2",
+                  {{"temperature_0", "81"}, {"temperature_1", "83"}, {"temperature_2", "85"}, {"temperature_3", "87"},
+                   {"maximum_temperature", "87"}, {"average_temperature", "0"}});
+    }
+
+    TEST_F(SwitchOrchSensorsTest, UnsupportedAsicSummariesDoNotDisablePhyReadings)
+    {
+        _ut_temperature_sensors[gSwitchId].statuses[SAI_SWITCH_ATTR_MAX_TEMP] = SAI_STATUS_NOT_SUPPORTED;
+        _ut_temperature_sensors[gSwitchId].statuses[SAI_SWITCH_ATTR_AVERAGE_TEMP] = SAI_STATUS_NOT_IMPLEMENTED;
+        _ut_temperature_sensors[phy1SwitchId].statuses.clear();
+        _ut_temperature_sensors[phy2SwitchId].statuses.clear();
+        initSwitchOrch();
+        enablePollers();
+        for (int i = 0; i < 2; i++)
+        {
+            poll(asicSensorsTimer);
+            poll(gearboxSensorsTimer);
+        }
+        expectRow(ASIC_TEMPERATURE_INFO_TABLE_NAME, "",
+                  {{"temperature_0", "41"}, {"temperature_1", "43"}, {"temperature_2", "45"},
+                   {"maximum_temperature", "0"}, {"average_temperature", "0"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:1",
+                  {{"temperature_0", "51"}, {"temperature_1", "53"},
+                   {"maximum_temperature", "53"}, {"average_temperature", "52"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:2",
+                  {{"temperature_0", "61"}, {"temperature_1", "63"}, {"temperature_2", "65"}, {"temperature_3", "67"},
+                   {"maximum_temperature", "67"}, {"average_temperature", "64"}});
+        for (auto attr : {SAI_SWITCH_ATTR_MAX_TEMP, SAI_SWITCH_ATTR_AVERAGE_TEMP})
+        {
+            EXPECT_EQ(_ut_temperature_sensors[gSwitchId].calls[attr], 1U);
+            EXPECT_EQ(_ut_temperature_sensors[phy1SwitchId].calls[attr], 2U);
+            EXPECT_EQ(_ut_temperature_sensors[phy2SwitchId].calls[attr], 2U);
+        }
+    }
+
+    struct SwitchOrchUnsupportedSensorsTest : public SwitchOrchSensorsTest,
+                                            public ::testing::WithParamInterface<sai_status_t>
+    {
+    };
+
+    TEST_P(SwitchOrchUnsupportedSensorsTest, UnsupportedCountDoesNotAffectOtherDevices)
+    {
+        _ut_temperature_sensors[phy1SwitchId].statuses[SAI_SWITCH_ATTR_MAX_NUMBER_OF_TEMP_SENSORS] = GetParam();
+        initSwitchOrch();
+        enablePollers();
+        for (int i = 0; i < 2; i++)
+        {
+            poll(gearboxSensorsTimer);
+            poll(asicSensorsTimer);
+        }
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:1",
+                  {{"maximum_temperature", "0"}, {"average_temperature", "52"}});
+        expectRow(STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME, "phy:2",
+                  {{"temperature_0", "61"}, {"temperature_1", "63"}, {"temperature_2", "65"}, {"temperature_3", "67"},
+                   {"maximum_temperature", "67"}, {"average_temperature", "0"}});
+        expectRow(ASIC_TEMPERATURE_INFO_TABLE_NAME, "",
+                  {{"temperature_0", "41"}, {"temperature_1", "43"}, {"temperature_2", "45"},
+                   {"maximum_temperature", "45"}, {"average_temperature", "43"}});
+        EXPECT_EQ(_ut_temperature_sensors[phy1SwitchId].calls[SAI_SWITCH_ATTR_MAX_NUMBER_OF_TEMP_SENSORS], 1U);
+        EXPECT_EQ(_ut_temperature_sensors[phy1SwitchId].calls[SAI_SWITCH_ATTR_TEMP_LIST], 0U);
+        EXPECT_EQ(_ut_temperature_sensors[phy1SwitchId].calls[SAI_SWITCH_ATTR_AVERAGE_TEMP], 2U);
+        EXPECT_EQ(_ut_temperature_sensors[phy2SwitchId].calls[SAI_SWITCH_ATTR_TEMP_LIST], 3U);
+        EXPECT_EQ(_ut_temperature_sensors[gSwitchId].calls[SAI_SWITCH_ATTR_TEMP_LIST], 3U);
+    }
+
+    INSTANTIATE_TEST_SUITE_P(UnsupportedSensorCount, SwitchOrchUnsupportedSensorsTest,
+                            ::testing::Values(SAI_STATUS_NOT_SUPPORTED, SAI_STATUS_NOT_IMPLEMENTED,
+                                              SAI_STATUS_ATTR_NOT_SUPPORTED_0, SAI_STATUS_ATTR_NOT_IMPLEMENTED_0));
+
+    TEST_F(SwitchOrchSensorsTest, NoPhysLeavesAsicPollingUnchanged)
+    {
+        Table gearbox(m_app_db.get(), "_GEARBOX_TABLE");
+        gearbox.del("phy:1");
+        gearbox.del("phy:2");
+        initSwitchOrch();
+        enablePollers();
+        poll(gearboxSensorsTimer);
+        poll(asicSensorsTimer);
+
+        Table temperatures(m_state_db.get(), STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME);
+        vector<string> keys;
+        temperatures.getKeys(keys);
+        EXPECT_TRUE(keys.empty());
+        EXPECT_TRUE(_ut_temperature_sensors[phy1SwitchId].calls.empty());
+        EXPECT_TRUE(_ut_temperature_sensors[phy2SwitchId].calls.empty());
+        expectRow(ASIC_TEMPERATURE_INFO_TABLE_NAME, "",
+                  {{"temperature_0", "41"}, {"temperature_1", "43"}, {"temperature_2", "45"},
+                   {"maximum_temperature", "45"}, {"average_temperature", "43"}});
+    }
 
     TEST_F(SwitchOrchTest, SwitchOrchTestSuppressCategories)
     {
