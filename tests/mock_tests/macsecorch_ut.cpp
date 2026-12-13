@@ -176,6 +176,20 @@ namespace macsecorch_test
                 reinterpret_cast<PortsOrch *>(fake_ports_orch_buf);
             ::new (&fake_ports->m_portList)
                 std::map<std::string, swss::Port>();
+            ::new (&fake_ports->m_portListLaneMap)
+                std::map<std::set<uint32_t>, sai_object_id_t>();
+            ::new (&fake_ports->m_gearboxTable)
+                std::unique_ptr<swss::Table>();
+            ::new (&fake_ports->m_gearboxPhyMap)
+                std::map<int, gearbox_phy_t>();
+            ::new (&fake_ports->m_gearboxInterfaceMap)
+                std::map<std::string, gearbox_interface_t>();
+            ::new (&fake_ports->m_gearboxLaneMap)
+                std::map<int, gearbox_lane_t>();
+            ::new (&fake_ports->m_gearboxPortMap)
+                std::map<std::string, gearbox_port_t>();
+            ::new (&fake_ports->m_gearboxPortListLaneMap)
+                std::map<sai_object_id_t, std::tuple<sai_object_id_t, sai_object_id_t>>();
             swss::Port p;
             p.m_alias   = kPortName;
             p.m_port_id = 0x1000000000000abcULL;
@@ -211,6 +225,13 @@ namespace macsecorch_test
                 auto *fake_ports =
                     reinterpret_cast<PortsOrch *>(fake_ports_orch_buf);
                 fake_ports->m_portList.~map();
+                fake_ports->m_portListLaneMap.~map();
+                fake_ports->m_gearboxTable.~unique_ptr();
+                fake_ports->m_gearboxPhyMap.~map();
+                fake_ports->m_gearboxInterfaceMap.~map();
+                fake_ports->m_gearboxLaneMap.~map();
+                fake_ports->m_gearboxPortMap.~map();
+                fake_ports->m_gearboxPortListLaneMap.~map();
                 std::free(fake_ports_orch_buf);
                 fake_ports_orch_buf = nullptr;
             }
