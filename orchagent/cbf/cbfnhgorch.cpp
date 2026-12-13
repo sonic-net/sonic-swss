@@ -24,6 +24,34 @@ CbfNhgOrch::CbfNhgOrch(DBConnector *db, string tableName) : NhgOrchCommon(db, ta
 }
 
 /*
+ * Purpose: Re-point the members that reference an NhgOrch group by its SAI ID
+ *          after that ID changed.
+ *
+ * Params:  IN nhg_index - The member NHG whose SAI ID changed.
+ *
+ * Returns: true, if every such member was re-pointed,
+ *          false, otherwise.
+ */
+bool CbfNhgOrch::updateNhgMembers(const string &nhg_index)
+{
+    SWSS_LOG_ENTER();
+
+    bool success = true;
+
+    for (auto &it : m_syncdNextHopGroups)
+    {
+        if (!it.second.nhg->updateMemberNhgId(nhg_index))
+        {
+            SWSS_LOG_ERROR("Failed to update CBF next hop group %s after NHG %s "
+                           "changed", it.first.c_str(), nhg_index.c_str());
+            success = false;
+        }
+    }
+
+    return success;
+}
+
+/*
  * Purpose:     Perform the operations requested by APPL_DB users.
  *
  * Description: Iterate over the untreated operations list and resolve them.
@@ -439,6 +467,30 @@ bool CbfNhg::hasSameMembers(const vector<string> &members) const
     }
 
     return true;
+}
+
+/*
+ * Purpose: Set the member that is the given NhgOrch group to the group's
+ *          current SAI ID.
+ *
+ * Params:  IN nhg_index - The member NHG whose SAI ID changed.
+ *
+ * Returns: true, if there is no such synced member or it was set,
+ *          false, otherwise.
+ */
+bool CbfNhg::updateMemberNhgId(const string &nhg_index)
+{
+    SWSS_LOG_ENTER();
+
+    auto member = m_members.find(nhg_index);
+    if (member == m_members.end() || !member->second.isSynced())
+    {
+        return true;
+    }
+
+    /* m_temp_nhgs is left alone: update() uses it to tell that a temporary
+     * member group was promoted, and sets the attribute once more then. */
+    return member->second.updateNhAttr();
 }
 
 /*

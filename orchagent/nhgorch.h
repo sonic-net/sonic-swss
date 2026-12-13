@@ -364,4 +364,10 @@ private:
     unordered_map<string, NhgEntry<ProtNhg>> m_protNhgs;
     /* Replace a group whose update changes its SAI ID. */
     bool replaceNhg(const string &index, const NextHopGroupKey &nhg_key);
+    /* Replace the group at index with nhg, which is not synced yet. */
+    bool replaceNhg(const string &index, unique_ptr<NextHopGroup> nhg);
+
+    /* Point the protection and class-based group members that are the NHG
+     * at nhg_index at its current SAI ID. False if any could not follow. */
+    bool updateNhgFollowers(const string &nhg_index);
 };

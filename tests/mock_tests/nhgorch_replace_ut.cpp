@@ -27,6 +27,8 @@ using namespace swss;
 
 EXTERN_MOCK_FNS
 
+extern CbfNhgOrch *gCbfNhgOrch;
+
 namespace nhgorch_replace_test
 {
 
@@ -61,6 +63,7 @@ protected:
     const IpPrefix pfx{"99.99.98.0/24"};
     const Label label = 3001;
     const string index{"test_replace_nhg"};
+    const string m_cbf_index{"test_replace_cbf"};
 
     void PostSetUp() override
     {
@@ -129,6 +132,10 @@ protected:
 
     void PreTearDown() override
     {
+        if (gCbfNhgOrch)
+        {
+            dropCbf(m_cbf_index);
+        }
         cleanup();
         RestoreSaiApis();
         DEINIT_SAI_API_MOCK(mpls);
@@ -147,6 +154,29 @@ protected:
         /* One reference: the route below. */
         gNhgOrch->m_syncdNextHopGroups.emplace(index, NhgEntry<NextHopGroup>(std::move(nhg), 1));
         gRouteOrch->m_syncdRoutes[gVirtualRouterId][pfx].nhg_index = index;
+    }
+
+    /* A synced class-based group with the group at index as its one member. */
+    void seedCbf(const string &cbf_index, sai_object_id_t member_oid)
+    {
+        ASSERT_EQ(gCbfNhgOrch, nullptr);
+        gCbfNhgOrch = new CbfNhgOrch(m_app_db.get(), APP_CLASS_BASED_NEXT_HOP_GROUP_TABLE_NAME);
+        auto cbf = std::make_unique<CbfNhg>(cbf_index, vector<string>{index}, "");
+        cbf->m_id = 0x7100;
+        /* Takes a reference on the group. */
+        cbf->m_members.at(index).sync(member_oid);
+        gCbfNhgOrch->m_syncdNextHopGroups.emplace(cbf_index, NhgEntry<CbfNhg>(std::move(cbf)));
+    }
+
+    /* Drop it without the SAI removal, which needs NhgMapOrch. */
+    void dropCbf(const string &cbf_index)
+    {
+        auto &cbf = *gCbfNhgOrch->m_syncdNextHopGroups.at(cbf_index).nhg;
+        cbf.m_members.at(index).remove();
+        cbf.m_id = SAI_NULL_OBJECT_ID;
+        gCbfNhgOrch->m_syncdNextHopGroups.clear();
+        delete gCbfNhgOrch;
+        gCbfNhgOrch = nullptr;
     }
 
     void cleanup()
@@ -508,6 +538,70 @@ TEST_F(NhgOrchReplaceTest, KeepsTheOldGroupWhenALabelRouteCannotMove)
     EXPECT_EQ(gNhgOrch->m_syncdNextHopGroups.at(index).nhg->getId(), nh1_oid);
     EXPECT_EQ(gNeighOrch->m_syncdNextHops[nh1].ref_count, 1);
     EXPECT_EQ(gNeighOrch->m_syncdNextHops[nh2].ref_count, 0);
+}
+
+/* A class-based group member programs the group's SAI ID itself: it follows
+ * the new ID while the old next hop is still referenced. */
+TEST_F(NhgOrchReplaceTest, ClassBasedGroupMembersFollowTheNewId)
+{
+    ASSERT_NO_FATAL_FAILURE(seed());
+    const sai_object_id_t cbf_member_oid = 0x7200;
+    const string &cbf_index = m_cbf_index;
+
+    ASSERT_NO_FATAL_FAILURE(seedCbf(cbf_index, cbf_member_oid));
+    ASSERT_EQ(gNhgOrch->m_syncdNextHopGroups.at(index).ref_count, 2u);
+
+    sai_object_id_t member_nh_oid = SAI_NULL_OBJECT_ID;
+    int nh1_refs_at_set = -1;
+    EXPECT_CALL(*mock_sai_next_hop_group_api, set_next_hop_group_member_attribute(cbf_member_oid, _))
+        .WillOnce([&](sai_object_id_t, const sai_attribute_t *attr) {
+            EXPECT_EQ(attr->id, SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID);
+            member_nh_oid = attr->value.oid;
+            nh1_refs_at_set = gNeighOrch->m_syncdNextHops[nh1].ref_count;
+            return SAI_STATUS_SUCCESS;
+        });
+
+    EXPECT_TRUE(gNhgOrch->replaceNhg(index, NextHopGroupKey("10.0.0.2@Ethernet4", string(""))));
+
+    EXPECT_EQ(member_nh_oid, nh2_oid);
+    EXPECT_EQ(nh1_refs_at_set, 1);
+    EXPECT_EQ(g_route_set_oid, nh2_oid);
+    EXPECT_EQ(gNeighOrch->m_syncdNextHops[nh1].ref_count, 0);
+    testing::Mock::VerifyAndClearExpectations(mock_sai_next_hop_group_api);
+
+}
+
+/* A class-based member that cannot follow keeps everything on the old group. */
+TEST_F(NhgOrchReplaceTest, KeepsTheOldGroupWhenAClassBasedMemberCannotFollow)
+{
+    ASSERT_NO_FATAL_FAILURE(seed());
+    const sai_object_id_t cbf_member_oid = 0x7200;
+    const string &cbf_index = m_cbf_index;
+
+    ASSERT_NO_FATAL_FAILURE(seedCbf(cbf_index, cbf_member_oid));
+
+    vector<sai_object_id_t> member_nh_oids;
+    EXPECT_CALL(*mock_sai_next_hop_group_api, set_next_hop_group_member_attribute(cbf_member_oid, _))
+        .WillOnce([&](sai_object_id_t, const sai_attribute_t *attr) {
+            member_nh_oids.push_back(attr->value.oid);
+            return SAI_STATUS_FAILURE;
+        })
+        .WillOnce([&](sai_object_id_t, const sai_attribute_t *attr) {
+            member_nh_oids.push_back(attr->value.oid);
+            return SAI_STATUS_SUCCESS;
+        });
+
+    EXPECT_FALSE(gNhgOrch->replaceNhg(index, NextHopGroupKey("10.0.0.2@Ethernet4", string(""))));
+
+    EXPECT_EQ(member_nh_oids, (vector<sai_object_id_t>{nh2_oid, nh1_oid}));
+    /* The route moved, then moved back. */
+    EXPECT_EQ(g_route_set_calls, 2);
+    EXPECT_EQ(g_route_set_oid, nh1_oid);
+    EXPECT_EQ(gNhgOrch->m_syncdNextHopGroups.at(index).nhg->getId(), nh1_oid);
+    EXPECT_EQ(gNeighOrch->m_syncdNextHops[nh1].ref_count, 1);
+    EXPECT_EQ(gNeighOrch->m_syncdNextHops[nh2].ref_count, 0);
+    testing::Mock::VerifyAndClearExpectations(mock_sai_next_hop_group_api);
+
 }
 
 } // namespace nhgorch_replace_test
