@@ -208,6 +208,11 @@ std::map<int, gearbox_phy_t> GearboxUtils::loadPhyMap(Table *gearboxTable)
     return gearboxPhyMap;
 }
 
+/*
+ * Load gearbox interface records from APPL_DB, keyed by alias to support breakout ports
+ * where multiple interfaces share the same numeric index. Falls back to the numeric
+ * index as key when no alias is configured.
+ */
 std::map<std::string, gearbox_interface_t> GearboxUtils::loadInterfaceMap(Table *gearboxTable)
 {
     std::vector<FieldValueTuple> ovalues;
@@ -235,6 +240,8 @@ std::map<std::string, gearbox_interface_t> GearboxUtils::loadInterfaceMap(Table 
             gearboxTable->get(k, ovalues);
             for (auto &val : ovalues)
             {
+                // name and alias identify the interface for breakout configs
+                // where multiple interfaces share the same numeric index.
                 if (val.first == "name")
                 {
                     interface.name = val.second;
@@ -288,6 +295,8 @@ std::map<std::string, gearbox_interface_t> GearboxUtils::loadInterfaceMap(Table 
                     interface.tx_firs[val.first] = val.second;
                 }
             }
+            // Use alias as map key so breakout interfaces with shared indices
+            // remain distinct; fall back to numeric index for legacy configs
             std::string key = interface.alias.empty()
                 ? std::to_string(interface.index)
                 : interface.alias;
@@ -365,6 +374,11 @@ std::map<int, gearbox_lane_t> GearboxUtils::loadLaneMap(Table *gearboxTable)
     return gearboxLaneMap;
 }
 
+/*
+ * Load gearbox port configuration from APPL_DB, keyed by alias (or index as fallback).
+ * Each "ports" record is parsed into a gearbox_port_t with system-side, line-side, and
+ * advertisement attributes.
+ */
 std::map<std::string, gearbox_port_t> GearboxUtils::loadPortMap(Table *gearboxTable)
 {
     std::vector<FieldValueTuple> ovalues;
@@ -392,6 +406,8 @@ std::map<std::string, gearbox_port_t> GearboxUtils::loadPortMap(Table *gearboxTa
             gearboxTable->get(k, ovalues);
             for (auto &val : ovalues)
             {
+                // name and alias identify the port for breakout configs
+                // where multiple ports share the same numeric index.
                 if (val.first == "name")
                 {
                     port.name = val.second;
@@ -494,6 +510,8 @@ std::map<std::string, gearbox_port_t> GearboxUtils::loadPortMap(Table *gearboxTa
                     port.line_adver_media_type = val.second;
                 }
             }
+            // Use alias as map key so breakout ports with shared indices
+            // remain distinct; fall back to numeric index for legacy configs.
             std::string key = port.alias.empty()
                 ? std::to_string(port.index)
                 : port.alias;
