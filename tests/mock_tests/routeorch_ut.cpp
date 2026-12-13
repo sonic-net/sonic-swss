@@ -1034,6 +1034,28 @@ namespace routeorch_test
         ASSERT_EQ(current_set_count, set_route_count);
     }
 
+    TEST_F(RouteOrchTest, RouteOrchDropDelForUnknownVrf)
+    {
+        ASSERT_FALSE(gVrfOrch->isVRFexists("Vrf_unknown"));
+
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"Vrf_unknown:2.0.0.0/30", "DEL", {}});
+        entries.push_back({"Vrf_unknown:3.0.0.0/30", "SET", { {"protocol", "kernel"},
+                                                               {"nexthop", "0.0.0.0"},
+                                                               {"ifname", "Ethernet0"}}});
+        auto consumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        consumer->addToSync(entries);
+
+        auto current_create_count = create_route_count;
+        auto current_remove_count = remove_route_count;
+
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        ASSERT_EQ(consumer->m_toSync.count("Vrf_unknown:2.0.0.0/30"), 0u);
+        ASSERT_EQ(consumer->m_toSync.count("Vrf_unknown:3.0.0.0/30"), 1u);
+        ASSERT_EQ(current_create_count, create_route_count);
+        ASSERT_EQ(current_remove_count, remove_route_count);
+    }
+
     TEST_F(RouteOrchTest, RouteOrchTestVrfRoute)
     {
         std::deque<KeyOpFieldsValuesTuple> entries;
