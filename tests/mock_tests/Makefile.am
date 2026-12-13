@@ -80,6 +80,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 warmrestartassist_ut.cpp \
                 test_failure_handling.cpp \
                 switchorch_ut.cpp \
+                switchorch/switchorch_trimming_ut.cpp \
                 warmrestarthelper_ut.cpp \
                 neighorch_ut.cpp \
                 dashenifwdorch_ut.cpp \

@@ -32,7 +32,7 @@ public:
         struct {
             sai_uint8_t value;
             bool is_set = false;
-        } cache;
+        } cache; // Configured value: TC is not programmed to SAI in symmetric DSCP mode
 
         sai_uint8_t value;
         bool is_set = false;
