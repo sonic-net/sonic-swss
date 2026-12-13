@@ -266,7 +266,7 @@ void NhgOrch::doTask(Consumer& consumer)
                 * to be kept in the sync list so we keep trying to create the
                 * actual group when there are enough resources.
                 */
-                if (gRouteOrch->getNhgCount() + NextHopGroup::getSyncedCount() >= gRouteOrch->getMaxNhgCount())
+                if (isNhgTableFull(nhg_key, is_recursive))
                 {
                     SWSS_LOG_DEBUG("Next hop group count reached its limit.");
 
@@ -339,8 +339,7 @@ void NhgOrch::doTask(Consumer& consumer)
                  * resources yet, we have to skip it until we have enough
                  * resources.
                  */
-                if (nhg_ptr->isTemp() &&
-                    (gRouteOrch->getNhgCount() + NextHopGroup::getSyncedCount() >= gRouteOrch->getMaxNhgCount()))
+                if (nhg_ptr->isTemp() && isNhgTableFull(nhg_key, is_recursive))
                 {
                     /*
                      * If the group was updated in such way that the previously
@@ -898,15 +897,99 @@ size_t NhgOrch::getKeptSingleNextHopGroupCount() const
 
     for (const auto &it : m_syncdNextHopGroups)
     {
-        const auto &nhg = it.second.nhg;
-
-        if (nhg->isSynced() && !nhg->isRecursive() && nhg->getSize() == 1 && nhg->usesGroupObject())
+        if (it.second.nhg->keepsGroupObjectForOneNextHop())
         {
             count++;
         }
     }
 
     return count;
+}
+
+/*
+ * Purpose:     Tell whether a group for nhg_key has to wait for a group entry.
+ * Description: A group that shrank to one next hop keeps its SAI group object.
+ *              When the table is full and the new group needs a group object,
+ *              one such group is replaced by its next hop first, which frees
+ *              its entry. Groups no route uses go first: they need no route
+ *              move. A group of one next hop needs no group object; the table
+ *              being full is reported for it as before.
+ * Params:      IN  nhg_key      - The key of the group to create or promote.
+ *              IN  is_recursive - Whether that group is recursive.
+ * Returns:     true, if the table is full;
+ *              false, if there is room for one more group object.
+ */
+bool NhgOrch::isNhgTableFull(const NextHopGroupKey &nhg_key, bool is_recursive)
+{
+    SWSS_LOG_ENTER();
+
+    auto full = []() {
+        return gRouteOrch->getNhgCount() + NextHopGroup::getSyncedCount() >= gRouteOrch->getMaxNhgCount();
+    };
+
+    if (!full())
+    {
+        return false;
+    }
+
+    if (nhg_key.getSize() <= 1 && !is_recursive)
+    {
+        return true;
+    }
+
+    /* A group that could not be synced yet would not use the freed entry. */
+    bool installable = false;
+    for (const auto &nh : nhg_key.getNextHops())
+    {
+        NextHopKey ip_nh(nh.ip_address, nh.alias);
+        if (gNeighOrch->isNeighborResolved(ip_nh) && !gNeighOrch->isNextHopFlagSet(ip_nh, NHFLAGS_IFDOWN))
+        {
+            installable = true;
+            break;
+        }
+    }
+    if (!installable)
+    {
+        return true;
+    }
+
+    vector<string> kept;
+    size_t unused = 0;
+    for (const auto &it : m_syncdNextHopGroups)
+    {
+        if (!it.second.nhg->keepsGroupObjectForOneNextHop())
+        {
+            continue;
+        }
+
+        kept.push_back(it.first);
+        if (it.second.ref_count == 0)
+        {
+            std::swap(kept[unused++], kept.back());
+        }
+    }
+
+    for (const auto &index : kept)
+    {
+        const NextHopGroupKey kept_key = m_syncdNextHopGroups.at(index).nhg->getKey();
+
+        /* false can also mean replaced, but not complete. */
+        if (!replaceNhg(index, kept_key) && m_syncdNextHopGroups.at(index).nhg->usesGroupObject())
+        {
+            SWSS_LOG_INFO("Next hop group %s cannot give up its group object for %s yet",
+                          index.c_str(), kept_key.to_string().c_str());
+            continue;
+        }
+
+        SWSS_LOG_NOTICE("Next hop group table is full (%u): group %s of one next hop %s gave up its "
+                        "group object for %s",
+                        gRouteOrch->getMaxNhgCount(), index.c_str(), kept_key.to_string().c_str(),
+                        nhg_key.to_string().c_str());
+
+        return full();
+    }
+
+    return true;
 }
 
 /*

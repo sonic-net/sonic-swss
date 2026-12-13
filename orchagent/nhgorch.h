@@ -92,6 +92,13 @@ public:
         return m_is_recursive || m_keeps_group_object || (m_members.size() != 1);
     }
 
+    /* True for a synced, non-recursive group of one next hop that kept its
+     * SAI group object when it shrank to that next hop. */
+    inline bool keepsGroupObjectForOneNextHop() const
+    {
+        return isSynced() && !m_is_recursive && !m_is_temp && m_members.size() == 1 && usesGroupObject();
+    }
+
     /* True if sync() can add at least one member: a next hop ID, interface up. */
     bool hasInstallableMember() const;
 
@@ -155,6 +162,10 @@ public:
     /* Non-recursive groups of one next hop that kept their SAI group object
      * after shrinking; each holds a group entry a temporary group may wait for. */
     size_t getKeptSingleNextHopGroupCount() const;
+
+    /* Whether a group for nhg_key has to wait for a group entry. When it needs
+     * one, a kept group of one next hop gives its group object up first. */
+    bool isNhgTableFull(const NextHopGroupKey &nhg_key, bool is_recursive);
 
     /* Validate / Invalidate a next hop. */
     bool validateNextHop(const NextHopKey& nh_key);
