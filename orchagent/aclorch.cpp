@@ -5024,6 +5024,8 @@ bool AclOrch::addAclTable(AclTable &newTable)
         return true;
     }
 
+    m_ctrlAclTables.erase(table_id);
+
     sai_object_id_t table_oid = getTableById(table_id);
     auto table_stage = newTable.stage;
 
@@ -5184,6 +5186,11 @@ bool AclOrch::removeAclTable(string table_id)
             SWSS_LOG_ERROR("Failed to remove Egress Set DSCP table associated with ACL table %s", table_id.c_str());
             return false;
         }
+    }
+
+    if (m_ctrlAclTables.erase(table_id))
+    {
+        SWSS_LOG_NOTICE("Removed control plane ACL table %s", table_id.c_str());
     }
 
     if (table_oid == SAI_NULL_OBJECT_ID)

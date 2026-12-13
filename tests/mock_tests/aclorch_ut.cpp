@@ -4256,4 +4256,89 @@ namespace aclorch_test
         ASSERT_TRUE(addRule("UNDERLAY", "RULE", 10, true));
         EXPECT_NE(egressRule(metadata("UNDERLAY", "RULE")), nullptr);
     }
+
+    // A data plane ACL table that reuses the name of a deleted control plane table
+    // must get the rules configured for it, even when they arrive before the table.
+    TEST_F(AclOrchTest, CtrlPlaneTableNameReusedForDataTable)
+    {
+        auto orch = createAclOrch();
+        auto tableConsumer = dynamic_cast<Consumer *>(orch->m_aclOrch->getExecutor(CFG_ACL_TABLE_TABLE_NAME));
+        auto ruleConsumer = dynamic_cast<Consumer *>(orch->m_aclOrch->getExecutor(CFG_ACL_RULE_TABLE_NAME));
+        ASSERT_NE(tableConsumer, nullptr);
+        ASSERT_NE(ruleConsumer, nullptr);
+        auto run = [&](Consumer *consumer, const deque<KeyOpFieldsValuesTuple> &entries)
+        {
+            consumer->addToSync(entries);
+            static_cast<Orch *>(orch->m_aclOrch)->doTask(*consumer);
+        };
+
+        const string tableName = "FOO";
+
+        run(tableConsumer, { { tableName, SET_COMMAND,
+            { { ACL_TABLE_TYPE, TABLE_TYPE_CTRLPLANE }, { ACL_TABLE_STAGE, STAGE_INGRESS },
+              { ACL_TABLE_SERVICES, "SSH" } } } });
+        run(tableConsumer, { { tableName, DEL_COMMAND, {} } });
+        ASSERT_EQ(orch->m_aclOrch->m_ctrlAclTables.count(tableName), 0);
+
+        // The rule is processed before the data plane table exists
+        run(ruleConsumer, { { tableName + "|R1", SET_COMMAND,
+            { { RULE_PRIORITY, "10" }, { MATCH_SRC_IP, "10.0.0.1/32" },
+              { ACTION_PACKET_ACTION, PACKET_ACTION_DROP } } } });
+        run(tableConsumer, { { tableName, SET_COMMAND,
+            { { ACL_TABLE_DESCRIPTION, "data acl" }, { ACL_TABLE_TYPE, TABLE_TYPE_L3 },
+              { ACL_TABLE_STAGE, STAGE_INGRESS }, { ACL_TABLE_PORTS, "1,2" } } } });
+        ASSERT_NE(orch->getTableById(tableName), SAI_NULL_OBJECT_ID);
+
+        static_cast<Orch *>(orch->m_aclOrch)->doTask(*ruleConsumer);
+        EXPECT_NE(orch->getAclRule(tableName, "R1"), nullptr);
+
+        run(ruleConsumer, { { tableName + "|R1", DEL_COMMAND, {} } });
+        run(tableConsumer, { { tableName, DEL_COMMAND, {} } });
+        EXPECT_EQ(orch->getTableById(tableName), SAI_NULL_OBJECT_ID);
+        EXPECT_TRUE(ruleConsumer->m_toSync.empty());
+    }
+
+    // Re-typing a control plane ACL table to a data plane type without a delete
+    // must remove the control plane entry.
+    TEST_F(AclOrchTest, CtrlPlaneTableRetypedToDataTable)
+    {
+        auto orch = createAclOrch();
+        const string tableName = "FOO";
+
+        orch->doAclTableTask({ { tableName, SET_COMMAND,
+            { { ACL_TABLE_TYPE, TABLE_TYPE_CTRLPLANE }, { ACL_TABLE_STAGE, STAGE_INGRESS },
+              { ACL_TABLE_SERVICES, "SSH" } } } });
+        ASSERT_EQ(orch->m_aclOrch->m_ctrlAclTables.count(tableName), 1);
+
+        orch->doAclTableTask({ { tableName, SET_COMMAND,
+            { { ACL_TABLE_DESCRIPTION, "data acl" }, { ACL_TABLE_TYPE, TABLE_TYPE_L3 },
+              { ACL_TABLE_STAGE, STAGE_INGRESS }, { ACL_TABLE_PORTS, "1,2" } } } });
+        EXPECT_NE(orch->getTableById(tableName), SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(orch->m_aclOrch->m_ctrlAclTables.count(tableName), 0);
+
+        orch->doAclTableTask({ { tableName, DEL_COMMAND, {} } });
+        EXPECT_EQ(orch->getTableById(tableName), SAI_NULL_OBJECT_ID);
+    }
+
+    // A data plane ACL table re-typed to control plane keeps its SAI table;
+    // deleting it must still remove that SAI table.
+    TEST_F(AclOrchTest, DataTableRetypedToCtrlPlaneIsRemovedOnDelete)
+    {
+        auto orch = createAclOrch();
+        const string tableName = "FOO";
+
+        orch->doAclTableTask({ { tableName, SET_COMMAND,
+            { { ACL_TABLE_DESCRIPTION, "data acl" }, { ACL_TABLE_TYPE, TABLE_TYPE_L3 },
+              { ACL_TABLE_STAGE, STAGE_INGRESS }, { ACL_TABLE_PORTS, "1,2" } } } });
+        ASSERT_NE(orch->getTableById(tableName), SAI_NULL_OBJECT_ID);
+
+        orch->doAclTableTask({ { tableName, SET_COMMAND,
+            { { ACL_TABLE_TYPE, TABLE_TYPE_CTRLPLANE }, { ACL_TABLE_STAGE, STAGE_INGRESS },
+              { ACL_TABLE_SERVICES, "SSH" } } } });
+        ASSERT_EQ(orch->m_aclOrch->m_ctrlAclTables.count(tableName), 1);
+
+        orch->doAclTableTask({ { tableName, DEL_COMMAND, {} } });
+        EXPECT_EQ(orch->m_aclOrch->m_ctrlAclTables.count(tableName), 0);
+        EXPECT_EQ(orch->getTableById(tableName), SAI_NULL_OBJECT_ID);
+    }
 } // namespace nsAclOrchTest
