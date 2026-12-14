@@ -487,6 +487,7 @@ public:
 
     bool validateAddAction(string attr_name, string attr_value);
     bool validate();
+    bool remove() override;
     void onUpdate(SubjectType, void *) override;
     uint32_t getDscpValue() const;
     uint32_t getMetadata() const;
