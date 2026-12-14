@@ -2,6 +2,7 @@
 
 #include <cstddef>
 #include <string>
+#include <vector>
 
 #include "table.h"
 
@@ -14,6 +15,8 @@ namespace testing_db
     void resetOperationCounters();
     std::size_t getProducerSetCount(const std::string &tableName);
     std::size_t getProducerDelCount(const std::string &tableName);
+    /* Redis KEYS against the mock DB. Keys are table + separator + row. */
+    std::vector<std::string> matchingRedisKeys(int dbId, const std::string &pattern);
     std::size_t getTableGetCount(const std::string &tableName);
     std::size_t getTableGetKeysCount(const std::string &tableName);
 }
