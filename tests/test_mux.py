@@ -2165,7 +2165,7 @@ class TestMuxTunnel(TestMuxTunnelBase):
 
             # 1. Program a RouteOrch /32 VIP route pointing to SERV1_IPV4.
             self.add_route(dvs, vip_prefix, [self.SERV1_IPV4])
-            rt_keys = dvs_route.check_asicdb_route_entries([vip_prefix])
+            dvs_route.check_asicdb_route_entries([vip_prefix])
             assert self.check_route_nexthop(dvs_route, asicdb, vip_prefix, self.SERV1_IPV4)
 
             # 2. Learn ARP for the same VIP IP on standby Ethernet4; RouteOrch route must remain intact.
