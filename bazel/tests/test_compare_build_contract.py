@@ -148,6 +148,17 @@ class Fixture:
 
 
 class BuildContractTest(unittest.TestCase):
+    def test_yaml_cpp_link_requirement_needs_a_reachable_provider(self):
+        fixture = Fixture()
+        label = fixture.native["mappings"]["library_providers"]["yaml-cpp"]
+        fixture.native["link_profiles"]["example"].append({"argument": "-lyaml-cpp", "classification": "library"})
+        fixture.attribute("//app:example", "deps").append(fixture.canonical(label))
+        fixture.evidence["cquery"]["results"].append(fixture.rule(label, "cc_library"))
+        self.assertIn(label, fixture.check()[0]["required_dependency_labels"])
+        fixture.attribute("//app:example", "deps").remove(fixture.canonical(label))
+        with self.assertRaisesRegex(ValueError, "mapped dependencies are not reachable"):
+            fixture.check()
+
     def test_checks_target_settings_and_transitive_native_library(self):
         fixture = Fixture()
         result = fixture.check()
