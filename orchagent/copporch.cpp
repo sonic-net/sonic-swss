@@ -1183,9 +1183,14 @@ bool CoppOrch::processTrapGroupDel (string trap_group_name)
         }
     }
 
+    vector<sai_hostif_trap_type_t> default_trap_ids_to_restore;
     for (auto it: trap_ids_to_reset)
     {
         m_syncdTrapIds.erase(it);
+        if (std::find(default_trap_ids.begin(), default_trap_ids.end(), it) != default_trap_ids.end())
+        {
+            default_trap_ids_to_restore.push_back(it);
+        }
     }
 
     sai_status_t sai_status = sai_hostif_api->remove_hostif_trap_group(
@@ -1201,6 +1206,35 @@ bool CoppOrch::processTrapGroupDel (string trap_group_name)
     }
 
     m_trap_group_map.erase(it_del);
+
+    /* Default traps (e.g. ttl_error) are always trapped: put them back in the default group */
+    if (!default_trap_ids_to_restore.empty())
+    {
+        sai_attribute_t attr;
+        vector<sai_attribute_t> trap_id_attrs;
+
+        attr.id = SAI_HOSTIF_TRAP_ATTR_PACKET_ACTION;
+        attr.value.s32 = SAI_PACKET_ACTION_TRAP;
+        trap_id_attrs.push_back(attr);
+
+        attr.id = SAI_HOSTIF_TRAP_ATTR_TRAP_GROUP;
+        attr.value.oid = m_trap_group_map[default_trap_group];
+        trap_id_attrs.push_back(attr);
+
+        char *platform = getenv("platform");
+        if (!platform || (!strstr(platform, MLNX_PLATFORM_SUBSTRING) && (!strstr(platform, MRVL_PRST_PLATFORM_SUBSTRING))))
+        {
+            attr.id = SAI_HOSTIF_TRAP_ATTR_TRAP_PRIORITY;
+            attr.value.u32 = 1;
+            trap_id_attrs.push_back(attr);
+        }
+
+        if (!applyAttributesToTrapIds(m_trap_group_map[default_trap_group], default_trap_ids_to_restore, trap_id_attrs))
+        {
+            SWSS_LOG_ERROR("Failed to restore default trap IDs to trap group %s", default_trap_group.c_str());
+            return false;
+        }
+    }
     return true;
 }
 

@@ -1310,7 +1310,7 @@ bool AclRule::validateAddMatch(string attr_name, string attr_value)
         else if (attr_name == MATCH_METADATA)
         {
             matchData.data.u32 = to_uint<uint32_t>(attr_value);
-            matchData.mask.u32 = 0xFFFFFFFF;
+            matchData.mask.u32 = m_pAclOrch->getAclMetaDataMax();
 
             if (matchData.data.u32 < m_pAclOrch->getAclMetaDataMin() || matchData.data.u32 > m_pAclOrch->getAclMetaDataMax())
             {
@@ -1371,7 +1371,7 @@ bool AclRule::processPendingIpFields()
         sai_acl_field_data_t matchData{};
         matchData.enable = true;
 
-        bool isV6 = (field == MATCH_SRC_IPV6 || field == MATCH_DST_IPV6);
+        bool isV6 = (field == MATCH_SRC_IPV6 || field == MATCH_DST_IPV6 || field == MATCH_INNER_SRC_IPV6);
 
         try
         {
@@ -2859,6 +2859,24 @@ bool AclRuleUnderlaySetDscp::validate()
         return false;
     }
 
+    return true;
+}
+
+bool AclRuleUnderlaySetDscp::remove()
+{
+    SWSS_LOG_ENTER();
+
+    if (!AclRule::remove())
+    {
+        return false;
+    }
+
+    // Keep metadata reserved until its ACL entry has been removed.
+    const string key = table_id + ":" + m_id;
+    if (m_pAclOrch->hasMetaDataRefCount(key) > 0)
+    {
+        return m_pAclOrch->removeEgrSetDscpRule(key);
+    }
     return true;
 }
 
@@ -5152,6 +5170,13 @@ bool AclOrch::removeAclTable(string table_id)
 {
     SWSS_LOG_ENTER();
 
+    sai_object_id_t table_oid = getTableById(table_id);
+    if (table_oid != SAI_NULL_OBJECT_ID && !m_AclTables.at(table_oid).clear())
+    {
+        SWSS_LOG_ERROR("Failed to remove ACL rules in table %s", table_id.c_str());
+        return false;
+    }
+
     if (m_egrSetDscpRef.find(table_id) != m_egrSetDscpRef.end())
     {
         if (!removeEgrSetDscpTable(table_id))
@@ -5161,20 +5186,12 @@ bool AclOrch::removeAclTable(string table_id)
         }
     }
 
-    sai_object_id_t table_oid = getTableById(table_id);
     if (table_oid == SAI_NULL_OBJECT_ID)
     {
         SWSS_LOG_WARN("Skip deleting ACL table %s. Table does not exist.", table_id.c_str());
         return true;
     }
 
-    /* If ACL rules associate with this table, remove the rules first.*/
-    bool suc = m_AclTables[table_oid].clear();
-    if (!suc)
-    {
-        SWSS_LOG_ERROR("Failed to remove ACL rules in table %s", table_id.c_str());
-         return false;
-    }
     // Unbind table from switch if needed.
     AclTable &table = m_AclTables.at(table_oid);
     if (table.bindToSwitch)
@@ -5313,35 +5330,40 @@ bool AclOrch::addAclRule(shared_ptr<AclRule> newRule, string table_id)
 
 bool AclOrch::removeAclRule(string table_id, string rule_id)
 {
-    string key = table_id + ":" + rule_id;
-    if (m_egrDscpRuleMetadata.find(key) != m_egrDscpRuleMetadata.end())
-    {
-        if (!removeEgrSetDscpRule(key))
-        {
-            return false;
-        }
-    }
     sai_object_id_t table_oid = getTableById(table_id);
     if (table_oid == SAI_NULL_OBJECT_ID)
     {
         SWSS_LOG_WARN("Skip removing rule %s from ACL table %s. Table does not exist", rule_id.c_str(), table_id.c_str());
-        return true;
     }
-
-    auto rule = getAclRule(table_id, rule_id);
-    if (!rule)
+    else
     {
-        SWSS_LOG_NOTICE("ACL rule [%s] in table [%s] already deleted",
-                        rule_id.c_str(), table_id.c_str());
-        return true;
+        auto rule = getAclRule(table_id, rule_id);
+        if (rule)
+        {
+            if (rule->hasCounter())
+            {
+                deregisterFlexCounter(*rule);
+            }
+
+            if (!m_AclTables.at(table_oid).remove(rule_id))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            SWSS_LOG_NOTICE("ACL rule [%s] in table [%s] already deleted",
+                           rule_id.c_str(), table_id.c_str());
+        }
     }
 
-    if (rule->hasCounter())
+    // Clean up metadata even if the ingress table or rule is already absent.
+    string key = table_id + ":" + rule_id;
+    if (m_egrDscpRuleMetadata.find(key) != m_egrDscpRuleMetadata.end())
     {
-        deregisterFlexCounter(*rule);
+        return removeEgrSetDscpRule(key);
     }
-
-    return m_AclTables[table_oid].remove(rule_id);
+    return true;
 }
 
 AclRule* AclOrch::getAclRule(string table_id, string rule_id)
