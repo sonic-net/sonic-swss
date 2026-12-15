@@ -130,7 +130,6 @@ MODULE_BUILD_MAPPINGS = {
         "teamdctl": "@libteam//:libteamdctl",
         "yaml-cpp": "@swss_debian//libyaml-cpp-dev:libyaml-cpp",
         "zmq": "@trixie//libzmq3-dev:libzmq3",
-        "yaml-cpp": "@swss_debian//libyaml-cpp-dev:libyaml-cpp",
     },
 }
 
