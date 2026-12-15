@@ -2,6 +2,7 @@
 #include "portsorch.h"
 #include "fpm_protection_ids.h"
 #include <algorithm>
+#include <cinttypes>
 #include <ctime>
 #include <limits>
 #include <sai_serialize.h>
@@ -162,7 +163,8 @@ void BpProtOrch::publishState(const std::string &ifname, const std::string &stat
     }
     std::vector<FieldValueTuple> fields = {
         {"protection_type", "sw_protection"}, {"admin_mode", admin},
-        {"reconciliation_state", health},     {"convergence_mode", "n/a"},
+        {"reconciliation_state", health},     {"reconciliation_reason", reportedReason},
+        {"convergence_mode", "n/a"},
         {"t_reconcile_armed_at", ""},         {"last_arbitration_outcome", "n/a"},
         {"last_arbitration_source", "n/a"},   {"last_arbitration_ts", ""},
         {"last_cache_update_ts", ""},         {"last_resync_ts", attachment ? attachment->lastResync : ""}};
@@ -372,15 +374,26 @@ bool BpProtOrch::detachProtectionGroup(const std::string &ifname, Attachment &at
         observed[0].id = groupAttr;
         observed[1].id = stateAttr;
         status = sai_bridge_api->get_bridge_port_attribute(attachment.port, 2, observed);
-        if (status != SAI_STATUS_ITEM_NOT_FOUND && !handleCleanupStatus(ifname, attachment, status, "get", observed, 2))
+        const bool readbackUnsupported = unsupported(status);
+        if (status != SAI_STATUS_ITEM_NOT_FOUND && !readbackUnsupported &&
+            !handleCleanupStatus(ifname, attachment, status, "get", observed, 2))
         {
             return false;
+        }
+        if (readbackUnsupported)
+        {
+            // The successful NULL SET is authoritative when this adapter
+            // cannot GET the cleared attributes. Keep the failure visible,
+            // but do not pin an already detached Group indefinitely.
+            SWSS_LOG_WARN("event=protection_clear_readback_unsupported ifname=%s port_oid=0x%" PRIx64
+                          " status=%d action=release_after_successful_clear",
+                          ifname.c_str(), attachment.port, status);
         }
         if (status == SAI_STATUS_SUCCESS)
         {
             recordObservation(ifname, attachment, stateName(observed[1].value.s32));
         }
-        if (status != SAI_STATUS_ITEM_NOT_FOUND &&
+        if (status == SAI_STATUS_SUCCESS &&
             (observed[0].value.oid != SAI_NULL_OBJECT_ID ||
              observed[1].value.s32 != SAI_BRIDGE_PORT_PROTECTION_STATE_NOT_APPLICABLE))
         {

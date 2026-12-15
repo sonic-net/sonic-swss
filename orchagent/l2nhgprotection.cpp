@@ -1,9 +1,14 @@
 #include "directory.h"
+#include "fpm_protection_ids.h"
 #include "l2nhgorch.h"
 #include "portsorch.h"
 #include "swssnet.h"
+#include "timer.h"
 #include "vxlanorch.h"
+#include <algorithm>
+#include <chrono>
 #include <cinttypes>
+#include <limits>
 
 extern Directory<Orch *> gDirectory;
 extern PortsOrch *gPortsOrch;
@@ -54,7 +59,12 @@ sai_object_id_t L2NhgOrch::createSaiBridgeNextHop(sai_object_id_t tunnel, const 
     const auto status = sai_next_hop_api->create_next_hop(&oid, gSwitchId, 3, attrs);
     if (status != SAI_STATUS_SUCCESS)
     {
-        if (!skipStatusHandling)
+        if (skipStatusHandling)
+        {
+            SWSS_LOG_ERROR("event=protection_next_hop_create_failed peer=%s tunnel_oid=0x%" PRIx64
+                           " status=%d action=retain_and_retry", ip.c_str(), tunnel, status);
+        }
+        else
         {
             parseHandleSaiStatusFailure(handleSaiCreateStatus(SAI_API_NEXT_HOP, status));
         }
@@ -81,7 +91,7 @@ bool L2NhgOrch::updateProtectionRow(const KeyOpFieldsValuesTuple &row)
         }
         if (fields.count(fieldType))
         {
-            if (m_protectionGroups.count(key) || fields.count(fieldGroup) ||
+            if (!swss::isFpmProtectionMemberId(id) || m_protectionGroups.count(key) || fields.count(fieldGroup) ||
                 (fields[fieldType] != "l3" && fields[fieldType] != "l2"))
             {
                 throw std::invalid_argument("invalid protection Member type");
@@ -108,6 +118,11 @@ bool L2NhgOrch::updateProtectionRow(const KeyOpFieldsValuesTuple &row)
                 return false;
             }
             auto &member = m_protectionMembers[key];
+            if (member.ip != ip.to_string() || member.mac != mac || member.l3 != (fields[fieldType] == "l3"))
+            {
+                member.retryAttempts = 0;
+                member.retryAt = 0;
+            }
             member.owner = id;
             member.ip = ip.to_string();
             member.mac = mac;
@@ -116,7 +131,8 @@ bool L2NhgOrch::updateProtectionRow(const KeyOpFieldsValuesTuple &row)
         }
         else
         {
-            if (m_protectionMembers.count(key) || !fields.count(fieldGroup) || fields.count(fieldVtep) ||
+            if (!swss::isFpmProtectionGroupId(id) || m_protectionMembers.count(key) ||
+                !fields.count(fieldGroup) || fields.count(fieldVtep) ||
                 fields.count(fieldRmac))
             {
                 throw std::invalid_argument("invalid protection Group row");
@@ -132,7 +148,8 @@ bool L2NhgOrch::updateProtectionRow(const KeyOpFieldsValuesTuple &row)
                 for (const auto &item : tokenize(list, ','))
                 {
                     uint32_t memberId = 0;
-                    if (!protectionId(item, memberId) || !desired.insert(item).second || desired.size() > 4096)
+                    if (!protectionId(item, memberId) || !swss::isFpmProtectionMemberId(memberId) ||
+                        !desired.insert(item).second || desired.size() > 4096)
                     {
                         throw std::invalid_argument("invalid protection Group membership");
                     }
@@ -185,7 +202,7 @@ bool L2NhgOrch::isProtectionMemberReady(const string &key) const
     }
     const auto &m = member->second;
     auto peer = m_protectionPeers.find(m.peer);
-    if (m.deleted || !m.l3 || m.peer != m.ip || peer == m_protectionPeers.end() ||
+    if (m.deleted || !m.l3 || m.retryAt || m.peer != m.ip || peer == m_protectionPeers.end() ||
         peer->second.nh == SAI_NULL_OBJECT_ID)
     {
         return false;
@@ -350,10 +367,25 @@ bool L2NhgOrch::installProtectionMember(ProtectionMember &member)
     {
         return false;
     }
-    if (!member.peer.empty())
+    const auto now = m_protectionNow();
+    if (member.retryAt > now)
     {
-        return isProtectionMemberReady(std::to_string(member.owner));
+        return false;
     }
+    auto retry = [&](const char *stage)
+    {
+        if (member.retryAttempts < std::numeric_limits<unsigned>::max())
+        {
+            ++member.retryAttempts;
+        }
+        const auto delay = std::min<uint64_t>(100ULL << std::min(member.retryAttempts - 1, 6u), 5000);
+        member.retryAt = delay > std::numeric_limits<uint64_t>::max() - now ?
+                         std::numeric_limits<uint64_t>::max() : now + delay;
+        SWSS_LOG_ERROR("event=protection_member_install_failed member_id=%u peer=%s stage=%s "
+                       "attempt=%u action=retain_and_retry",
+                       member.owner, member.ip.c_str(), stage, member.retryAttempts);
+        return false;
+    };
     auto existing = m_protectionPeers.find(member.ip);
     if (existing != m_protectionPeers.end())
     {
@@ -381,18 +413,18 @@ bool L2NhgOrch::installProtectionMember(ProtectionMember &member)
     auto tunnel = tunnels->getVxlanTunnel(peer.tunnel);
     if (!tunnel->setProtectionRmac(member.owner, member.mac))
     {
-        releaseProtectionMember(member);
-        return false;
+        return retry("rmac_set");
     }
     if (peer.nh == SAI_NULL_OBJECT_ID)
     {
         peer.nh = createSaiBridgeNextHop(tunnel->getTunnelId(), member.ip, true);
         if (peer.nh == SAI_NULL_OBJECT_ID)
         {
-            releaseProtectionMember(member);
-            return false;
+            return retry("next_hop_create");
         }
     }
+    member.retryAttempts = 0;
+    member.retryAt = 0;
     return true;
 }
 
@@ -493,6 +525,10 @@ bool L2NhgOrch::buildGroup(ProtectionGroup &group)
     }
     if (group.oid == SAI_NULL_OBJECT_ID)
     {
+        if (!isBridgePortNhgSupported())
+        {
+            return false;
+        }
         group.oid = createSaiNextHopGroup(true);
         if (group.oid == SAI_NULL_OBJECT_ID)
         {
@@ -601,7 +637,18 @@ void L2NhgOrch::reconcileProtection()
         auto &m = it->second;
         if (!m.peer.empty() && !isProtectionMemberReady(it->first))
         {
-            if (!releaseProtectionMember(m))
+            const auto peer = m_protectionPeers.find(m.peer);
+            const auto nvo = gDirectory.get<EvpnNvoOrch *>();
+            const auto source = nvo ? nvo->getEVPNVtep() : nullptr;
+            const auto tunnels = gDirectory.get<VxlanTunnelOrch *>();
+            const bool partialInstall = !m.deleted && m.l3 && m.mac && m.peer == m.ip &&
+                peer != m_protectionPeers.end() &&
+                (peer->second.nh == SAI_NULL_OBJECT_ID || m.retryAt) &&
+                peer->second.mac == m.mac && peer->second.owners.count(m.owner) && source &&
+                source->isActive() && !source->del_tnl_hw_pending &&
+                peer->second.source == source->getTunnelName() &&
+                tunnels && tunnels->isTunnelExists(peer->second.tunnel);
+            if (!partialInstall && !releaseProtectionMember(m))
             {
                 ++it;
                 continue;
@@ -639,6 +686,58 @@ void L2NhgOrch::reconcileProtection()
             ++it;
         }
     }
+    scheduleProtectionRetryTimer();
+}
+
+uint64_t L2NhgOrch::monotonicMs()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+void L2NhgOrch::scheduleProtectionRetryTimer()
+{
+    if (!m_protectionRetryTimer)
+    {
+        return;
+    }
+    m_protectionRetryTimer->stop();
+    uint64_t next = std::numeric_limits<uint64_t>::max();
+    for (const auto &entry : m_protectionMembers)
+    {
+        if (!entry.second.deleted && entry.second.retryAt)
+        {
+            next = std::min(next, entry.second.retryAt);
+        }
+    }
+    if (next == std::numeric_limits<uint64_t>::max())
+    {
+        return;
+    }
+    const auto now = m_protectionNow();
+    // An expired retry can remain dependency-blocked (for example, source
+    // tunnel loss). Poll that condition at a bounded rate, never every loop.
+    const auto delay = std::min<uint64_t>(next > now ? next - now : 1000,
+                                           std::numeric_limits<uint32_t>::max());
+    m_protectionRetryTimer->setInterval(timespec{static_cast<time_t>(delay / 1000),
+                                                 static_cast<long>((delay % 1000) * 1000000)});
+    m_protectionRetryTimer->start();
+}
+
+void L2NhgOrch::doTask(swss::SelectableTimer &timer)
+{
+    if (&timer != m_protectionRetryTimer)
+    {
+        return;
+    }
+    m_protectionRetryTimer->stop();
+    if (!gPortsOrch->allPortsReady())
+    {
+        m_protectionRetryTimer->setInterval(timespec{1, 0});
+        m_protectionRetryTimer->start();
+        return;
+    }
+    reconcileProtection();
 }
 
 void L2NhgOrch::doTask()

@@ -3,6 +3,7 @@
 
 #include <vector>
 #include <set>
+#include <functional>
 #include "macaddress.h"
 #include <nhgorch.h>
 
@@ -46,6 +47,7 @@ public:
 
     ~L2NhgOrch();
     void doTask() override;
+    void doTask(swss::SelectableTimer &timer) override;
 
     /*
      * Getters.
@@ -92,6 +94,8 @@ private:
         bool l3 = false;
         bool deleted = false;
         string peer; // Actual resource; desired fields above may already differ.
+        unsigned retryAttempts = 0;
+        uint64_t retryAt = 0;
     };
     struct ProtectionPeer
     {
@@ -145,6 +149,10 @@ private:
     // READY permits new users; WITHDRAWING blocks them; REMOVED follows actual
     // SAI deletion. Failed work remains in cache and is retried by doTask().
     void reconcileProtection();
+    void scheduleProtectionRetryTimer();
+    static uint64_t monotonicMs();
+    std::function<uint64_t()> m_protectionNow = monotonicMs;
+    swss::SelectableTimer *m_protectionRetryTimer = nullptr; // Owned by Orch's timer executor.
     sai_object_id_t createSaiBridgeNextHop(sai_object_id_t tunnel, const string &ip, bool skipStatusHandling = false);
 
     vector<Table*> m_appTables;

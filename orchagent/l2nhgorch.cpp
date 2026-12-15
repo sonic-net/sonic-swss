@@ -10,6 +10,8 @@ extern "C" {
 #include "nhgorch.h"
 #include "l2nhgorch.h"
 #include "lib/fpm_protection_ids.h"
+#include "timer.h"
+#include <memory>
 
 extern Directory<Orch*> gDirectory;
 extern RouteOrch*       gRouteOrch;
@@ -26,18 +28,15 @@ namespace
 {
 const string protectionTypeField = "type";
 
-bool hasProtectionGroupIdentity(const string &key, const map<string, string> &fields)
+bool hasProtectionObjectTag(const string &key)
 {
-    if (!fields.count("esi"))
-    {
-        return false;
-    }
     try
     {
         size_t length = 0;
         const auto id = stoull(key, &length);
         return length == key.size() && id <= UINT32_MAX &&
-               swss::isFpmProtectionGroupId(static_cast<uint32_t>(id));
+               (swss::isFpmProtectionMemberId(static_cast<uint32_t>(id)) ||
+                swss::isFpmProtectionGroupId(static_cast<uint32_t>(id)));
     }
     catch (const exception &) { return false; }
 }
@@ -52,6 +51,10 @@ L2NhgOrch::L2NhgOrch(DBConnector* appDbConnector, string appL2NhgTable) :
     SWSS_LOG_ENTER();
 
     m_appTables.push_back(new Table(appDbConnector, appL2NhgTable));
+    auto timer = std::make_unique<swss::SelectableTimer>(timespec{0, 1000000}, -1);
+    auto executor = new swss::ExecutableTimer(timer.get(), this, "L2_PROTECTION_MEMBER_RETRY");
+    m_protectionRetryTimer = timer.release();
+    addExecutor(executor);
 }
 
 L2NhgOrch::~L2NhgOrch()
@@ -898,7 +901,10 @@ void L2NhgOrch::doL2NhgTask(Consumer &consumer)
         {
             map<string, string> fields;
             for (const auto &fv : kfvFieldsValues(t)) fields[fvField(fv)] = fvValue(fv);
-            const bool typed = fields.count(protectionTypeField) || hasProtectionGroupIdentity(key, fields);
+            // Explicit protection fields select the protection parser. A
+            // tagged row without those fields is malformed, not a legacy
+            // update to an already owned object or a kernel L2 operation.
+            const bool typed = fields.count(protectionTypeField) || fields.count("esi");
             if (typed)
             {
                 status = updateProtectionRow(t);
@@ -906,6 +912,11 @@ void L2NhgOrch::doL2NhgTask(Consumer &consumer)
             else if (m_protectionMembers.count(key) || m_protectionGroups.count(key))
             {
                 SWSS_LOG_ERROR("Legacy row conflicts with protection id %s", key.c_str());
+                status = true;
+            }
+            else if (hasProtectionObjectTag(key))
+            {
+                SWSS_LOG_ERROR("Tagged protection row %s lacks type or esi", key.c_str());
                 status = true;
             }
             else status = updateL2Nhg(key, t, consumer);
