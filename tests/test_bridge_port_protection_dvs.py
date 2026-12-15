@@ -249,7 +249,10 @@ def test_dependency_and_oper_arrival_order_retains_intent_and_activates_once(bpp
     elif last!='config':
         poll(lambda: True if bpp.state().get('reconciliation_state')=='INCONSISTENT' else None)
         assert 'protection_state' not in bpp.state()
-    actions[last](); bpp.path('PROTECTION' if last=='oper' else 'PRIMARY')
+    # An initially down AUTO port returns to PRIMARY on its first oper-up,
+    # even with nonrevertive policy. Wait for that transition before checking
+    # that subsequent identical events cause no further admin writes.
+    actions[last](); bpp.path('PRIMARY')
     since=len(bpp.trace()); bpp.bind(); bpp.group(); bpp.link(True)
     stable(lambda: assert_no_admin_writes(bpp,since))
 
@@ -602,19 +605,23 @@ def test_unsupported_path_write_requires_explicit_config_reapply(bpp):
 
 
 def test_hld_state_row_and_verbose_show_observation_contract(bpp):
-    hld={'protection_state','protection_type','convergence_mode','reconciliation_state','admin_mode',
+    hld={'protection_state','protection_type','convergence_mode','reconciliation_state','reconciliation_reason','admin_mode',
          't_reconcile_armed_at','last_arbitration_outcome','last_arbitration_source','last_arbitration_ts',
          'last_cache_update_ts','last_resync_ts'}
     bpp.policy(); state=bpp.wait(reconciliation_state='INCONSISTENT')
     assert set(state)==hld-{'protection_state'} and state['last_resync_ts']==''
+    assert state['reconciliation_reason']
     assert '—' in bpp.show()
     bpp.member(); bpp.group(); bpp.bind(); bpp.path('PRIMARY')
     state=bpp.state(); assert set(state)==hld and state['last_resync_ts'].endswith('Z')
+    assert state['reconciliation_reason']=='path_confirmed'
     observed_at=state['last_resync_ts']; bpp.fault(fail='get'); bpp.link(False)
-    bpp.wait(reconciliation_state='INCONSISTENT',protection_state='PRIMARY',last_resync_ts=observed_at)
+    bpp.wait(reconciliation_state='INCONSISTENT',reconciliation_reason='path_read_failed',
+             protection_state='PRIMARY',last_resync_ts=observed_at)
     output=bpp.show()
     for header in ['STATE','TYPE','CONVERGENCE','RECONCILIATION','ADMIN_MODE','LAST_ARBITRATION','LAST_RESYNC',
-                   'T_RECONCILE_ARMED_AT','LAST_ARBITRATION_SOURCE','LAST_CACHE_UPDATE']: assert header in output
+                   'RECONCILIATION_REASON','T_RECONCILE_ARMED_AT','LAST_ARBITRATION_SOURCE','LAST_CACHE_UPDATE']: assert header in output
+    assert 'path_read_failed' in output
     for removed in ['PROGRAMMED_SAI_ADMIN_MODE','LAST_EVENT','REVERTIVE','WAIT_TO_RESTORE_TIME_MS']: assert removed not in output
     bpp.fault(); bpp.path('PROTECTION'); assert set(bpp.state())==hld
 
@@ -740,9 +747,8 @@ def test_terminal_initial_error_drains_once_and_needs_explicit_reapply(bpp,statu
 
 
 @pytest.mark.parametrize('status',['unsupported','unimplemented'])
-@pytest.mark.parametrize('stage',['clear','clear_get'])
-def test_terminal_cleanup_allows_physical_removal_and_explicit_reapply(bpp,status,stage):
-    bpp.start(revertive=False); oid=group_oid(bpp); bpp.fault(fail=stage,status=status)
+def test_terminal_cleanup_allows_physical_removal_and_explicit_reapply(bpp,status):
+    bpp.start(revertive=False); oid=group_oid(bpp); bpp.fault(fail='clear',status=status)
     bpp.delete_app(BINDING,bpp.po); bpp.wait_runtime(reconciliation_state='INCONSISTENT',last_event='sai_unsupported')
     assert oid in bpp.asic.get_keys(NHG)
     bpp.fault(); since=len(bpp.trace()); bpp.bind()
@@ -751,6 +757,17 @@ def test_terminal_cleanup_allows_physical_removal_and_explicit_reapply(bpp,statu
     bpp.asic.wait_for_deleted_entry(BP,old)
     assert oid in bpp.asic.get_keys(NHG)
     bpp.bridge(True); bpp.link(True); bpp.policy('AUTO',False); bpp.path('PRIMARY')
+
+
+@pytest.mark.parametrize('status',['unsupported','unimplemented'])
+def test_successful_clear_releases_group_when_readback_is_unsupported(bpp,status):
+    bpp.start(revertive=False); oid=group_oid(bpp)
+    bpp.fault(fail='clear_get',status=status)
+    bpp.delete_app(BINDING,bpp.po)
+    bpp.wait(reconciliation_state='INCONSISTENT',protection_state=None)
+    bpp.delete_app(OBJECTS,str(bpp.group_id))
+    bpp.asic.wait_for_deleted_entry(NHG,oid)
+    bpp.fault(); bpp.group(); bpp.bind(); bpp.path('PRIMARY')
 
 
 def test_terminal_error_leaves_orchagent_and_independent_interface_running(bpp):
@@ -851,8 +868,8 @@ def test_replacement_retries_cannot_extend_its_fresh_wtr_window(bpp,fault):
     replacement_log_start=bpp.log_after
     bpp.bind(bpp.group_id+1)
     due=bpp.wait_log(wtr_state='WAIT_TO_RESTORE')['wtr_deadline_monotonic_ms']
-    bpp.wait(reconciliation_state='INCONSISTENT'); assert old in bpp.asic.get_keys(NHG)
     if fault=='get':
+        bpp.wait(reconciliation_state='INCONSISTENT')
         # Identical retry failures are log-coalesced. Count SAI reads directly;
         # a slow DVS may reach the WTR deadline before a second retry log.
         poll(lambda: True if sum(e['operation']=='get' and e['status']!=0
@@ -861,6 +878,7 @@ def test_replacement_retries_cannot_extend_its_fresh_wtr_window(bpp,fault):
         # The rejected mode SET can be redundant: the existing bridge port is
         # already SOFTWARE, so the next GET may confirm the new group directly.
         bpp.wait(reconciliation_state='STEADY')
+    assert old in bpp.asic.get_keys(NHG)
     bpp.mark_logs(); bpp.wait_log(wtr_state='IDLE',desired_sai_admin_mode='PRIMARY')
     # All replacement events, including retries, retain the original deadline.
     running=[e for e in bpp.events()[replacement_log_start:] if e['wtr_state']=='WAIT_TO_RESTORE']
@@ -1243,7 +1261,11 @@ def test_unprotected_port_down_keeps_the_existing_normal_fdb_flush(bpp):
 
 
 def test_pending_group_and_terminal_attachment_error_still_preserve_primary_entries(bpp):
-    entries=primary_forwarding_entries(bpp); bpp.policy('AUTO',False,0); bpp.bind(); bpp.fault(); since=len(bpp.trace())
+    entries=primary_forwarding_entries(bpp); bpp.policy('AUTO',False,0)
+    # Keep this terminal-error check inside the bounded pending hold even on
+    # slower emulated runners; hold expiry is exercised in its own test.
+    bpp.config.update_entry(CONFIG,bpp.po,{'t_binding_hold_ms':'30000'})
+    bpp.bind(); bpp.fault(); since=len(bpp.trace())
     bpp.link(False); stable(lambda: assert_primary_forwarding_preserved(bpp,entries))
     bpp.fault(fail='group',status='unsupported'); bpp.member(); bpp.group()
     bpp.wait_runtime(last_event='sai_unsupported'); stable(lambda: assert_primary_forwarding_preserved(bpp,entries))

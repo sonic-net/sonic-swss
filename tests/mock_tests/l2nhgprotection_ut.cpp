@@ -207,8 +207,10 @@ protected:
     sai_next_hop_api_t savedHop{};
     sai_next_hop_group_api_t savedGroup{};
     sai_switch_api_t savedSwitch{};
+    uint64_t protectionNow = 0;
     void PostSetUp() override
     {
+        protectionNow = 0;
         fault.clear(); faultStatus=SAI_STATUS_FAILURE; calls.clear(); sequence = 0x100000;
         nhTunnels.clear(); gmGroups.clear(); gmHops.clear(); tunnels.clear(); groups.clear(); rmacs.clear();
         failedGroupMembers.clear(); memberRemovalAttempts.clear();
@@ -233,6 +235,11 @@ protected:
         // rejects peer creation when both encap and decap mapper lists are empty.
         addSourceMappers(source);
         builder.reset(new L2NhgOrch(m_app_db.get(), APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+        // This fixture's SAI stubs implement bridge-port groups even though
+        // the underlying libVS capability enumeration does not advertise them.
+        builder->m_bridgePortNhgCapChecked = true;
+        builder->m_bridgePortNhgSupported = true;
+        builder->m_protectionNow = [&]{ return protectionNow; };
         ASSERT_GT(gRouteOrch->getMaxNhgCount(), 0u);
     }
     void addSourceMappers(VxlanTunnel *tunnel)
@@ -280,7 +287,7 @@ protected:
     {
         builder->updateProtectionRow({id, SET_COMMAND, {{"nexthop_group",members}}});
     }
-    void step() { builder->reconcileProtection(); }
+    void step() { protectionNow += 5000; builder->reconcileProtection(); }
     void install() { member("1073741825"); group("2147483649","1073741825"); step(); }
 };
 
@@ -366,6 +373,128 @@ TEST_F(L2ProtectionTest, CreationFailuresRollBackWithoutPhantomUsers)
         builder->deleteProtectionRow("2147483649"); builder->deleteProtectionRow("1073741825"); step(); step();
         EXPECT_TRUE(nhTunnels.empty()); EXPECT_TRUE(tunnels.empty()); EXPECT_TRUE(source->tnl_users_.empty());
     }
+}
+
+TEST_F(L2ProtectionTest, PersistentMemberProgrammingFailureKeepsPeerTunnel)
+{
+    for (const string stage : {"rmac-set", "nh-create"})
+    {
+        fault = stage;
+        member("1073741825"); group("2147483649", "1073741825"); step();
+        ASSERT_EQ(tunnels.size(), 1u);
+        const auto tunnelOid = *tunnels.begin();
+        const auto tunnelCreates = calls["tunnel-create"];
+        const auto failedAttempts = calls[stage];
+        EXPECT_EQ(source->tnl_users_.at("10.0.0.2").protection_refcnt, 1u);
+        builder->reconcileProtection(); // No immediate SAI retry before backoff expires.
+        EXPECT_EQ(calls[stage], failedAttempts);
+        step();
+        EXPECT_TRUE(tunnels.count(tunnelOid));
+        EXPECT_EQ(calls["tunnel-create"], tunnelCreates);
+        EXPECT_EQ(source->tnl_users_.at("10.0.0.2").protection_refcnt, 1u);
+        fault.clear(); step(); step();
+        EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649"));
+        builder->deleteProtectionRow("2147483649");
+        builder->deleteProtectionRow("1073741825");
+        step(); step();
+    }
+}
+
+TEST_F(L2ProtectionTest, UnsupportedBridgePortGroupCapabilitySkipsSaiCreate)
+{
+    builder->m_bridgePortNhgCapChecked = true;
+    builder->m_bridgePortNhgSupported = false;
+    member("1073741825"); group("2147483649", "1073741825"); step();
+    EXPECT_EQ(calls["group-create"], 0u);
+    EXPECT_FALSE(builder->hasActiveL2Nhg("2147483649"));
+    builder->m_bridgePortNhgSupported = true;
+    step();
+    EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649"));
+}
+
+TEST_F(L2ProtectionTest, KernelTypeTagsCannotClaimProtectionRows)
+{
+    member("268435457"); // Kernel L2 next hop (type 1).
+    member("536870913"); // Kernel L2 group (type 2).
+    member("4294967295"); // Unknown type 15.
+    EXPECT_TRUE(builder->m_protectionMembers.empty());
+
+    group("536870913", "1073741825");
+    EXPECT_TRUE(builder->m_protectionGroups.empty());
+    group("2147483649", "268435457");
+    EXPECT_TRUE(builder->m_protectionGroups.empty());
+
+    auto consumer = dynamic_cast<Consumer *>(builder->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+    ASSERT_NE(consumer, nullptr);
+    consumer->m_toSync.emplace("536870913", KeyOpFieldsValuesTuple{
+        "536870913", SET_COMMAND, {{"nexthop_group", "1073741825"}, {"esi", "00:00:00:00:00:00:00:00:00:01"}}});
+    builder->doL2NhgTask(*consumer);
+    EXPECT_EQ(builder->m_nhg_nh.count("536870913"), 0u);
+    EXPECT_EQ(builder->m_protectionGroups.count("536870913"), 0u);
+
+    consumer->m_toSync.emplace("1073741825", KeyOpFieldsValuesTuple{
+        "1073741825", SET_COMMAND, {{"nexthop_group", "268435457"}}});
+    builder->doL2NhgTask(*consumer);
+    EXPECT_EQ(builder->m_nhg_nh.count("1073741825"), 0u);
+    EXPECT_EQ(builder->m_protectionGroups.count("1073741825"), 0u);
+}
+
+TEST_F(L2ProtectionTest, MemberRetryTimerCompletesInstallWithoutNewDbRow)
+{
+    fault = "nh-create";
+    member("1073741825"); group("2147483649", "1073741825"); step();
+    ASSERT_FALSE(builder->hasActiveL2Nhg("2147483649"));
+    ASSERT_NE(builder->m_protectionRetryTimer, nullptr);
+    const auto tunnelCreates = calls["tunnel-create"];
+    fault.clear();
+    protectionNow += 100;
+    const auto wasInitDone = gPortsOrch->m_initDone;
+    gPortsOrch->m_initDone = true;
+    EXPECT_TRUE(gPortsOrch->allPortsReady());
+    builder->doTask(*builder->m_protectionRetryTimer);
+    gPortsOrch->m_initDone = wasInitDone;
+    EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649"));
+    EXPECT_EQ(calls["tunnel-create"], tunnelCreates);
+}
+
+TEST_F(L2ProtectionTest, PendingRmacOwnerDoesNotBorrowAnotherMembersReadiness)
+{
+    fault = "rmac-set";
+    member("1073741825"); group("2147483649", "1073741825"); step();
+    ASSERT_EQ(tunnels.size(), 1u);
+    const auto tunnelOid = *tunnels.begin();
+
+    fault.clear();
+    member("1073741826"); group("2147483650", "1073741826");
+    builder->reconcileProtection(); // First owner is still in backoff.
+    EXPECT_FALSE(builder->hasActiveL2Nhg("2147483649"));
+    EXPECT_TRUE(builder->hasActiveL2Nhg("2147483650"));
+
+    builder->deleteProtectionRow("2147483650");
+    builder->deleteProtectionRow("1073741826");
+    builder->reconcileProtection();
+    step();
+    EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649"));
+    EXPECT_TRUE(tunnels.count(tunnelOid));
+}
+
+TEST_F(L2ProtectionTest, MemberProgrammingRetryBackoffCapsAtFiveSeconds)
+{
+    fault = "nh-create";
+    member("1073741825"); group("2147483649", "1073741825"); step();
+    auto &pending = builder->m_protectionMembers.at("1073741825");
+    EXPECT_EQ(pending.retryAt - protectionNow, 100u);
+    for (const uint64_t delay : {200u, 400u, 800u, 1600u, 3200u, 5000u, 5000u})
+    {
+        protectionNow = pending.retryAt;
+        builder->reconcileProtection();
+        EXPECT_EQ(pending.retryAt - protectionNow, delay);
+        EXPECT_EQ(calls["tunnel-create"], 1u);
+    }
+    fault.clear();
+    protectionNow = pending.retryAt;
+    builder->reconcileProtection();
+    EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649"));
 }
 
 TEST_F(L2ProtectionTest, RemovalFailuresRetainResourcesForRetry)
@@ -454,7 +583,7 @@ TEST_F(L2ProtectionTest, InvalidRowsPreserveAcceptedObjectsAndOpaqueUint32Ids)
     builder->updateProtectionRow({"2147483649",SET_COMMAND,{{"unexpected","invalid"}}});
     builder->updateProtectionRow({"2147483649",SET_COMMAND,{{"nexthop_group","1073741825"},{"router_mac","02:00:00:00:00:01"}}});
     step(); EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649")); EXPECT_EQ(builder->m_protectionMembers.size(),1u);
-    member("4294967295","10.0.0.3"); group("2147483650","4294967295"); step();
+    member("1342177279","10.0.0.3"); group("2147483650","1342177279"); step();
     EXPECT_TRUE(builder->hasActiveL2Nhg("2147483650"));
 }
 
@@ -754,9 +883,10 @@ TEST_F(L2ProtectionRefTest, LookupRequiresReadyOwnedGroupAndClearsMissOutput)
     member("1073741825","10.0.0.2",""); step(); EXPECT_FALSE(builder->getNhgOid(2147483649u,oid));
     member("1073741825"); step(); ASSERT_TRUE(builder->getNhgOid(2147483649u,oid));
     EXPECT_EQ(oid,builder->m_protectionGroups.at("2147483649").oid);
-    group(std::to_string(UINT32_MAX),"1073741825"); step();
-    EXPECT_TRUE(builder->getNhgOid(UINT32_MAX,oid));
-    L2NhgReference highId; EXPECT_TRUE(builder->reserveNhg(UINT32_MAX, highId)); builder->unrefNhg(highId);
+    constexpr uint32_t highGroupId = 0x8fffffff;
+    group(std::to_string(highGroupId),"1073741825"); step();
+    EXPECT_TRUE(builder->getNhgOid(highGroupId,oid));
+    L2NhgReference highId; EXPECT_TRUE(builder->reserveNhg(highGroupId, highId)); builder->unrefNhg(highId);
     builder->m_nhg_nh["123"].oid=oid; builder->m_nhg_nh["123"].is_active=true;
     EXPECT_FALSE(builder->getNhgOid(123,oid)); EXPECT_EQ(oid,SAI_NULL_OBJECT_ID);
     builder->deleteProtectionRow("2147483649"); EXPECT_FALSE(builder->getNhgOid(2147483649u,oid));
@@ -1454,6 +1584,7 @@ TEST_F(BpProtectionAttachmentTest, BindingBeforeConfigAndMissingGroupAreRetained
     bind("2147483650"); EXPECT_TRUE(state().empty()); config(); EXPECT_EQ(runtime().lastReason,"nhg_pending");
     group("2147483650","1073741825"); step(); retry(); EXPECT_EQ(refs("2147483650"),1u);
 }
+
 TEST_F(BpProtectionAttachmentTest, BindingValidationAndAuthoritativeRows)
 {
     attached();
@@ -1535,6 +1666,31 @@ TEST_F(BpProtectionAttachmentTest, ClearSetReadAndMismatchKeepPinAndConfigDeleti
         bridgeFault.clear(); bridgeMismatch=0; retry(); EXPECT_EQ(refs(),0u); EXPECT_TRUE(state().empty());
     }
 }
+
+TEST_F(BpProtectionAttachmentTest, SuccessfulClearReleasesPinWhenReadbackIsUnsupported)
+{
+    attached();
+    bridgeFault = "clear-get";
+    bridgeStatus = SAI_STATUS_NOT_SUPPORTED;
+    config(DEL_COMMAND);
+    EXPECT_EQ(bridgeValues[0xabc][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid,
+              SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(refs(), 0u);
+    EXPECT_TRUE(state().empty());
+    bridgeFault.clear();
+}
+
+TEST_F(BpProtectionAttachmentTest, RejectedClearKeepsHardwareGroupPinned)
+{
+    attached();
+    bridgeFault = "clear";
+    bridgeStatus = SAI_STATUS_NOT_SUPPORTED;
+    config(DEL_COMMAND);
+    EXPECT_EQ(refs(), 1u);
+    EXPECT_EQ(bridgeValues[0xabc][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid,
+              builder->m_protectionGroups.at("2147483649").oid);
+    bridgeFault.clear();
+}
 TEST_F(BpProtectionAttachmentTest, ReplacementKeepsBothPinsUntilNewGroupAndPathAreConfirmed)
 {
     attached(); group("2147483650","1073741825"); step();
@@ -1607,10 +1763,14 @@ TEST_F(BpProtectionAttachmentTest, InitialPartialAttachmentRetriesBackupIfPortDr
 TEST_F(BpProtectionAttachmentTest, FirstFailedReadOmitsPathAndConfirmedRetryPublishesHldRow)
 {
     bridgeFault = "get"; attached(); EXPECT_EQ(refs(), 1u);
-    EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT"); EXPECT_FALSE(state().count("protection_state"));
+    EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+    EXPECT_EQ(state().at("reconciliation_reason"), "sai_retry");
+    EXPECT_FALSE(state().count("protection_state"));
     EXPECT_TRUE(state().at("last_resync_ts").empty()); bridgeFault.clear(); retry();
-    EXPECT_EQ(state().size(), 11u); EXPECT_EQ(state().at("protection_state"), "PRIMARY");
-    EXPECT_EQ(state().at("reconciliation_state"), "STEADY"); EXPECT_FALSE(state().at("last_resync_ts").empty());
+    EXPECT_EQ(state().size(), 12u); EXPECT_EQ(state().at("protection_state"), "PRIMARY");
+    EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
+    EXPECT_EQ(state().at("reconciliation_reason"), "path_confirmed");
+    EXPECT_FALSE(state().at("last_resync_ts").empty());
     for (const string field : {"last_event", "programmed_sai_admin_mode", "pending_dependencies", "wtr_state", "retry_attempts"})
         EXPECT_FALSE(state().count(field));
 }
@@ -2912,23 +3072,20 @@ TEST_F(BpProtectionFsmTest, InitialTerminalFailureDrainsOnceAndRequiresConfigToA
 }
 TEST_F(BpProtectionFsmTest, TerminalCleanupStopsAutomaticCallsAndPreservesReferencesUntilReapplied)
 {
-    for (const string stage : {"clear", "clear-get"})
-    {
-        start("AUTO", false); bridgeStatus = SAI_STATUS_NOT_SUPPORTED; bridgeFault = stage;
-        apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
-        EXPECT_TRUE(runtime().blocked); EXPECT_TRUE(runtime().cleanupBlocked); EXPECT_TRUE(runtime().cleanupPending);
-        EXPECT_EQ(refs(), 1u); EXPECT_EQ(state().at("protection_state"), "PRIMARY");
-        const auto writes = bridgeWrites.size(); const auto reads = bridgeReads;
-        bridgeFault.clear(); bind(); link(false); addEvent(port()); tick(100000);
-        EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads); EXPECT_EQ(refs(), 1u);
-        policy("AUTO", false); EXPECT_EQ(refs(), 0u); EXPECT_FALSE(runtime().cleanupBlocked);
-        tick(1); path("PROTECTION");
-        config(DEL_COMMAND); apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND); po();
-    }
+    start("AUTO", false); bridgeStatus = SAI_STATUS_NOT_SUPPORTED; bridgeFault = "clear";
+    apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
+    EXPECT_TRUE(runtime().blocked); EXPECT_TRUE(runtime().cleanupBlocked); EXPECT_TRUE(runtime().cleanupPending);
+    EXPECT_EQ(refs(), 1u); EXPECT_EQ(state().at("protection_state"), "PRIMARY");
+    const auto writes = bridgeWrites.size(); const auto reads = bridgeReads;
+    bridgeFault.clear(); bind(); link(false); addEvent(port()); tick(100000);
+    EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads); EXPECT_EQ(refs(), 1u);
+    policy("AUTO", false); EXPECT_EQ(refs(), 0u); EXPECT_FALSE(runtime().cleanupBlocked);
+    tick(1); path("PROTECTION");
+    config(DEL_COMMAND); apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND); po();
 }
 TEST_F(BpProtectionFsmTest, ExplicitConfigDeletionCanRetryTerminalCleanupWithoutRearmingProgramming)
 {
-    start("AUTO", false); bridgeStatus = SAI_STATUS_NOT_IMPLEMENTED; bridgeFault = "clear-get";
+    start("AUTO", false); bridgeStatus = SAI_STATUS_NOT_IMPLEMENTED; bridgeFault = "clear";
     apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND); EXPECT_EQ(refs(), 1u);
     bridgeFault.clear(); tick(100000); EXPECT_EQ(refs(), 1u);
     config(DEL_COMMAND); EXPECT_EQ(refs(), 0u); EXPECT_TRUE(state().empty());
@@ -2937,7 +3094,7 @@ TEST_F(BpProtectionFsmTest, ExplicitConfigDeletionCanRetryTerminalCleanupWithout
 }
 TEST_F(BpProtectionFsmTest, RemovalProofReleasesPinsButDoesNotClearTerminalFeatureFailure)
 {
-    start("AUTO", false); const auto old = port(); bridgeStatus = SAI_STATUS_NOT_SUPPORTED; bridgeFault = "clear-get";
+    start("AUTO", false); const auto old = port(); bridgeStatus = SAI_STATUS_NOT_SUPPORTED; bridgeFault = "clear";
     apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
     EXPECT_TRUE(runtime().cleanupBlocked); EXPECT_EQ(refs(), 1u);
     preRemove(old); EXPECT_EQ(refs(), 1u);
@@ -2964,7 +3121,7 @@ TEST_F(BpProtectionFsmTest, TerminalReplacementAndCleanupRetainBothPinsUntilExpl
     start("AUTO", false); group("2147483650", "1073741825"); group("2147483651", "1073741825"); step();
     bridgeStatus = SAI_STATUS_NOT_IMPLEMENTED; bridgeFault = "mode"; bind("2147483650");
     EXPECT_TRUE(runtime().blocked); EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 1u);
-    bridgeFault = "clear-get"; tick(1); EXPECT_TRUE(runtime().cleanupBlocked);
+    bridgeFault = "clear"; tick(1); EXPECT_TRUE(runtime().cleanupBlocked);
     EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 1u);
     const auto writes = bridgeWrites.size(); const auto reads = bridgeReads;
     bridgeFault.clear(); bind("2147483651"); link(false); tick(100000);
@@ -3467,6 +3624,7 @@ TEST_F(BpProtectionFsmTest, ReadFailureRetainsConfirmedPathAndReportsInconsisten
     EXPECT_EQ(runtime().observed, "UNKNOWN"); EXPECT_EQ(runtime().lastConfirmedPath, "PRIMARY");
     EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
     EXPECT_EQ(runtime().lastReason, "path_read_failed");
+    EXPECT_EQ(state().at("reconciliation_reason"), "path_read_failed");
     link(true); EXPECT_EQ(wtrStatus(), "WAIT_TO_RESTORE"); // UP stability is independent of backup readback.
     const auto due = runtime().wtrDeadline;
     bridgeFault.clear(); tick(100); path("PROTECTION"); EXPECT_EQ(runtime().wtrDeadline, due);
@@ -3478,12 +3636,14 @@ TEST_F(BpProtectionFsmTest, HldMismatchReportsActualPathAndReadFailureKeepsLastO
     bridgeDelayedState = SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY; link(false);
     EXPECT_EQ(state().at("protection_state"), "PRIMARY"); EXPECT_EQ(state().at("admin_mode"), "AUTO");
     EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+    EXPECT_EQ(state().at("reconciliation_reason"), "path_mismatch");
     EXPECT_NE(state().at("last_resync_ts"), "2000-01-01T00:00:00Z");
     const auto observedAt = state().at("last_resync_ts"); bridgeFault = "get"; tick(100);
     EXPECT_EQ(state().at("protection_state"), "PRIMARY"); EXPECT_EQ(state().at("last_resync_ts"), observedAt);
     EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+    EXPECT_EQ(state().at("reconciliation_reason"), "path_read_failed");
     bridgeFault.clear(); bridgeDelayedState = -1; tick(200); path("PROTECTION");
-    EXPECT_EQ(state().size(), 11u); EXPECT_EQ(state().at("convergence_mode"), "n/a");
+    EXPECT_EQ(state().size(), 12u); EXPECT_EQ(state().at("convergence_mode"), "n/a");
     EXPECT_EQ(state().at("last_arbitration_source"), "n/a");
 }
 TEST_F(BpProtectionFsmTest, EveryReadbackMismatchStaysInconsistent)

@@ -344,7 +344,7 @@ def test_malformed_delete_cannot_withdraw_an_accepted_object(bpp,bpp_fpm,object_
 
 
 @pytest.mark.parametrize('failure',['disconnect','crash'])
-@pytest.mark.parametrize('ids',[(12001,12002,12003),(0xfffffffe,0xffffffff,0x80000001)])
+@pytest.mark.parametrize('ids',[(12001,12002,12003),(0x1ffffffe,0x1fffffff,0x2fffffff)])
 def test_real_kernel_fdbsyncd_members_groups_and_asic_objects_survive_fpm_reset(bpp,bpp_fpm,failure,ids):
     # Actual kernel RTM_NEWNEXTHOP notifications -> actual fdbsyncd. Legacy
     # rows have ONLY remote_vtep or nexthop_group, not synthetic type/owner tags.

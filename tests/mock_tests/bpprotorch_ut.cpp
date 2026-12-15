@@ -324,7 +324,8 @@ TEST_F(BpProtOrchTest, StateReportsHldFieldsWithoutInventingAnUnobservedPath)
     apply("PortChannel0", SET_COMMAND);
     const std::map<std::string, std::string> expected = {
         {"protection_type", "sw_protection"}, {"admin_mode", "AUTO"},
-        {"reconciliation_state", "INCONSISTENT"}, {"convergence_mode", "n/a"},
+        {"reconciliation_state", "INCONSISTENT"}, {"reconciliation_reason", "config_set"},
+        {"convergence_mode", "n/a"},
         {"t_reconcile_armed_at", ""}, {"last_arbitration_outcome", "n/a"},
         {"last_arbitration_source", "n/a"}, {"last_arbitration_ts", ""},
         {"last_cache_update_ts", ""}, {"last_resync_ts", ""}
@@ -362,7 +363,8 @@ TEST_F(BpProtOrchTest, HldPublicationRemovesLegacyDiagnosticsAndUnverifiedPath)
         {"bridge_port_oid", "123"}, {"retry_attempts", "99"}});
     apply("PortChannel0", SET_COMMAND);
     const auto actual = state("PortChannel0");
-    EXPECT_EQ(actual.size(), 10u); EXPECT_EQ(actual.at("reconciliation_state"), "INCONSISTENT");
+    EXPECT_EQ(actual.size(), 11u); EXPECT_EQ(actual.at("reconciliation_state"), "INCONSISTENT");
+    EXPECT_EQ(actual.at("reconciliation_reason"), "config_set");
     for (const string removed : {"protection_state", "desired_sai_admin_mode", "last_event", "wtr_state", "bridge_port_oid", "retry_attempts"})
         EXPECT_FALSE(actual.count(removed));
     EXPECT_TRUE(actual.at("last_resync_ts").empty());
