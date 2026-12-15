@@ -1428,6 +1428,40 @@ static bool queryTunnelTtlUniform(sai_attr_id_t attr_id, bool& answered)
     return false;
 }
 
+// A tunnel created without SAI_TUNNEL_ATTR_ENCAP_TTL_MODE has the SAI default, UNIFORM.
+static bool asicHoldsUniformEncapVxlanTunnel(DBConnector *asic_db)
+{
+    Table tunnels(asic_db, "ASIC_STATE:SAI_OBJECT_TYPE_TUNNEL");
+    vector<string> keys;
+    tunnels.getKeys(keys);
+    for (const auto &key : keys)
+    {
+        vector<FieldValueTuple> fvs;
+        if (!tunnels.get(key, fvs))
+        {
+            continue;
+        }
+        bool vxlan = false;
+        bool uniform = true;
+        for (const auto &fv : fvs)
+        {
+            if (fvField(fv) == "SAI_TUNNEL_ATTR_TYPE")
+            {
+                vxlan = fvValue(fv) == "SAI_TUNNEL_TYPE_VXLAN";
+            }
+            else if (fvField(fv) == "SAI_TUNNEL_ATTR_ENCAP_TTL_MODE")
+            {
+                uniform = fvValue(fv) == "SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL";
+            }
+        }
+        if (vxlan && uniform)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
 void VxlanTunnelOrch::setEncapTtlUniformUnsupported(void)
 {
     m_encapTtlUniformSupported = false;
@@ -1473,20 +1507,15 @@ VxlanTunnelOrch::VxlanTunnelOrch(DBConnector *statedb, DBConnector *db, const st
     m_encapTtlUniformSupported = queryTunnelTtlUniform(SAI_TUNNEL_ATTR_ENCAP_TTL_MODE, answered);
     SWSS_LOG_NOTICE("VxLAN encap TTL mode: %s%s", m_encapTtlUniformSupported ? "uniform" : "pipe",
                     answered ? "" : " (capability query failed)");
-    // A warm start replays the tunnels in INIT_VIEW, where a rejected UNIFORM create still succeeds and
-    // a mode change would make APPLY_VIEW recreate the tunnel. Keep UNIFORM only if the last run used it.
-    if (m_encapTtlUniformSupported && WarmStart::isWarmStart())
+    m_asic_db = shared_ptr<DBConnector>(new DBConnector("ASIC_DB", 0));
+    // A warm start replays the tunnels in INIT_VIEW, where a rejected UNIFORM create still succeeds, and
+    // APPLY_VIEW turns an encap mode change into a SET on the live tunnel. Use UNIFORM only if a VxLAN
+    // tunnel in ASIC_DB has it: ASIC_DB survives a warm reboot, the STATE_DB record does not.
+    if (m_encapTtlUniformSupported && WarmStart::isWarmStart() &&
+        !asicHoldsUniformEncapVxlanTunnel(m_asic_db.get()))
     {
-        string recorded;
-        if (gSwitchOrch)
-        {
-            gSwitchOrch->get_switch_capability(SWITCH_CAPABILITY_TABLE_VXLAN_ENCAP_TTL_UNIFORM_CAPABLE, recorded);
-        }
-        if (recorded != "true")
-        {
-            m_encapTtlUniformSupported = false;
-            SWSS_LOG_NOTICE("VxLAN encap TTL mode: pipe, kept from before the warm start");
-        }
+        m_encapTtlUniformSupported = false;
+        SWSS_LOG_NOTICE("VxLAN encap TTL mode: pipe, no VxLAN tunnel in ASIC_DB has uniform encap");
     }
     if (gSwitchOrch)
     {
@@ -1501,7 +1530,6 @@ VxlanTunnelOrch::VxlanTunnelOrch(DBConnector *statedb, DBConnector *db, const st
     FieldValueTuple fv;
     string tunnel_rate_plugin = "tunnel_rates.lua";
     m_counter_db = shared_ptr<DBConnector>(new DBConnector("COUNTERS_DB", 0, false, "", true));
-    m_asic_db = shared_ptr<DBConnector>(new DBConnector("ASIC_DB", 0));
     try
     {
         string tunnel_rate_script = swss::loadLuaScript(tunnel_rate_plugin);

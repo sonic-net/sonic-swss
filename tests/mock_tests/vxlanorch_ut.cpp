@@ -883,59 +883,105 @@ namespace vxlanorch_test
 
     /*
      * A warm start replays the tunnels in INIT_VIEW, where a UNIFORM create succeeds whatever the ASIC
-     * holds. UNIFORM is kept only when STATE_DB records VXLAN_ENCAP_TTL_UNIFORM_CAPABLE=true: an image
-     * without the capability check left PIPE tunnels and no record. A cold start trusts the query.
+     * holds. UNIFORM is used only when a VxLAN tunnel in ASIC_DB already has it. The STATE_DB record is
+     * not consulted: warm-reboot (scripts/fast-reboot) deletes SWITCH_CAPABILITY, so it would only cover
+     * a swss warm restart (WarmStartIgnoresTheRecord). A cold start trusts the query.
      */
     class VxlanTtlWarmStartTest : public VxlanTtlModeTest
     {
         protected:
-            // recorded is the VXLAN_ENCAP_TTL_UNIFORM_CAPABLE value before the start, nullptr for none.
-            VxlanTunnelOrch* start(const char *recorded, bool warm)
+            struct AsicTunnel
+            {
+                const char *type;
+                const char *encap_ttl_mode; // nullptr: created without the attribute
+            };
+
+            VxlanTunnelOrch* start(const std::vector<AsicTunnel> &asic_tunnels, bool warm,
+                                   const char *recorded = nullptr)
             {
                 sai_enum_cap_ut::EnumValuesCapabilityOverrideGuard caps(ttlCaps(SAI_STATUS_SUCCESS,
                     {SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL, SAI_TUNNEL_TTL_MODE_PIPE_MODEL},
                     {SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL, SAI_TUNNEL_TTL_MODE_PIPE_MODEL}));
                 initSwitchOrch();
-                Table table(m_state_db.get(), "SWITCH_CAPABILITY");
+                Table capability(m_state_db.get(), "SWITCH_CAPABILITY");
                 if (recorded)
                 {
-                    table.hset("switch", "VXLAN_ENCAP_TTL_UNIFORM_CAPABLE", recorded);
+                    capability.hset("switch", "VXLAN_ENCAP_TTL_UNIFORM_CAPABLE", recorded);
                 }
                 else
                 {
-                    table.hdel("switch", "VXLAN_ENCAP_TTL_UNIFORM_CAPABLE");
+                    capability.hdel("switch", "VXLAN_ENCAP_TTL_UNIFORM_CAPABLE");
+                }
+                swss::DBConnector asic_db("ASIC_DB", 0);
+                Table tunnels(&asic_db, "ASIC_STATE:SAI_OBJECT_TYPE_TUNNEL");
+                std::vector<std::string> keys;
+                tunnels.getKeys(keys);
+                for (const auto &key : keys)
+                {
+                    tunnels.del(key);
+                }
+                for (size_t i = 0; i < asic_tunnels.size(); i++)
+                {
+                    std::vector<FieldValueTuple> fvs = {{"SAI_TUNNEL_ATTR_TYPE", asic_tunnels[i].type},
+                                                        {"SAI_TUNNEL_ATTR_PEER_MODE", "SAI_TUNNEL_PEER_MODE_P2MP"}};
+                    if (asic_tunnels[i].encap_ttl_mode)
+                    {
+                        fvs.emplace_back("SAI_TUNNEL_ATTR_ENCAP_TTL_MODE", asic_tunnels[i].encap_ttl_mode);
+                    }
+                    tunnels.set("oid:0x2a00000000000" + std::to_string(i + 1), fvs);
                 }
                 swss::WarmStart::getInstance().m_enabled = warm;
                 initVxlanOrch();
                 swss::WarmStart::getInstance().m_enabled = false;
+                for (size_t i = 0; i < asic_tunnels.size(); i++)
+                {
+                    tunnels.del("oid:0x2a00000000000" + std::to_string(i + 1));
+                }
                 return gDirectory.get<VxlanTunnelOrch*>();
             }
+
+            static constexpr const char *VXLAN = "SAI_TUNNEL_TYPE_VXLAN";
+            static constexpr const char *UNIFORM = "SAI_TUNNEL_TTL_MODE_UNIFORM_MODEL";
+            static constexpr const char *PIPE = "SAI_TUNNEL_TTL_MODE_PIPE_MODEL";
     };
 
-    TEST_F(VxlanTtlWarmStartTest, WarmStartKeepsRecordedUniform)
+    TEST_F(VxlanTtlWarmStartTest, WarmStartKeepsUniformTunnelInAsicDb)
     {
-        VxlanTunnelOrch* vxlan_orch = start("true", true);
+        VxlanTunnelOrch* vxlan_orch = start({{VXLAN, PIPE}, {VXLAN, UNIFORM}}, true);
         EXPECT_TRUE(vxlan_orch->isEncapTtlUniformSupported());
         EXPECT_EQ(encapUniformCapable(), "true");
     }
 
-    TEST_F(VxlanTtlWarmStartTest, WarmStartKeepsRecordedPipe)
+    TEST_F(VxlanTtlWarmStartTest, WarmStartTreatsTunnelWithoutEncapModeAsUniform)
     {
-        VxlanTunnelOrch* vxlan_orch = start("false", true);
+        VxlanTunnelOrch* vxlan_orch = start({{VXLAN, nullptr}}, true);
+        EXPECT_TRUE(vxlan_orch->isEncapTtlUniformSupported());
+    }
+
+    TEST_F(VxlanTtlWarmStartTest, WarmStartKeepsPipeTunnelsInAsicDb)
+    {
+        VxlanTunnelOrch* vxlan_orch = start({{VXLAN, PIPE}, {"SAI_TUNNEL_TYPE_IPINIP", UNIFORM}}, true);
         EXPECT_FALSE(vxlan_orch->isEncapTtlUniformSupported());
         EXPECT_EQ(encapUniformCapable(), "false");
     }
 
-    TEST_F(VxlanTtlWarmStartTest, WarmStartWithoutRecordUsesPipe)
+    TEST_F(VxlanTtlWarmStartTest, WarmStartWithoutTunnelsUsesPipe)
     {
-        VxlanTunnelOrch* vxlan_orch = start(nullptr, true);
+        VxlanTunnelOrch* vxlan_orch = start({}, true);
+        EXPECT_FALSE(vxlan_orch->isEncapTtlUniformSupported());
+        EXPECT_EQ(encapUniformCapable(), "false");
+    }
+
+    TEST_F(VxlanTtlWarmStartTest, WarmStartIgnoresTheRecord)
+    {
+        VxlanTunnelOrch* vxlan_orch = start({{VXLAN, PIPE}}, true, "true");
         EXPECT_FALSE(vxlan_orch->isEncapTtlUniformSupported());
         EXPECT_EQ(encapUniformCapable(), "false");
     }
 
     TEST_F(VxlanTtlWarmStartTest, ColdStartTrustsTheQuery)
     {
-        VxlanTunnelOrch* vxlan_orch = start("false", false);
+        VxlanTunnelOrch* vxlan_orch = start({{VXLAN, PIPE}}, false, "false");
         EXPECT_TRUE(vxlan_orch->isEncapTtlUniformSupported());
         EXPECT_EQ(encapUniformCapable(), "true");
     }
