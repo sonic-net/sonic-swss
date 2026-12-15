@@ -316,6 +316,10 @@ public:
 
     bool removeVxlanTunnelMap(string tunnelName, uint32_t vni);
 
+    bool removeTunnelMapReference(const std::string& tunnelName);
+
+    bool cleanupPendingTunnel(const std::string& tunnelName);
+
     sai_object_id_t
     createNextHopTunnel(string tunnelName, IpAddress& ipAddr, MacAddress macAddress, uint32_t vni=0);
 
@@ -453,6 +457,7 @@ public:
 struct vrf_map_entry_t {
     sai_object_id_t encap_id = SAI_NULL_OBJECT_ID;
     sai_object_id_t decap_id = SAI_NULL_OBJECT_ID;
+    std::string vrf_name;
     bool isL2Vni = false;
     std::string vniVlanMapName;
     uint32_t vlan_id = 0;
@@ -510,6 +515,12 @@ private:
     virtual bool delOperation(const Request& request);
 
     EvpnRemoteVniRequest request_;
+
+    // (vid, remote VTEP) entries holding a tunnel user reference whose VLAN member
+    // add has not succeeded yet.
+    std::set<std::pair<sai_vlan_id_t, std::string>> m_pendingVlanMembers;
+    // (vid, remote VTEP) entries whose VLAN member add failure has been logged at ERROR.
+    std::set<std::pair<sai_vlan_id_t, std::string>> m_vlanMemberFailureLogged;
 };
 
 class EvpnRemoteVnip2mpOrch : public Orch2
@@ -523,6 +534,9 @@ private:
     virtual bool delOperation(const Request& request);
 
     EvpnRemoteVniRequest request_;
+
+    // (vid, remote VTEP) entries whose VLAN member add failure has been logged at ERROR.
+    std::set<std::pair<sai_vlan_id_t, std::string>> m_vlanMemberFailureLogged;
 };
 
 //------------- EVPN_NVO Table -------------------------

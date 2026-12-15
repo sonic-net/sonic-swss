@@ -5,7 +5,7 @@ import pytest
 import re
 import json
 from swsscommon import swsscommon
-from dvslib.dvs_common import wait_for_result
+from dvslib.dvs_common import wait_for_result, PollingConfig
 
 PFCWD_TABLE_NAME = "DROP_TEST_TABLE"
 PFCWD_TABLE_TYPE = "DROP"
@@ -128,6 +128,7 @@ class TestPfcwdFunc(object):
         self.asic_db = dvs.get_asic_db()
         self.config_db = dvs.get_config_db()
         self.counters_db = dvs.get_counters_db()
+        self.state_db = dvs.get_state_db()
 
     def set_flex_counter_status(self, key, state):
         fvs = {'FLEX_COUNTER_STATUS': state}
@@ -198,6 +199,39 @@ class TestPfcwdFunc(object):
             for queue in queues:
                 queue_name = port + ":" + str(queue)
                 self.counters_db.wait_for_field_match("COUNTERS", self.queue_oids[queue_name], fvs)
+
+    def verify_pfcwd_history(self, queues, storm="1", restored=False):
+        # PFC_WD_STATE holds the current storm state, PFC_WD_STORM_HISTORY the storms;
+        # storm_<n>_restored is written on restore only
+        entries = []
+        for port in self.test_ports:
+            for queue in queues:
+                key = port + "|" + str(queue)
+                detected = "storm_%s_detected" % storm
+                restored_field = "storm_%s_restored" % storm
+                status = "storm_restored" if restored else "storm_detected"
+
+                def check(key=key):
+                    state = self.state_db.get_entry("PFC_WD_STATE", key)
+                    history = self.state_db.get_entry("PFC_WD_STORM_HISTORY", key)
+                    ok = (state.get("status") == status and
+                          history.get("last_storm") == storm and
+                          detected in history and
+                          (restored_field in history) == restored)
+                    return (ok, (state, history))
+
+                _, entry = wait_for_result(
+                    check,
+                    failure_message="pfcwd storm record %s missing or in wrong state (restored=%s)" % (key, restored))
+                entries.append(entry)
+        return entries
+
+    def verify_pfcwd_history_cleared(self, queues):
+        for port in self.test_ports:
+            for queue in queues:
+                key = port + "|" + str(queue)
+                self.state_db.wait_for_deleted_entry("PFC_WD_STATE", key)
+                self.state_db.wait_for_deleted_entry("PFC_WD_STORM_HISTORY", key)
 
     def reset_pfcwd_counters(self, queues):
         fvs = {"PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED" : "0",
@@ -306,6 +340,60 @@ class TestPfcwdFunc(object):
             self.wait_pfcwd_unregistered(storm_queue)
             self.reset_pfcwd_counters(storm_queue)
 
+    def test_pfcwd_storm_history(self, dvs, setup_teardown_test):
+        test_queues = [3, 4]
+        storm_queue = [3]
+        history_keys = [port + "|" + str(queue) for port in self.test_ports for queue in storm_queue]
+        epoch_us = re.compile(r"^\d{16}$")
+        try:
+            for key in history_keys:
+                self.state_db.delete_entry("PFC_WD_STATE", key)
+                self.state_db.delete_entry("PFC_WD_STORM_HISTORY", key)
+
+            self.set_ports_pfc(pfc_queues=test_queues)
+            self.verify_ports_pfc(test_queues)
+
+            self.start_pfcwd_on_ports(action="drop")
+            self.verify_pfcwd_action(storm_queue, "drop")
+
+            # start pfc storm; storm 1 opens with its detect time only
+            self.set_storm_state(storm_queue)
+            self.verify_pfcwd_state(storm_queue)
+            for state, history in self.verify_pfcwd_history(storm_queue):
+                assert state["detection_count"] == "1"
+                assert state["restoration_count"] == "0"
+                assert epoch_us.match(history["storm_1_detected"])
+                assert history["storm_1_mechanism"] == "SOFTWARE"
+                assert state["last_detection_time"] == history["storm_1_detected"]
+
+            # stop storm; storm 1 is closed with restore time, duration and packet counts
+            self.set_storm_state(storm_queue, state="disabled")
+            self.verify_pfcwd_counters(storm_queue, restore="1")
+            for state, history in self.verify_pfcwd_history(storm_queue, restored=True):
+                assert state["restoration_count"] == "1"
+                assert epoch_us.match(history["storm_1_restored"])
+                assert state["last_restoration_time"] == history["storm_1_restored"]
+                assert state["storm_duration_ms"] == history["storm_1_duration_ms"]
+                assert int(history["storm_1_restored"]) >= int(history["storm_1_detected"])
+                assert int(history["storm_1_duration_ms"]) >= 0
+                for field in ["storm_1_tx_packets", "storm_1_tx_dropped",
+                              "storm_1_rx_packets", "storm_1_rx_dropped"]:
+                    assert field in history, "%s missing from storm history" % field
+                    assert int(history[field]) >= 0
+
+            # removing the watchdog from the port clears its storms
+            self.stop_pfcwd_on_ports()
+            self.verify_pfcwd_history_cleared(storm_queue)
+
+        finally:
+            self.set_storm_state(storm_queue, state="disabled")
+            self.stop_pfcwd_on_ports()
+            self.wait_pfcwd_unregistered(storm_queue)
+            self.reset_pfcwd_counters(storm_queue)
+            for key in history_keys:
+                self.state_db.delete_entry("PFC_WD_STATE", key)
+                self.state_db.delete_entry("PFC_WD_STORM_HISTORY", key)
+
     def test_pfcwd_brs_invalid_value_ignored(self, dvs, setup_teardown_test):
         """An unsupported BIG_RED_SWITCH value is rejected and pfcwd keeps working normally."""
         test_queues = [3, 4]
@@ -413,6 +501,82 @@ class TestPfcwdFunc(object):
             self.reset_pfcwd_counters(storm_queue)
             for port, _field, _value in bad_rows:
                 self.app_db.delete_entry("PFC_WD_TABLE", port)
+
+    def test_pfcwd_stop_clears_detection_state(self, dvs, setup_teardown_test):
+        queue_fields = ["PFC_WD_DETECTION_TIME_LEFT", "SAI_QUEUE_STAT_PACKETS_last"]
+        port_fields = ["SAI_PORT_STAT_PFC_3_RX_PKTS_last"]
+        try:
+            test_queues = [3, 4]
+            self.set_ports_pfc(pfc_queues=test_queues)
+            self.verify_ports_pfc(test_queues)
+
+            self.start_pfcwd_on_ports()
+
+            # wait for the detect plugin to lay down its countdown and baseline
+            queue_oid = self.queue_oids["Ethernet0:3"]
+            port_oid = self.port_oids["Ethernet0"]
+            self.counters_db.wait_for_fields("COUNTERS", queue_oid, queue_fields)
+            self.counters_db.wait_for_fields("COUNTERS", port_oid, port_fields)
+
+            self.stop_pfcwd_on_ports()
+
+            # a re-enable must start from a fresh countdown and baseline, not
+            # resume from the pre-disable state
+            def _cleared():
+                q = self.counters_db.get_entry("COUNTERS", queue_oid)
+                p = self.counters_db.get_entry("COUNTERS", port_oid)
+                present = [f for f in queue_fields if f in q] + [f for f in port_fields if f in p]
+                return (not present, present)
+
+            wait_for_result(_cleared, PollingConfig(polling_interval=1, timeout=10, strict=True))
+        finally:
+            self.stop_pfcwd_on_ports()
+
+    def test_pfcwd_start_ignores_stale_detection_state(self, dvs, setup_teardown_test):
+        # State left in COUNTERS_DB by an earlier registration that was never
+        # unregistered (orchagent restarting on a live database) must not
+        # shorten the new registration's detection time.
+        storm_queue = [3]
+        queue_oid = self.queue_oids["Ethernet0:3"]
+        port_oid = self.port_oids["Ethernet0"]
+        try:
+            self.set_ports_pfc(pfc_queues=[3, 4])
+            self.verify_ports_pfc([3, 4])
+
+            self.start_pfcwd_on_ports(detection_time="5000")
+            self.counters_db.wait_for_fields("COUNTERS", port_oid, ["SAI_PORT_STAT_PFC_3_RX_PKTS_last"])
+            self.stop_pfcwd_on_ports()
+
+            # a baseline and an almost spent countdown, as a previous
+            # registration would have left them
+            q = self.counters_db.get_entry("COUNTERS", queue_oid)
+            p = self.counters_db.get_entry("COUNTERS", port_oid)
+            self.counters_db.update_entry("COUNTERS", queue_oid, {
+                "PFC_WD_DETECTION_TIME_LEFT": "1",
+                "SAI_QUEUE_STAT_PACKETS_last": q["SAI_QUEUE_STAT_PACKETS"]})
+            self.counters_db.update_entry("COUNTERS", port_oid, {
+                "SAI_PORT_STAT_PFC_3_RX_PKTS_last": p["SAI_PORT_STAT_PFC_3_RX_PKTS"],
+                "SAI_PORT_STAT_PFC_3_RX_PAUSE_DURATION_US_last": p["SAI_PORT_STAT_PFC_3_RX_PAUSE_DURATION_US"]})
+
+            self.set_storm_state(storm_queue)
+            self.start_pfcwd_on_ports(detection_time="5000")
+
+            # resuming the planted countdown would storm on the first poll
+            deadline = time.time() + 2
+            while time.time() < deadline:
+                status = self.counters_db.get_entry("COUNTERS", queue_oid).get("PFC_WD_STATUS")
+                assert status != "stormed", "storm declared from stale countdown"
+                time.sleep(0.1)
+
+            # and the storm is still detected once the full detection time runs
+            self.counters_db.wait_for_field_match("COUNTERS", queue_oid, {"PFC_WD_STATUS": "stormed"},
+                                                  polling_config=PollingConfig(polling_interval=0.5, timeout=15, strict=True))
+        finally:
+            self.set_storm_state(storm_queue, state="disabled")
+            self.counters_db.wait_for_field_match("COUNTERS", queue_oid, {"PFC_WD_STATUS": "operational"},
+                                                  polling_config=PollingConfig(polling_interval=0.5, timeout=15, strict=False))
+            self.reset_pfcwd_counters(storm_queue)
+            self.stop_pfcwd_on_ports()
 
     def test_pfcwd_software_multi_queue(self, dvs, setup_teardown_test):
         try:

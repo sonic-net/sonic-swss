@@ -171,6 +171,13 @@ and reflects the LAG ports into the redis under: `LAG_TABLE:<team0>:port`
     nexthop_group = string ; index within the NEXTHOP_GROUP_TABLE, used instead of nexthop and intf fields
     segment       = string ; SRV6 segment name
     seg_src       = string ; ipv6 address for SRV6 tunnel source
+    primary_nh_count = 1*4DIGIT ; Optional. count is the number of next hops in nexthop.
+                                ; The first primary_nh_count entries of nexthop are
+                                ; primaries, the rest standbys. Absent or == count: plain ECMP over all
+                                ; next hops. 0 < n < count: two-level protection NHG when
+                                ; protection NHGs are supported; otherwise, and for overlay,
+                                ; SRv6 and blackhole rows, ECMP over the primaries.
+                                ; 0 or > count: invalid, the route is dropped.
 
 ---------------------------------------------
 
@@ -239,11 +246,57 @@ and reflects the LAG ports into the redis under: `LAG_TABLE:<team0>:port`
 
 ---------------------------------------------
 ### SRV6_MY_SID_TABLE
-    ; Stores SRV6 MY_SID table entries and associated actions
-    key           = STRING ; SRV6 MY_SID prefix string
+    ; Stores SRV6 MySID forwarding entries and associated endpoint behaviors.
+    ; Static entries are owned by FRR/staticd or the kernel. Zebra sends them to
+    ; fpmsyncd as RTM_NEWSRV6LOCALSID and RTM_DELSRV6LOCALSID messages; fpmsyncd
+    ; is the producer of this APP_DB table. CONFIG_DB SRV6_MY_SIDS and
+    ; SRV6_MY_LOCATORS provide supplemental locator and decapsulation policy and
+    ; do not create the forwarding entry.
+    ;
+    ; The four decimal lengths describe the SID structure. Their sum must not
+    ; exceed 128, and sid must be an IPv6 address.
+    key           = block_len ":" node_len ":" function_len ":" argument_len ":" sid
+    block_len     = 1*3DIGIT
+    node_len      = 1*3DIGIT
+    function_len  = 1*3DIGIT
+    argument_len  = 1*3DIGIT
+    sid           = IPv6address
     ; field       = value
-    action        = STRING ; MY_SID actions like "end", "end.dt46"
-    vrf           = STRING ; VRF string for END.DT46 or END.DT4 or END.DT6
+    action        = STRING ; MySID action, for example "end", "end.x", "end.dt46", "un", or "udt46"
+    vrf           = STRING ; Required by VRF-based actions; "default" selects the default virtual router
+    adj           = IPv4address / IPv6address [ "@" ifName ] ; Required by adjacency-based actions
+
+    ; During a bgp/fpmsyncd warm restart, ROUTE_TABLE and SRV6_MY_SID_TABLE are
+    ; restored and reconciled by one WarmStartHelper and one bgp finite-state
+    ; machine. Unchanged rows produce no APP_DB write. Replayed SET and DEL
+    ; messages are deferred until reconciliation; changed and new rows are set,
+    ; explicitly deleted and stale rows are removed. When bgp warm restart is
+    ; disabled, fpmsyncd writes this table directly.
+    ;
+    ; Reconciliation is safe only when zebra's reconnect replay includes every
+    ; static MySID before the selected completion barrier closes. Deployments
+    ; using BGP EOIU must guarantee that staticd/kernel MySID replay precedes the
+    ; IPv4 and IPv6 EOIU markers plus the configured hold interval. The timer
+    ; fallback has the same complete-replay requirement. If FRR cannot provide
+    ; that ordering, it must provide a dedicated replay-complete marker before
+    ; bgp warm restart is enabled for static MySIDs; SWSS cannot infer completion
+    ; from an idle FPM stream.
+
+    ; MySID processing follows the standard task-status convention in both normal
+    ; operation and warm restore: invalid requests and permanent failures are
+    ; reported and discarded from the task queue; only retryable work remains
+    ; pending or in the dependency retry cache. Discarding a task does not delete
+    ; its APP_DB row.
+    ;
+    ; If MySID creation reports ITEM_ALREADY_EXISTS and retained tunnel/counter
+    ; OIDs conflict with locally owned resources, the conflict handler leaves the
+    ; retained entry unchanged and reports the conflicting OIDs in STATE_DB
+    ; PROCESS_HEALTH|orchagent and syslog. Equivalent attributes do not establish
+    ; ownership. The task fails without automatic retry in either mode.
+    ; Cleanup releases only resources allocated by the failed attempt and restores
+    ; any pre-existing counter-name mapping. A discarded failure does not block
+    ; APPLY_VIEW, which may remove retained entries absent from the restored view.
+    ; Operator recovery must resolve the ownership conflict before resubmission.
 
 ---------------------------------------------
 ### FDB_TABLE
@@ -797,14 +850,17 @@ Stores information about mirror sessions and their properties.
     dscp      = h8                    ; Session DSCP
     ttl       = h8                    ; Session TTL
     queue     = h8                    ; Session output queue
+    label     = mirror-label          ; Session optional stable warm-reboot identity
     policer   = policer_name          ; Session policer name
     dst_port  = PORT_TABLE|ifname     ; Session destination PORT
     src_port  = PORT_TABLE|ifname     ; Session source PORT/LAG list
     direction = "RX"/"TX"/"BOTH"      ; Session direction
     type      = "SPAN"/"ERSPAN"       ; Session type. Default is ERSPAN
 
-    ;value annotations
+    ; value annotations
     mirror_session_name = 1*255VCHAR
+    mirror-label        = 1*31mirror-label-char
+    mirror-label-char   = ALPHA / DIGIT / "_" / "-"
     policer_name        = 1*255VCHAR
     h8                  = 1*2HEXDIG
     h16                 = 1*4HEXDIG
@@ -824,7 +880,8 @@ Example:
                 "gre_type": "0x6558",
                 "dscp": "50",
                 "ttl": "64",
-                "queue": "0"
+                "queue": "0",
+                "label": "session_1"
             },
             "OP": "SET"
         }
@@ -838,10 +895,11 @@ Example:
                 "gre_type": "0x6558",
                 "dscp": "50",
                 "ttl": "64",
-                "queue": "0"
-                "src_port": "Ethernet0,PortChannel001"
-                "direction": "BOTH"
-                "type": "ERSPAN"
+                "queue": "0",
+                "src_port": "Ethernet0,PortChannel001",
+                "direction": "BOTH",
+                "type": "ERSPAN",
+                "label": "session_2"
             },
             "OP": "SET"
         }
@@ -850,10 +908,11 @@ Example:
     [
         {
             "MIRROR_SESSION_TABLE:session_3": {
-                "type": "SPAN"
-                "dst_port": "Ethernet0"
-                "src_port": "Ethernet4,PortChannel002"
-                "direction": "BOTH"
+                "type": "SPAN",
+                "dst_port": "Ethernet0",
+                "src_port": "Ethernet4,PortChannel002",
+                "direction": "BOTH",
+                "label": "session_3"
             },
             "OP": "SET"
         }

@@ -12,19 +12,21 @@ use std::time::Duration;
 use tokio::{spawn, sync::mpsc::channel};
 
 // Internal actor implementations
+#[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
+use crate::actor::local_storage::{LocalStorage, LocalStorageArgs};
 use crate::actor::{
     control_netlink::ControlNetlinkActor,
     counter_db::{CounterDBActor, CounterDBConfig},
     data_netlink::{get_genl_family_group, DataNetlinkActor},
     ipfix::IpfixActor,
+    otel::{OtelActor, OtelActorConfig},
     stats_reporter::{ConsoleWriter, StatsReporterActor, StatsReporterConfig},
     swss::SwssActor,
-    otel::{OtelActor, OtelActorConfig},
 };
 
 // Internal exit codes
-use countersyncd::exit_codes::{EXIT_FAILURE, EXIT_OTEL_EXPORT_RETRIES_EXHAUSTED};
 use crate::utilities::{set_comm_capacity, set_comm_log_interval_secs, ChannelLabel};
+use countersyncd::exit_codes::{EXIT_FAILURE, EXIT_OTEL_EXPORT_RETRIES_EXHAUSTED};
 
 /// Initialize logging based on command line arguments
 fn init_logging(log_level: &str, log_format: &str) {
@@ -92,6 +94,55 @@ struct SupervisorExit {
     message: String,
 }
 
+/// Below supervisord's default stopwaitsecs (10 s), after which it sends SIGKILL.
+#[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
+const LOCAL_STORAGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// SIGINT and SIGTERM, handled only to drain local storage before exiting.
+struct ShutdownSignals {
+    interrupt: tokio::signal::unix::Signal,
+    terminate: tokio::signal::unix::Signal,
+}
+
+impl ShutdownSignals {
+    fn install() -> std::io::Result<Self> {
+        use tokio::signal::unix::{signal, SignalKind};
+        Ok(Self {
+            interrupt: signal(SignalKind::interrupt())?,
+            terminate: signal(SignalKind::terminate())?,
+        })
+    }
+
+    async fn recv(&mut self) -> ShutdownSignal {
+        tokio::select! {
+            _ = self.interrupt.recv() => ShutdownSignal { name: "SIGINT", number: libc::SIGINT },
+            _ = self.terminate.recv() => ShutdownSignal { name: "SIGTERM", number: libc::SIGTERM },
+        }
+    }
+}
+
+/// A handled SIGINT or SIGTERM.
+#[derive(Clone, Copy)]
+struct ShutdownSignal {
+    name: &'static str,
+    number: libc::c_int,
+}
+
+impl ShutdownSignal {
+    /// End the process by this signal, as without the handler, so that the
+    /// exit status does not depend on whether local storage is enabled.
+    fn terminate(self) -> ! {
+        // SAFETY: restoring the default action and raising a signal have no
+        // preconditions. The default action of SIGINT and SIGTERM ends the process.
+        unsafe {
+            libc::signal(self.number, libc::SIG_DFL);
+            libc::raise(self.number);
+        }
+        // Reached only if the signal is blocked.
+        std::process::exit(128 + self.number)
+    }
+}
+
 fn describe_join_error(e: tokio::task::JoinError) -> String {
     if e.is_panic() {
         format!("task panicked: {}", e)
@@ -146,6 +197,29 @@ fn classify_otel_join(
     }
 }
 
+fn parse_positive_capacity(value: &str) -> Result<usize, String> {
+    let capacity = value
+        .parse::<usize>()
+        .map_err(|e| format!("invalid channel capacity '{value}': {e}"))?;
+    if capacity == 0 {
+        return Err("channel capacity must be at least 1".to_string());
+    }
+    Ok(capacity)
+}
+
+const MAX_BATCH_CHANNEL_CAPACITY: usize = 64;
+
+fn clamp_batch_capacity(option: &str, capacity: usize) -> usize {
+    if capacity > MAX_BATCH_CHANNEL_CAPACITY {
+        warn!(
+            "{option}={capacity} exceeds the effective maximum {MAX_BATCH_CHANNEL_CAPACITY}; clamping for bounded batch memory"
+        );
+        MAX_BATCH_CHANNEL_CAPACITY
+    } else {
+        capacity
+    }
+}
+
 /// SONiC High Frequency Telemetry Counter Sync Daemon
 ///
 /// This application processes high-frequency telemetry data from SONiC switches,
@@ -160,6 +234,10 @@ fn classify_otel_join(
 /// - CounterDBActor: Writes processed statistics to the Counter Database in Redis
 #[derive(Parser)]
 #[command(author, version, about, long_about = None)]
+#[cfg_attr(
+    not(all(feature = "local-storage", target_pointer_width = "64")),
+    command(after_help = "Local storage is not available in this build: it needs a 64-bit target and the local-storage feature.")
+)]
 struct Args {
     /// Enable stats reporting to console
     #[arg(short, long, default_value = "false")]
@@ -211,11 +289,13 @@ struct Args {
     )]
     comm_stats_interval: u64,
 
-    /// Netlink socket receive buffer size in bytes (0 = OS default). Increase to reduce ENOBUFS under high HFT load.
+    /// Netlink socket receive buffer size in bytes (0 = OS default). The default
+    /// 64 MiB request becomes a 128 MiB kernel buffer (Linux doubles it), which
+    /// absorbs ~100 ms CPU stalls at a 100 us HFT poll interval without ENOBUFS.
     #[arg(
         long,
-        default_value = "4194304",
-        help = "Netlink SO_RCVBUF size in bytes (0 = default). Use 4MB or higher if you see 'Netlink receive buffer full (ENOBUFS)'"
+        default_value = "67108864",
+        help = "Netlink receive buffer size in bytes (0 = OS default). Set with SO_RCVBUFFORCE (needs CAP_NET_ADMIN), falling back to SO_RCVBUF capped by net.core.rmem_max. Linux doubles the value. Increase if you see 'Netlink receive buffer full (ENOBUFS)'"
     )]
     netlink_rcvbuf: usize,
 
@@ -231,6 +311,7 @@ struct Args {
     #[arg(
         long,
         default_value = "1024",
+        value_parser = parse_positive_capacity,
         help = "Set the channel capacity for IPFIX records from data_netlink to ipfix actor"
     )]
     data_netlink_capacity: usize,
@@ -238,16 +319,18 @@ struct Args {
     /// Channel capacity for stats_reporter communication  
     #[arg(
         long,
-        default_value = "1024",
-        help = "Set the channel capacity for stats_reporter actor"
+        default_value = "32",
+        value_parser = parse_positive_capacity,
+        help = "Set the SAI stats batch channel capacity for stats_reporter; values above 64 are accepted and clamped to 64"
     )]
     stats_reporter_capacity: usize,
 
     /// Channel capacity for counter_db communication  
     #[arg(
         long,
-        default_value = "1024",
-        help = "Set the channel capacity for counter_db actor"
+        default_value = "32",
+        value_parser = parse_positive_capacity,
+        help = "Set the SAI stats batch channel capacity for counter_db; values above 64 are accepted and clamped to 64"
     )]
     counter_db_capacity: usize,
 
@@ -267,7 +350,8 @@ struct Args {
     #[arg(
         long,
         default_value = "1024",
-        help = "Set the channel capacity for otel actor"
+        value_parser = parse_positive_capacity,
+        help = "Set the SAI stats batch channel capacity for otel; must be positive, with no upper clamp"
     )]
     otel_capacity: usize,
 
@@ -286,15 +370,36 @@ struct Args {
         help = "Flush timeout (ms) for OTLP export batch"
     )]
     otel_flush_timeout_ms: u64,
+
+    #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
+    #[command(flatten)]
+    local_storage: LocalStorageArgs,
+}
+
+impl Args {
+    fn normalize_capacities(&mut self) {
+        self.stats_reporter_capacity =
+            clamp_batch_capacity("--stats-reporter-capacity", self.stats_reporter_capacity);
+        self.counter_db_capacity =
+            clamp_batch_capacity("--counter-db-capacity", self.counter_db_capacity);
+        #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
+        {
+            self.local_storage.local_storage_capacity = clamp_batch_capacity(
+                "--local-storage-capacity",
+                self.local_storage.local_storage_capacity,
+            );
+        }
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Parse command line arguments
-    let args = Args::parse();
+    let mut args = Args::parse();
 
     // Initialize logging based on command line arguments
     init_logging(&args.log_level, &args.log_format);
+    args.normalize_capacities();
 
     if let Some(value) = args.socket_readiness_timeout_ms {
         warn!(
@@ -332,7 +437,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     info!("Netlink data socket uses event-driven readiness notifications");
     info!(
         "Channel capacities - ipfix_records: {}, stats_reporter: {}, counter_db: {}, otel: {}",
-        args.data_netlink_capacity, args.stats_reporter_capacity, args.counter_db_capacity, args.otel_capacity
+        args.data_netlink_capacity,
+        args.stats_reporter_capacity,
+        args.counter_db_capacity,
+        args.otel_capacity
     );
 
     set_comm_log_interval_secs(args.comm_stats_interval);
@@ -347,9 +455,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (otel_shutdown_sender, _otel_shutdown_receiver) = tokio::sync::oneshot::channel();
 
     set_comm_capacity(ChannelLabel::ControlNetlinkToDataNetlink, 10);
-    set_comm_capacity(ChannelLabel::DataNetlinkToIpfixRecords, args.data_netlink_capacity);
+    set_comm_capacity(
+        ChannelLabel::DataNetlinkToIpfixRecords,
+        args.data_netlink_capacity,
+    );
     set_comm_capacity(ChannelLabel::SwssToIpfixTemplates, 10);
-    set_comm_capacity(ChannelLabel::IpfixToStatsReporter, args.stats_reporter_capacity);
+    set_comm_capacity(
+        ChannelLabel::IpfixToStatsReporter,
+        args.stats_reporter_capacity,
+    );
     set_comm_capacity(ChannelLabel::IpfixToCounterDb, args.counter_db_capacity);
     set_comm_capacity(ChannelLabel::IpfixToOtel, args.otel_capacity);
 
@@ -366,8 +480,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     );
     data_netlink.add_recipient(ipfix_record_sender);
 
-    let control_netlink =
-        ControlNetlinkActor::new(family.as_str(), group.as_str(), command_sender);
+    let control_netlink = ControlNetlinkActor::new(family.as_str(), group.as_str(), command_sender);
 
     let mut ipfix = IpfixActor::new(ipfix_template_receiver, ipfix_record_receiver);
 
@@ -450,6 +563,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    // Setup failure disables only this optional sink. Keep the sole sender in
+    // IPFIX so aborting that actor closes the queue and starts a graceful drain.
+    #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
+    let local_storage = args.local_storage.enable_local_storage.then(|| {
+        let (storage, sender) = LocalStorage::new(
+            args.local_storage.config(),
+            args.local_storage.local_storage_capacity,
+        );
+        ipfix.add_recipient(sender);
+        storage
+    });
+
+    // Handle SIGINT/SIGTERM only to drain local storage; otherwise keep the
+    // default termination. Install after critical startup: synchronous
+    // initialization (notably SwssActor's Redis connection) can block indefinitely.
+    #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
+    let drain_on_signal = local_storage.is_some();
+    #[cfg(not(all(feature = "local-storage", target_pointer_width = "64")))]
+    let drain_on_signal = false;
+    let mut signals = if drain_on_signal {
+        Some(ShutdownSignals::install()?)
+    } else {
+        None
+    };
+
     info!("Starting actor tasks...");
 
     // Spawn actor tasks
@@ -465,15 +603,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         info!("Control netlink actor terminated");
     });
 
-    // Use spawn_blocking to ensure IPFIX actor runs on a dedicated thread
-    // This is important for thread-local variables
-    let mut ipfix_handle = tokio::task::spawn_blocking(move || {
-        info!("IPFIX actor started on dedicated thread");
-        // Create a new runtime for async operations within this blocking thread
-        let rt = tokio::runtime::Runtime::new().expect("Failed to create runtime for IPFIX actor");
-        rt.block_on(async move {
-            IpfixActor::run(ipfix).await;
-        });
+    let mut ipfix_handle = spawn(async move {
+        info!("IPFIX actor started");
+        IpfixActor::run(ipfix).await;
         info!("IPFIX actor terminated");
     });
 
@@ -520,7 +652,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    // Started last: its setup must not delay critical startup or the signal
+    // supervisor, even on a stalled mount.
+    #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
+    let local_storage = local_storage.map(LocalStorage::spawn);
+
     // All actors are treated as critical. If any actor exits, abort the rest and terminate.
+    // Local storage is optional and stays outside this set.
+    let mut shutdown = None;
     let first_exit = tokio::select! {
         res = &mut data_netlink_handle => {
             classify_join("Data netlink", res)
@@ -543,13 +682,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         res = async { otel_handle.as_mut().unwrap().await }, if otel_handle.is_some() => {
             classify_otel_join("OpenTelemetry", res)
         }
+        signal = async { signals.as_mut().unwrap().recv().await }, if signals.is_some() => {
+            shutdown = Some(signal);
+            SupervisorExit {
+                actor_name: signal.name,
+                exit_code: 128 + signal.number,
+                message: "shutdown requested".to_string(),
+            }
+        }
     };
 
-    error!(
-        "Critical actor '{}' triggered daemon shutdown: {}",
-        first_exit.actor_name,
-        first_exit.message
-    );
+    if shutdown.is_some() {
+        info!("{}: {}", first_exit.actor_name, first_exit.message);
+    } else {
+        error!(
+            "Critical actor '{}' triggered daemon shutdown: {}",
+            first_exit.actor_name, first_exit.message
+        );
+    }
 
     data_netlink_handle.abort();
     control_netlink_handle.abort();
@@ -566,6 +716,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         handle.abort();
     }
 
+    // IPFIX held the only storage sender, so its abort lets storage drain.
+    #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
+    if let Some(local_storage) = local_storage {
+        local_storage.shutdown(LOCAL_STORAGE_DRAIN_TIMEOUT).await;
+    }
+
+    // A signal that arrives after another exit is handled without effect: the
+    // exit status stays that of the first exit.
+    if let Some(signal) = shutdown {
+        signal.terminate();
+    }
+    // Do not let a blocked filesystem operation hold Tokio runtime teardown open.
     std::process::exit(first_exit.exit_code);
 }
 
@@ -579,14 +741,186 @@ mod tests {
 
     #[test]
     fn test_defaults() {
-        let args = parse(&["countersyncd"]).unwrap();
+        let mut args = parse(&["countersyncd"]).unwrap();
+        assert_eq!(args.otel_capacity, 1024);
+        args.normalize_capacities();
         assert_eq!(args.socket_readiness_timeout_ms, None);
-        assert_eq!(args.netlink_rcvbuf, 4194304);
+        assert_eq!(args.netlink_rcvbuf, 67108864);
         assert_eq!(args.comm_stats_interval, 600);
         assert_eq!(args.stats_interval, 10);
+        assert_eq!(args.stats_reporter_capacity, 32);
+        assert_eq!(args.counter_db_capacity, 32);
+        assert_eq!(args.data_netlink_capacity, 1024);
+        assert_eq!(args.otel_capacity, 1024);
         assert!(!args.enable_stats);
         assert!(!args.enable_counter_db);
         assert!(!args.enable_otel);
+        #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
+        assert!(!args.local_storage.enable_local_storage);
+    }
+
+    #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
+    mod local_storage_tests {
+        use super::*;
+        use std::path::PathBuf;
+
+        #[test]
+        fn local_storage_is_opt_in() {
+            for enabled in [false, true] {
+                let argv = if enabled {
+                    vec!["countersyncd", "--enable-local-storage"]
+                } else {
+                    vec!["countersyncd"]
+                };
+                let args = parse(&argv).unwrap().local_storage;
+                assert_eq!(args.enable_local_storage, enabled);
+                assert_eq!(args.local_storage_root, PathBuf::from("/tmp/hft"));
+                assert_eq!(args.local_storage_max_bytes, 128 * 1024 * 1024);
+                assert_eq!(args.local_storage_file_bytes, 100_000_000);
+                assert_eq!(args.local_storage_file_seconds, 1800);
+                assert_eq!(args.local_storage_capacity, 32);
+                assert_eq!(args.local_storage_threads, 1);
+                assert_eq!(args.config().threads, 1);
+            }
+        }
+
+        #[test]
+        fn local_storage_threads_are_bounded() {
+            for (threads, valid) in [("0", false), ("1", true), ("8", true), ("9", false)] {
+                let result = parse(&["countersyncd", "--local-storage-threads", threads]);
+                assert_eq!(result.is_ok(), valid, "threads={threads}");
+            }
+        }
+
+        #[test]
+        fn local_storage_capacity_is_positive_and_clamped() {
+            assert!(parse(&["countersyncd", "--local-storage-capacity", "0"]).is_err());
+            for (capacity, expected) in [("1", 1), ("64", 64), ("65", 64), ("1024", 64)] {
+                let mut args =
+                    parse(&["countersyncd", "--local-storage-capacity", capacity]).unwrap();
+                args.normalize_capacities();
+                assert_eq!(args.local_storage.local_storage_capacity, expected);
+            }
+        }
+
+        #[test]
+        fn local_storage_explicit_options() {
+            let args = parse(&[
+                "countersyncd",
+                "--enable-local-storage",
+                "--local-storage-root",
+                "/mnt/dut capture",
+                "--local-storage-max-bytes",
+                "2400000000",
+                "--local-storage-file-bytes",
+                "2000000",
+                "--local-storage-file-seconds",
+                "60",
+                "--local-storage-threads",
+                "3",
+            ])
+            .unwrap()
+            .local_storage;
+            assert!(args.enable_local_storage);
+            assert_eq!(args.local_storage_root, PathBuf::from("/mnt/dut capture"));
+            assert_eq!(args.local_storage_max_bytes, 2_400_000_000);
+            assert_eq!(args.local_storage_file_bytes, 2_000_000);
+            assert_eq!(args.local_storage_file_seconds, 60);
+            assert_eq!(args.local_storage_threads, 3);
+            assert_eq!(args.config().threads, 3);
+        }
+
+        #[test]
+        fn local_storage_parsing_does_not_create_root() {
+            let parent = tempfile::tempdir().unwrap();
+            let root = parent.path().join("capture");
+            for enabled in [false, true] {
+                let mut argv = vec![
+                    "countersyncd",
+                    "--local-storage-root",
+                    root.to_str().unwrap(),
+                ];
+                if enabled {
+                    argv.push("--enable-local-storage");
+                }
+                assert_eq!(
+                    parse(&argv).unwrap().local_storage.enable_local_storage,
+                    enabled
+                );
+                assert!(!root.exists());
+            }
+        }
+
+        #[test]
+        fn local_storage_quota_bounds() {
+            for (quota, valid) in [
+                ("0", false),
+                ("33554431", false),
+                ("33554432", true),
+                ("18446744073709551615", true),
+            ] {
+                assert_eq!(
+                    parse(&[
+                        "countersyncd",
+                        "--enable-local-storage",
+                        "--local-storage-max-bytes",
+                        quota,
+                    ])
+                    .is_ok(),
+                    valid,
+                    "quota={quota}"
+                );
+            }
+        }
+
+        #[test]
+        fn local_storage_rotation_bounds() {
+            for option in ["--local-storage-file-bytes", "--local-storage-file-seconds"] {
+                for (value, valid) in [
+                    ("0", false),
+                    ("-1", false),
+                    ("invalid", false),
+                    ("1", true),
+                    ("18446744073709551615", true),
+                    ("18446744073709551616", false),
+                ] {
+                    let result = parse(&["countersyncd", option, value]);
+                    assert_eq!(result.is_ok(), valid, "{option}={value}");
+                    if let Ok(args) = result {
+                        assert!(!args.local_storage.enable_local_storage);
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(not(all(feature = "local-storage", target_pointer_width = "64")))]
+    #[test]
+    fn local_storage_is_unavailable_in_this_build() {
+        use clap::CommandFactory;
+
+        let short_help = Args::command().render_help().to_string();
+        let long_help = Args::command().render_long_help().to_string();
+        for help in [&short_help, &long_help] {
+            assert!(help.contains("Local storage is not available in this build"));
+            assert!(!help.contains("--enable-local-storage"));
+            assert!(!help.contains("--local-storage-"));
+        }
+        for option in [
+            "--enable-local-storage",
+            "--local-storage-root",
+            "--local-storage-max-bytes",
+            "--local-storage-file-bytes",
+            "--local-storage-file-seconds",
+            "--local-storage-capacity",
+            "--local-storage-threads",
+        ] {
+            assert_eq!(
+                parse(&["countersyncd", option]).err().unwrap().kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{option}"
+            );
+        }
     }
 
     #[test]
@@ -610,6 +944,58 @@ mod tests {
     fn test_comm_stats_interval_custom() {
         let args = parse(&["countersyncd", "--comm-stats-interval", "60"]).unwrap();
         assert_eq!(args.comm_stats_interval, 60);
+    }
+
+    #[test]
+    fn test_batch_channel_capacity_legacy_values_are_accepted() {
+        for option in [
+            "--stats-reporter-capacity",
+            "--counter-db-capacity",
+            "--otel-capacity",
+        ] {
+            assert!(parse(&["countersyncd", option, "0"]).is_err());
+            assert!(parse(&["countersyncd", option, "65"]).is_ok());
+            assert!(parse(&["countersyncd", option, "1024"]).is_ok());
+            assert!(parse(&["countersyncd", option, "64"]).is_ok());
+        }
+        assert!(parse(&["countersyncd", "--data-netlink-capacity", "0"]).is_err());
+    }
+
+    #[test]
+    fn test_batch_channel_capacity_is_clamped() {
+        assert_eq!(clamp_batch_capacity("--test", 1), 1);
+        assert_eq!(clamp_batch_capacity("--test", 64), 64);
+        assert_eq!(clamp_batch_capacity("--test", 65), 64);
+        assert_eq!(clamp_batch_capacity("--test", 1024), 64);
+    }
+
+    #[test]
+    fn test_otel_capacity_is_not_clamped() {
+        for capacity in ["1", "64", "65", "1024", "2048"] {
+            let mut args = parse(&[
+                "countersyncd",
+                "--otel-capacity",
+                capacity,
+                "--stats-reporter-capacity",
+                "1024",
+                "--counter-db-capacity",
+                "1024",
+            ])
+            .unwrap();
+            let expected = capacity.parse::<usize>().unwrap();
+            assert_eq!(args.otel_capacity, expected);
+            args.normalize_capacities();
+            assert_eq!(args.otel_capacity, expected);
+            let (sender, _receiver) = channel::<()>(args.otel_capacity);
+            assert_eq!(sender.max_capacity(), expected);
+            assert_eq!(args.stats_reporter_capacity, 64);
+            assert_eq!(args.counter_db_capacity, 64);
+        }
+    }
+
+    #[test]
+    fn test_otel_capacity_zero_rejected() {
+        assert!(parse(&["countersyncd", "--otel-capacity", "0"]).is_err());
     }
 
     #[test]
