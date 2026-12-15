@@ -47,6 +47,7 @@ private:
     uint32_t bfd_src_port(void);
 
     void notify_session_state_down(const std::string& key);
+    void record_up_to_down_flap(sai_object_id_t id, const std::string &state_db_key);
     bool register_bfd_state_change_notification(void);
     void update_port_number(std::vector<sai_attribute_t> &attrs);
     sai_status_t retry_create_bfd_session(sai_object_id_t &bfd_session_id, vector<sai_attribute_t> attrs);
@@ -54,6 +55,7 @@ private:
 
     std::map<std::string, sai_object_id_t> bfd_session_map;
     std::map<sai_object_id_t, BfdUpdate> bfd_session_lookup;
+    std::map<sai_object_id_t, uint64_t> m_bfd_flap_count;
     std::map<std::string, BfdInjectNextHop> bfd_inject_next_hop_lookup;
 
     swss::Table m_stateBfdSessionTable;

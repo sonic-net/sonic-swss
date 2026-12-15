@@ -11,6 +11,8 @@
 #include "notifications.h"
 #include "schema.h"
 
+#include <ctime>
+
 using namespace std;
 using namespace swss;
 
@@ -23,6 +25,8 @@ using namespace swss;
 #define BFD_SRCPORTINIT 49152
 #define BFD_SRCPORTMAX 65536
 #define NUM_BFD_SRCPORT_RETRIES 3
+// SAI_BFD_SESSION_STAT_SESSION_UP2DOWN_TRANSITIONS is the id after DROP_PACKETS.
+#define BFD_SESSION_STAT_UP2DOWN (SAI_BFD_SESSION_STAT_DROP_PACKETS + 1)
 
 extern sai_bfd_api_t*       sai_bfd_api;
 extern sai_object_id_t      gSwitchId;
@@ -229,6 +233,60 @@ void BfdOrch::doTask(Consumer &consumer)
     }
 }
 
+static bool read_bfd_up_to_down_stat(sai_object_id_t id, uint64_t &count)
+{
+    if (sai_bfd_api == nullptr || sai_bfd_api->get_bfd_session_stats == nullptr)
+    {
+        return false;
+    }
+
+    sai_stat_id_t stat_id = static_cast<sai_stat_id_t>(BFD_SESSION_STAT_UP2DOWN);
+    uint64_t counter = 0;
+    sai_status_t status = sai_bfd_api->get_bfd_session_stats(id, 1, &stat_id, &counter);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        return false;
+    }
+
+    count = counter;
+    return true;
+}
+
+static std::string bfd_flap_timestamp()
+{
+    time_t now = time(nullptr);
+    struct tm tm_buf;
+    char buf[32];
+
+    if (localtime_r(&now, &tm_buf) == nullptr ||
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_buf) == 0)
+    {
+        return "NA";
+    }
+    return buf;
+}
+
+void BfdOrch::record_up_to_down_flap(sai_object_id_t id, const std::string &state_db_key)
+{
+    uint64_t count = 0;
+    auto it = m_bfd_flap_count.find(id);
+    if (it != m_bfd_flap_count.end())
+    {
+        count = it->second;
+    }
+    count++;
+
+    uint64_t hw_count = 0;
+    if (read_bfd_up_to_down_stat(id, hw_count) && hw_count >= count)
+    {
+        count = hw_count;
+    }
+
+    m_bfd_flap_count[id] = count;
+    m_stateBfdSessionTable.hset(state_db_key, "flap_count", std::to_string(count));
+    m_stateBfdSessionTable.hset(state_db_key, "last_flap_time", bfd_flap_timestamp());
+}
+
 void BfdOrch::doTask(NotificationConsumer &consumer)
 {
     SWSS_LOG_ENTER();
@@ -261,7 +319,14 @@ void BfdOrch::doTask(NotificationConsumer &consumer)
             if (state != bfd_session_lookup[id].state)
             {
                 auto key = bfd_session_lookup[id].peer;
+                auto prev_state = bfd_session_lookup[id].state;
                 m_stateBfdSessionTable.hset(key, "state", session_state_lookup.at(state));
+
+                if (prev_state == SAI_BFD_SESSION_STATE_UP &&
+                    state == SAI_BFD_SESSION_STATE_DOWN)
+                {
+                    record_up_to_down_flap(id, key);
+                }
 
                 SWSS_LOG_NOTICE("BFD session state for %s changed from %s to %s", key.c_str(),
                             session_state_lookup.at(bfd_session_lookup[id].state).c_str(), session_state_lookup.at(state).c_str());
@@ -734,6 +799,7 @@ bool BfdOrch::remove_bfd_session(const string& key)
     m_stateBfdSessionTable.del(bfd_session_lookup[bfd_session_id].peer);
     bfd_session_map.erase(key);
     bfd_session_lookup.erase(bfd_session_id);
+    m_bfd_flap_count.erase(bfd_session_id);
     bfd_inject_next_hop_lookup.erase(key);
 
     return true;
