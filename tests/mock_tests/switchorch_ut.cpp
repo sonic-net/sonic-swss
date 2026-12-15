@@ -392,6 +392,7 @@ namespace switchorch_test
         ASSERT_TRUE(truncation_exists);
         for (const char *field : { SWITCH_CAPABILITY_TABLE_MIRROR_SESSION_SAMPLE_RATE_CAPABLE,
                                    SWITCH_CAPABILITY_TABLE_MIRROR_SESSION_TRUNCATION_CAPABLE,
+                                   SWITCH_CAPABILITY_TABLE_MIRROR_SESSION_HWSFLOW_CAPABLE,
                                    SWITCH_CAPABILITY_TABLE_LAG_INGRESS_SAMPLE_MIRROR_CAPABLE,
                                    SWITCH_CAPABILITY_TABLE_LAG_EGRESS_SAMPLE_MIRROR_CAPABLE })
         {

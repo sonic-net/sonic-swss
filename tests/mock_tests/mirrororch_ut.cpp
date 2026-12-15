@@ -956,6 +956,9 @@ TEST_F(HwsflowSessionTest, SessionSamplesAndTruncatesAndSamplePacketsCarryOnlyTh
     ASSERT_TRUE(gMirrorOrch->activateSession("hws1", session));
     ASSERT_EQ(g_mirror_creates.size(), 1u);
     const auto& created = g_mirror_creates[0];
+    ASSERT_NE(created.find(SAI_MIRROR_SESSION_ATTR_TYPE), nullptr);
+    ASSERT_NE(created.find(SAI_MIRROR_SESSION_ATTR_UDP_SRC_PORT), nullptr);
+    ASSERT_NE(created.find(SAI_MIRROR_SESSION_ATTR_UDP_DST_PORT), nullptr);
     EXPECT_EQ(created.find(SAI_MIRROR_SESSION_ATTR_TYPE)->value.s32, SAI_MIRROR_SESSION_TYPE_SFLOW);
     EXPECT_EQ(created.find(SAI_MIRROR_SESSION_ATTR_UDP_SRC_PORT)->value.u16, 6400);
     EXPECT_EQ(created.find(SAI_MIRROR_SESSION_ATTR_UDP_DST_PORT)->value.u16, 6344);
@@ -1326,6 +1329,8 @@ TEST_F(HwsflowSessionTest, VoqSessionExportsThroughTheRecircPortWithTheRouterMac
         g_mirror_sets.clear();
         ASSERT_TRUE(gMirrorOrch->activateSession(name, session));
         ASSERT_EQ(g_mirror_creates.size(), 1u);
+        ASSERT_NE(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_MONITOR_PORT), nullptr);
+        ASSERT_NE(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_DST_MAC_ADDRESS), nullptr);
         EXPECT_EQ(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_MONITOR_PORT)->value.oid, recirc);
         EXPECT_EQ(MacAddress(g_mirror_creates[0].find(SAI_MIRROR_SESSION_ATTR_DST_MAC_ADDRESS)->value.mac), gMacAddress);
         string value;
@@ -1670,6 +1675,7 @@ TEST_F(HwsflowSessionTest, RecreatedSessionRecoveryUpdatesTheMonitorPort)
     ASSERT_FALSE(session.status);
     routeVia(&viaC);
     ASSERT_TRUE(session.status);
+    ASSERT_NE(g_mirror_creates.back().find(SAI_MIRROR_SESSION_ATTR_MONITOR_PORT), nullptr);
     ASSERT_EQ(g_mirror_creates.back().find(SAI_MIRROR_SESSION_ATTR_MONITOR_PORT)->value.oid, portOid("Ethernet4"));
 
     // Route lost again with a failed binding detach, then the route returns to B before the retry.
