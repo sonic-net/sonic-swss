@@ -219,18 +219,18 @@ def assert_software_only(bpp):
     assert mode in (None,'SAI_BRIDGE_PORT_PROTECTION_MODE_SOFTWARE')
 
 
-def test_group_replacement_preserves_both_groups_until_acknowledged(bpp):
+def test_group_replacement_releases_old_group_after_successful_set(bpp):
     bpp.start(); old=group_oid(bpp)
     bpp.member(bpp.member_id+1,'10.10.10.3','02:00:00:00:00:03')
     bpp.group([bpp.member_id+1],identifier=bpp.group_id+1)
     bpp.fault(fail='mode'); bpp.bind(bpp.group_id+1)
     bpp.wait_runtime(last_event='sai_retry')
-    # Both group objects remain alive while replacement is partially written.
-    assert old in bpp.asic.get_keys(NHG)
-    assert len(bpp.asic.get_keys(NHG))==2
-    bpp.fault(); bpp.path('PRIMARY')
-    new=bpp.asic.get_entry(BP,bpp.bridge_oid())[GROUP_ATTR]; assert new!=old
+    new=bpp.asic.get_entry(BP,bpp.bridge_oid())[GROUP_ATTR]
+    assert new!=old
+    # The successful group SET transfers ownership before mode reconciliation.
     bpp.delete_app(OBJECTS,str(bpp.group_id)); bpp.asic.wait_for_deleted_entry(NHG,old)
+    assert new in bpp.asic.get_keys(NHG)
+    bpp.fault(); bpp.path('PRIMARY')
     assert new in bpp.asic.get_keys(NHG)
 
 

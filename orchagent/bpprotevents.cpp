@@ -76,7 +76,7 @@ void BpProtOrch::onGroupChange(const L2NhgUpdate &event)
         auto binding = m_bindings.find(entry.first);
         bool desired = binding != m_bindings.end() && binding->second == event.nhg_id;
         bool held = false;
-        for (const auto &reference : {entry.second.reference, entry.second.replacement, entry.second.next})
+        for (const auto &reference : {entry.second.reference, entry.second.replacement})
         {
             if (reference.valid() && reference.nhg_id == event.nhg_id && reference.oid == event.oid)
             {
@@ -195,7 +195,6 @@ void BpProtOrch::update(SubjectType type, void *context)
             // target this OID. A recreated bridge port receives a different VID.
             m_groups->unrefNhg(attachment.reference);
             m_groups->unrefNhg(attachment.replacement);
-            m_groups->unrefNhg(attachment.next);
             // Physical-removal proof releases old pins, not a platform capability failure.
             const bool blocked = attachment.blocked;
             const auto operation = attachment.terminalOperation;

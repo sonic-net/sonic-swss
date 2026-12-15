@@ -1391,7 +1391,7 @@ sai_status_t bridgeSet(sai_object_id_t oid, const sai_attribute_t *attr)
     {
         return SAI_STATUS_INVALID_PARAMETER;
     }
-    if (bridgeFault==stage)
+    if (bridgeFault==stage || (bridgeFault == "group-get" && stage == "group"))
     {
         return bridgeStatus;
     }
@@ -1406,7 +1406,8 @@ sai_status_t bridgeSet(sai_object_id_t oid, const sai_attribute_t *attr)
 sai_status_t bridgeGet(sai_object_id_t oid, uint32_t count, sai_attribute_t *attrs)
 {
     ++bridgeReads;
-    if (bridgeFault==(count==2 ? "clear-get" : "get"))
+    if (bridgeFault==(count==2 ? "clear-get" : "get") ||
+        (bridgeFault == "group-get" && count != 2))
     {
         return bridgeStatus;
     }
@@ -1691,26 +1692,62 @@ TEST_F(BpProtectionAttachmentTest, RejectedClearKeepsHardwareGroupPinned)
               builder->m_protectionGroups.at("2147483649").oid);
     bridgeFault.clear();
 }
-TEST_F(BpProtectionAttachmentTest, ReplacementKeepsBothPinsUntilNewGroupAndPathAreConfirmed)
+TEST_F(BpProtectionAttachmentTest, ReplacementTransfersPinBeforePathConfirmation)
 {
     attached(); group("2147483650","1073741825"); step();
     auto writes=bridgeWrites.size(); bridgeFault="mode"; bind("2147483650");
-    EXPECT_EQ(refs(),1u); EXPECT_EQ(refs("2147483650"),1u);
+    EXPECT_EQ(refs(),0u); EXPECT_EQ(refs("2147483650"),1u);
     EXPECT_EQ(bridgeValues[0xabc][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid,
         builder->m_protectionGroups.at("2147483650").oid);
     // No intervening NULL association is written for an ordinary replacement.
     EXPECT_EQ(bridgeWrites.size()-writes,2u);
-    bridgeFault.clear(); readHook=[&]{EXPECT_EQ(refs(),1u); EXPECT_EQ(refs("2147483650"),1u);}; retry();
+    bridgeFault.clear(); readHook=[&]{EXPECT_EQ(refs(),0u); EXPECT_EQ(refs("2147483650"),1u);}; retry();
     EXPECT_EQ(refs(),0u); EXPECT_EQ(refs("2147483650"),1u); EXPECT_EQ(state().at("reconciliation_state"),"STEADY");
 }
-TEST_F(BpProtectionAttachmentTest, SupersededPartialReplacementRetainsAllWrittenPinsUntilConfirmedClear)
+
+TEST_F(BpProtectionAttachmentTest, SuccessfulGroupSetTransfersPinBeforeLaterModeFailure)
+{
+    attached();
+    group("2147483650", "1073741825");
+    step();
+    bridgeFault = "mode";
+    bind("2147483650");
+
+    EXPECT_EQ(bridgeValues[0xabc][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid,
+              builder->m_protectionGroups.at("2147483650").oid);
+    EXPECT_EQ(refs(), 0u);
+    EXPECT_EQ(refs("2147483650"), 1u);
+    EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+}
+TEST_F(BpProtectionAttachmentTest, AmbiguousFailedSetHoldsTwoPinsAndClearsBeforeSuperseding)
+{
+    attached();
+    group("2147483650", "1073741825");
+    group("2147483651", "1073741825");
+    step();
+    bridgeFault = "group-get";
+    bind("2147483650");
+    EXPECT_EQ(refs(), 1u);
+    EXPECT_EQ(refs("2147483650"), 1u);
+    EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+
+    bind("2147483651");
+    EXPECT_EQ(refs(), 0u);
+    EXPECT_EQ(refs("2147483650"), 0u);
+    EXPECT_EQ(refs("2147483651"), 1u);
+    EXPECT_EQ(bridgeValues[0xabc][SAI_BRIDGE_PORT_ATTR_BRIDGE_PORT_PROTECTION_NEXT_HOP_GROUP_ID].value.oid,
+              SAI_NULL_OBJECT_ID);
+    EXPECT_FALSE(runtime().active);
+    EXPECT_EQ(protection->fdbProtectionStatus("PortChannel0"), BpProtectionStatus::PENDING);
+}
+TEST_F(BpProtectionAttachmentTest, SupersededAcceptedReplacementKeepsOnlyCurrentGroupPinned)
 {
     attached(); group("2147483650","1073741825"); group("2147483651","1073741825"); group("2147483652","1073741825"); step();
     bridgeFault="mode"; bind("2147483650"); EXPECT_EQ(refs("2147483650"),1u);
     bridgeFault="clear"; bind("2147483651");
-    EXPECT_EQ(refs(),1u); EXPECT_EQ(refs("2147483650"),1u); EXPECT_EQ(refs("2147483651"),1u);
+    EXPECT_EQ(refs(),0u); EXPECT_EQ(refs("2147483650"),0u); EXPECT_EQ(refs("2147483651"),1u);
     bind("2147483652"); EXPECT_EQ(refs("2147483651"),0u); EXPECT_EQ(refs("2147483652"),1u);
-    EXPECT_EQ(refs("2147483650"),1u); apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND); EXPECT_EQ(refs(),1u);
+    EXPECT_EQ(refs("2147483650"),0u); apply(APP_BP_PROTECTION_BINDING_TABLE_NAME,DEL_COMMAND); EXPECT_EQ(refs("2147483652"),1u);
     bridgeFault.clear(); retry(); EXPECT_EQ(refs(),0u);
     EXPECT_EQ(refs("2147483650"),0u); EXPECT_EQ(refs("2147483652"),0u);
 }
@@ -1889,11 +1926,11 @@ TEST_F(BpProtectionAttachmentTest, ClearedGroupWithDelayedPathStateKeepsPinUntil
     retry(); EXPECT_EQ(refs(),0u);
 }
 
-TEST_F(BpProtectionAttachmentTest, SupersedingPartialReplacementBackToOriginalConfirmsClearFirst)
+TEST_F(BpProtectionAttachmentTest, SupersedingAcceptedReplacementBackToOriginalTransfersPin)
 {
     attached(); group("2147483650","1073741825"); step(); bridgeFault="mode"; bind("2147483650");
-    bridgeFault="clear"; bind(); EXPECT_EQ(refs(),2u); EXPECT_EQ(refs("2147483650"),1u);
-    bridgeFault.clear(); readHook=[&]{EXPECT_EQ(refs(),2u); EXPECT_EQ(refs("2147483650"),1u);};
+    bridgeFault="clear"; bind(); EXPECT_EQ(refs(),1u); EXPECT_EQ(refs("2147483650"),0u);
+    bridgeFault.clear(); readHook=[&]{EXPECT_EQ(refs(),1u); EXPECT_EQ(refs("2147483650"),0u);};
     retry(); EXPECT_EQ(refs(),1u); EXPECT_EQ(refs("2147483650"),0u);
     EXPECT_EQ(state().at("reconciliation_state"),"STEADY");
 }
@@ -2190,12 +2227,12 @@ TEST_F(BpProtectionObserverTest, FailedWithdrawalCallbackPinsUntilPeriodicAcknow
     bridgeFault.clear(); retry(); step(); EXPECT_TRUE(groups.empty());
 }
 
-TEST_F(BpProtectionObserverTest, WithdrawingOldGroupDuringReplacementDoesNotLeakPins)
+TEST_F(BpProtectionObserverTest, WithdrawingOldGroupAfterAcceptedReplacementDoesNotLeakPins)
 {
     attached(); group("2147483650", "1073741825"); step();
-    bridgeFault = "mode"; bind("2147483650"); EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 1u);
+    bridgeFault = "mode"; bind("2147483650"); EXPECT_EQ(refs(), 0u); EXPECT_EQ(refs("2147483650"), 1u);
     bridgeFault.clear(); builder->deleteProtectionRow("2147483649"); step();
-    EXPECT_EQ(refs(), 1u); retry(); step();
+    retry(); step();
     EXPECT_FALSE(builder->m_protectionGroups.count("2147483649"));
     EXPECT_EQ(refs("2147483650"), 1u); EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
 }
@@ -2851,15 +2888,15 @@ TEST_F(BpProtectionFsmTest, DeletedConfigOrBindingCancelsQueuedVerification)
         config(DEL_COMMAND); po();
     }
 }
-TEST_F(BpProtectionFsmTest, InitialAndReplacementVerificationReadFirstWithoutReleasingPinsEarly)
+TEST_F(BpProtectionFsmTest, InitialAndReplacementVerificationReadFirstAfterPinTransfer)
 {
     bridgeFault = "get"; start("AUTO", false); auto writes = bridgeWrites.size(); auto reads = bridgeReads;
     EXPECT_EQ(writes, 3u); tick(99); EXPECT_EQ(bridgeReads, reads); tick(1);
     EXPECT_EQ(bridgeReads, reads+1); EXPECT_EQ(bridgeWrites.size(), writes);
     bridgeFault.clear(); tick(200); path("PRIMARY"); EXPECT_EQ(bridgeWrites.size(), writes);
     group("2147483650", "1073741825"); step(); bridgeFault = "get"; bind("2147483650");
-    writes = bridgeWrites.size(); EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 1u);
-    tick(100); EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(refs(), 1u);
+    writes = bridgeWrites.size(); EXPECT_EQ(refs(), 0u); EXPECT_EQ(refs("2147483650"), 1u);
+    tick(100); EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(refs(), 0u);
     bridgeFault.clear(); tick(200); EXPECT_EQ(bridgeWrites.size(), writes);
     EXPECT_EQ(refs(), 0u); EXPECT_EQ(refs("2147483650"), 1u);
     EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
@@ -3116,17 +3153,17 @@ TEST_F(BpProtectionFsmTest, WithdrawingHeldGroupDrainsTerminalPathEvenWithAnothe
     policy("AUTO", false); EXPECT_EQ(refs("2147483650"), 1u);
     EXPECT_EQ(state().at("protection_state"), "PROTECTION"); EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
 }
-TEST_F(BpProtectionFsmTest, TerminalReplacementAndCleanupRetainBothPinsUntilExplicitRecovery)
+TEST_F(BpProtectionFsmTest, TerminalReplacementAndCleanupRetainAcceptedGroupUntilExplicitRecovery)
 {
     start("AUTO", false); group("2147483650", "1073741825"); group("2147483651", "1073741825"); step();
     bridgeStatus = SAI_STATUS_NOT_IMPLEMENTED; bridgeFault = "mode"; bind("2147483650");
-    EXPECT_TRUE(runtime().blocked); EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 1u);
+    EXPECT_TRUE(runtime().blocked); EXPECT_EQ(refs(), 0u); EXPECT_EQ(refs("2147483650"), 1u);
     bridgeFault = "clear"; tick(1); EXPECT_TRUE(runtime().cleanupBlocked);
-    EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 1u);
+    EXPECT_EQ(refs(), 0u); EXPECT_EQ(refs("2147483650"), 1u);
     const auto writes = bridgeWrites.size(); const auto reads = bridgeReads;
     bridgeFault.clear(); bind("2147483651"); link(false); tick(100000);
     EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads);
-    EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 1u); EXPECT_EQ(refs("2147483651"), 0u);
+    EXPECT_EQ(refs(), 0u); EXPECT_EQ(refs("2147483650"), 1u); EXPECT_EQ(refs("2147483651"), 0u);
     policy("AUTO", false); EXPECT_EQ(refs(), 0u); EXPECT_EQ(refs("2147483650"), 0u);
     tick(1); EXPECT_EQ(refs("2147483651"), 1u); EXPECT_EQ(state().at("protection_state"), "PROTECTION");
     EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
@@ -3314,10 +3351,10 @@ TEST_F(BpProtectionFsmTest, FailedReplacementPreservesWindowAndRetriesCannotExte
     tick(40);
     group("2147483650", "1073741825"); step(); bridgeFault = "group"; bind("2147483650");
     ASSERT_EQ(runtime().wtrDeadline, due);
-    EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 1u);
+    EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 0u);
     tick(30); EXPECT_EQ(runtime().wtrDeadline, due); tick(30);
     EXPECT_EQ(desired(), "PRIMARY"); EXPECT_EQ(wtrStatus(), "IDLE"); EXPECT_TRUE(runtime().wtrCompleted);
-    EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 1u);
+    EXPECT_EQ(refs(), 1u); EXPECT_EQ(refs("2147483650"), 0u);
     bridgeFault.clear(); tick(100);
     EXPECT_EQ(state().at("protection_state"), "PRIMARY"); EXPECT_EQ(state().at("reconciliation_state"), "STEADY");
     EXPECT_EQ(refs(), 0u); EXPECT_EQ(refs("2147483650"), 1u); EXPECT_EQ(wtrStatus(), "IDLE");
@@ -4913,10 +4950,12 @@ TEST_F(BpProtectionFdbTest, RowRecreatedBeforeFinalDeleteProcessingSuppressesPre
     EXPECT_EQ(status(),BpProtectionStatus::PENDING); expectPreserved();
     config(DEL_COMMAND); expectNormal();
 }
-TEST_F(BpProtectionFdbTest, GroupReplacementAndFailedReadRetainIntent)
+TEST_F(BpProtectionFdbTest, AcceptedGroupReplacementAndFailedReadRetainProtection)
 {
     start("AUTO",false); down(); group("2147483650","1073741825"); step(); bridgeFault="get"; bind("2147483650");
-    EXPECT_EQ(status(),BpProtectionStatus::PENDING); expectPreserved(); bridgeFault.clear(); tick(5000);
+    EXPECT_EQ(status(),BpProtectionStatus::PROTECTED);
+    EXPECT_EQ(state().at("reconciliation_state"),"INCONSISTENT");
+    expectPreserved(); bridgeFault.clear(); tick(5000);
     EXPECT_EQ(status(),BpProtectionStatus::PROTECTED); expectPreserved();
 }
 TEST_F(BpProtectionFdbTest, ConfirmedIntentWithdrawalFlushesEvenIfHardwareCleanupNeedsRetry)

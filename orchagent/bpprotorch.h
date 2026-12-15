@@ -54,18 +54,14 @@ public:
 private:
     struct Attachment
     {
-        // One bridge-port SAI incarnation. reference pins the confirmed group;
-        // replacement pins a group that might have been written but has not
-        // passed readback; next pins only an unwritten replacement candidate.
-        // None may be released while SAI could still refer to its group.
+        // One bridge-port SAI incarnation. reference pins the group accepted
+        // by SAI; replacement is held only while a failed group SET cannot be
+        // disambiguated by readback. A successful group SET transfers the pin
+        // immediately, independently of path reconciliation.
         sai_object_id_t port = SAI_NULL_OBJECT_ID;
         bool removing = false;
-        // reference pins the confirmed group. replacement may already have
-        // been written to SAI but awaits readback; next is never written and
-        // can be discarded if a newer binding supersedes it.
         L2NhgReference reference;
         L2NhgReference replacement;
-        L2NhgReference next; // Unwritten reservation while cancelling a partial replacement.
         bool active = false;
         bool dirty = true; // Current attachment needs a policy/binding/port evaluation.
         bool blocked = false; // Terminal path-programming failure; validated CONFIG SET re-arms.

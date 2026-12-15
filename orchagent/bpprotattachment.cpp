@@ -528,7 +528,7 @@ bool BpProtOrch::groupToKeepDuringReplacement(const std::string &ifname, const A
     // group withdrawal, partial programming or teardown must still drain it.
     const bool confirmedOldPath = attachment.active && attachment.reference.valid() && !attachment.blocked &&
                                   !attachment.removing && !attachment.cleanupPending;
-    const bool noPartialReplacement = !attachment.replacement.valid() && !attachment.next.valid();
+    const bool noPartialReplacement = !attachment.replacement.valid();
     if (binding == m_bindings.end() || !confirmedOldPath || !noPartialReplacement)
     {
         return false;
@@ -609,7 +609,7 @@ void BpProtOrch::syncAttachment(const std::string &ifname, const sai_port_oper_s
     const bool groupUnavailable = !groupReady || heldUnready;
     const bool bridgePortUnavailable = !portReady || portChanged;
     const bool missingDependency = policyWithdrawn || groupUnavailable || bridgePortUnavailable;
-    const bool mustFinishCleanup = attachment.cleanupPending && !attachment.next.valid();
+    const bool mustFinishCleanup = attachment.cleanupPending;
     const bool blockedPartialAttachment = attachment.blocked && attachment.partialFailure;
     if (missingDependency || mustFinishCleanup || blockedPartialAttachment)
     {
@@ -624,11 +624,6 @@ void BpProtOrch::syncAttachment(const std::string &ifname, const sai_port_oper_s
         if (!detachProtectionGroup(ifname, attachment))
         {
             return;
-        }
-        if (attachment.next.valid())
-        {
-            m_groups->unrefNhg(attachment.next);
-            attachment.next = {};
         }
         attachment.active = false;
         attachment.dirty = true;
@@ -684,28 +679,15 @@ void BpProtOrch::syncAttachment(const std::string &ifname, const sai_port_oper_s
     // Oper DOWN is a path-selection input, not an attachment dependency.
     // Initial configuration and cold replay can restore the backup while
     // the local link remains down, once the bridge port and NHG exist.
-    if (attachment.next.valid() && attachment.next.oid != group)
-    {
-        // next has never been written; replacing this reservation is safe.
-        m_groups->unrefNhg(attachment.next);
-        attachment.next = {};
-    }
     if (attachment.replacement.valid() && attachment.replacement.oid != group)
     {
-        // The previous replacement may already be in hardware. Reserve the
-        // latest target before clearing, and retain every possibly written pin
-        // until NULL/NOT_APPLICABLE is confirmed. Only next is unwritten.
-        if (!attachment.next.valid() && !m_groups->reserveNhg(binding->second, attachment.next))
-        {
-            publishState(ifname, "INCONSISTENT", "nhg_reservation_pending");
-            return;
-        }
+        // A failed SET with unreadable state may have installed either group.
+        // Clear that ambiguity before reserving the latest binding.
         if (!detachProtectionGroup(ifname, attachment))
         {
             return;
         }
-        attachment.reference = attachment.next;
-        attachment.next = {};
+        attachment.active = false;
         attachment.dirty = true;
     }
     if (attachment.reference.valid() && attachment.reference.oid != group)
@@ -732,19 +714,10 @@ void BpProtOrch::syncAttachment(const std::string &ifname, const sai_port_oper_s
     {
         return;
     }
-    const auto &target = attachment.replacement.valid() ? attachment.replacement : attachment.reference;
-    if (!m_groups->commitNhgRef(target))
+    if (!m_groups->commitNhgRef(attachment.reference))
     {
         publishState(ifname, "INCONSISTENT", "nhg_commit_pending");
         return;
-    }
-    if (attachment.replacement.valid())
-    {
-        // Readback confirms the old group is no longer associated and the new
-        // path is committed. Release the old pin only after that confirmation.
-        m_groups->unrefNhg(attachment.reference);
-        attachment.reference = attachment.replacement;
-        attachment.replacement = {};
     }
     attachment.active = true;
     attachment.dirty = false;

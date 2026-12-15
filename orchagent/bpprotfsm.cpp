@@ -305,6 +305,15 @@ bool BpProtOrch::programProtectionAttrs(const std::string &ifname, Attachment &a
     expected[2].id = adminAttr;
     expected[2].value.s32 = selected;
     sai_attribute_t attrs[4]{};
+    auto adoptGroup = [&]()
+    {
+        if (attaching && attachment.replacement.valid() && attachment.replacement.oid == group)
+        {
+            m_groups->unrefNhg(attachment.reference);
+            attachment.reference = attachment.replacement;
+            attachment.replacement = {};
+        }
+    };
     auto readState = [&]()
     {
         attrs[0].id = groupAttr;
@@ -315,6 +324,11 @@ bool BpProtOrch::programProtectionAttrs(const std::string &ifname, Attachment &a
         attachment.observed = attachment.programmed = "UNKNOWN";
         if (status == SAI_STATUS_SUCCESS)
         {
+            // Readback can resolve a failed SET that actually took effect.
+            if (attrs[0].value.oid == group)
+            {
+                adoptGroup();
+            }
             const char *path = "UNKNOWN";
             if (attrs[3].value.s32 == SAI_BRIDGE_PORT_PROTECTION_STATE_PRIMARY)
             {
@@ -383,6 +397,13 @@ bool BpProtOrch::programProtectionAttrs(const std::string &ifname, Attachment &a
                 }
                 break;
             }
+            if (i == 0)
+            {
+                // The group SET is the ownership transition. Later mode,
+                // admin, or path readback failures affect reconciliation,
+                // not which NHG the bridge port references.
+                adoptGroup();
+            }
             if (attaching && attachment.pendingAttachWrite == i)
             {
                 attachment.pendingAttachWrite = i + 1;
@@ -394,6 +415,14 @@ bool BpProtOrch::programProtectionAttrs(const std::string &ifname, Attachment &a
         {
             return false;
         }
+    }
+    if (attaching && written != SAI_STATUS_SUCCESS && read == SAI_STATUS_SUCCESS &&
+        attachment.replacement.valid() && attachment.reference.valid() &&
+        attrs[0].value.oid == attachment.reference.oid)
+    {
+        // The rejected group SET left the old association in place. Release
+        // the unwritten candidate; the next retry will reserve it again.
+        m_groups->unrefNhg(attachment.replacement);
     }
     const bool matched = read == SAI_STATUS_SUCCESS && attrs[0].value.oid == group &&
                          attrs[1].value.s32 == SAI_BRIDGE_PORT_PROTECTION_MODE_SOFTWARE &&
