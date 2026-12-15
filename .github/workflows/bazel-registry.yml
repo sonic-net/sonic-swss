@@ -1,0 +1,74 @@
+name: Publish Bazel registry candidate
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/bazel-registry.yml
+      - .github/scripts/**
+  workflow_run:
+    workflows: ["Bazel"]
+    types: [completed]
+    branches: [master]
+  schedule:
+    - cron: '52 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Prepare and validate without pushing or opening a PR
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  unit:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s .github/scripts -p 'registry_test.py'
+
+  publish:
+    needs: unit
+    if: >-
+      github.repository == 'sonic-net/sonic-swss' &&
+      (
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.head_branch == 'master' &&
+         github.event.workflow_run.conclusion == 'success') ||
+        (github.event_name != 'pull_request' && github.ref == 'refs/heads/master' &&
+         (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'))
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    concurrency:
+      group: bazel-registry-sonic-swss
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Propose a reviewed registry release
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          SOURCE_REPOSITORY: ${{ github.repository }}
+          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$SOURCE_COMMIT" ]]; then
+            args+=(--commit "$SOURCE_COMMIT" --source-run-id "$SOURCE_RUN_ID")
+          fi
+          if [[ "$DRY_RUN" == true ]]; then
+            args+=(--dry-run)
+          fi
+          python3 -B .github/scripts/publish_registry.py \
+            --module sonic-swss --repository "$SOURCE_REPOSITORY" \
+            "${args[@]}"
