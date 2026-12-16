@@ -3924,28 +3924,37 @@ namespace aclorch_test
         );
         ASSERT_NE(orch->getAclTable(aclTableName), nullptr);
 
-        // Create ACL rule with INNER_SRC_IPV6 match
-        orch->doAclRuleTask(
-            deque<KeyOpFieldsValuesTuple>(
-                {
+        const vector<pair<string, string>> matches = {
+            { "2001:db8::/32", "2001:db8::&mask:ffff:ffff::" },
+            { "2001:db8::1/128", "2001:db8::1&mask:ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" },
+            { "2001:db8::1", "2001:db8::1&mask:ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" },
+        };
+        for (const auto& match : matches)
+        {
+            SCOPED_TRACE(match.first);
+            orch->doAclRuleTask(
+                deque<KeyOpFieldsValuesTuple>(
                     {
-                        aclTableName + "|" + aclRuleName,
-                        SET_COMMAND,
                         {
-                            { RULE_PRIORITY, "100" },
-                            { MATCH_INNER_SRC_IPV6, "2001:db8::/32" },
-                            { MATCH_TUNNEL_VNI, "1000" },
-                            { ACTION_PACKET_ACTION, PACKET_ACTION_DROP },
+                            aclTableName + "|" + aclRuleName,
+                            SET_COMMAND,
+                            {
+                                { RULE_PRIORITY, "100" },
+                                { MATCH_INNER_SRC_IPV6, match.first },
+                                { MATCH_TUNNEL_VNI, "1000" },
+                                { ACTION_PACKET_ACTION, PACKET_ACTION_DROP },
+                            }
                         }
                     }
-                }
-            )
-        );
-        ASSERT_NE(orch->getAclRule(aclTableName, aclRuleName), nullptr);
-
-        auto rule = orch->getAclRule(aclTableName, aclRuleName);
-        ASSERT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_PRIORITY), "100");
-        ASSERT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_FIELD_TUNNEL_VNI), "1000&mask:0xffffffff");
+                )
+            );
+            auto rule = orch->getAclRule(aclTableName, aclRuleName);
+            ASSERT_NE(rule, nullptr);
+            EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_PRIORITY), "100");
+            EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_FIELD_TUNNEL_VNI), "1000&mask:0xffffffff");
+            EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_FIELD_INNER_SRC_IPV6), match.second);
+            ASSERT_TRUE(orch->m_aclOrch->removeAclRule(aclTableName, aclRuleName));
+        }
 
         // Validate that an invalid IPv4 address is rejected for INNER_SRC_IPV6
         orch->doAclRuleTask(
@@ -3967,6 +3976,284 @@ namespace aclorch_test
         ASSERT_EQ(orch->getAclRule(aclTableName, "INNER_IPV6_RULE_INVALID"), nullptr);
 
         // Cleanup
-        ASSERT_TRUE(orch->m_aclOrch->removeAclRule(aclTableName, aclRuleName));
+        orch->doAclTableTask(deque<KeyOpFieldsValuesTuple>({ { aclTableName, DEL_COMMAND, {} } }));
+        ASSERT_EQ(orch->getAclTable(aclTableName), nullptr);
+    }
+    struct UnderlayDscpAclTest : public AclOrchTest
+    {
+        shared_ptr<MockAclOrch> m_orch;
+        set<string> m_tables;
+        const string m_egressTable = "EgressSetDSCP";
+        bool m_hadPlatform = false;
+        string m_originalPlatform;
+
+        void SetUp() override
+        {
+            const auto platform = getenv("platform");
+            m_hadPlatform = platform != nullptr;
+            if (platform)
+            {
+                m_originalPlatform = platform;
+            }
+            setenv("platform", VS_PLATFORM_SUBSTRING, 1);
+            hftelorch_sai_wrap_ut::HFTelSaiHookGuard guard(hftelorch_sai_wrap_ut::setSaiHookAllSupported);
+            AclOrchTest::SetUp();
+            m_orch = createAclOrch();
+            ASSERT_TRUE(m_orch->m_aclOrch->isAclMetaDataSupported());
+        }
+
+        void TearDown() override
+        {
+            if (m_orch)
+            {
+                for (const auto &table : m_tables)
+                {
+                    EXPECT_TRUE(m_orch->m_aclOrch->removeAclTable(table)) << table;
+                }
+                m_orch.reset();
+            }
+            AclOrchTest::TearDown();
+            if (m_hadPlatform)
+            {
+                setenv("platform", m_originalPlatform.c_str(), 1);
+            }
+            else
+            {
+                unsetenv("platform");
+            }
+        }
+
+        bool addTable(const string &table, bool ipv6 = false)
+        {
+            m_tables.insert(table);
+            m_orch->doAclTableTask(deque<KeyOpFieldsValuesTuple>({
+                { table, SET_COMMAND,
+                  { { ACL_TABLE_TYPE, ipv6 ? TABLE_TYPE_UNDERLAY_SET_DSCPV6 : TABLE_TYPE_UNDERLAY_SET_DSCP },
+                    { ACL_TABLE_STAGE, STAGE_INGRESS }, { ACL_TABLE_PORTS, "1,2" } } }
+            }));
+            return m_orch->getAclTable(table) != nullptr;
+        }
+
+        bool addRule(const string &table, const string &rule, uint32_t dscp, bool ipv6 = false)
+        {
+            m_orch->doAclRuleTask(deque<KeyOpFieldsValuesTuple>({
+                { table + "|" + rule, SET_COMMAND,
+                  { { RULE_PRIORITY, "100" },
+                    { ipv6 ? MATCH_SRC_IPV6 : MATCH_SRC_IP, ipv6 ? "2001:db8::1/128" : "10.0.0.1/32" },
+                    { ACTION_DSCP, to_string(dscp) } } }
+            }));
+            return m_orch->getAclRule(table, rule) != nullptr;
+        }
+
+        uint16_t metadata(const string &table, const string &rule)
+        {
+            return static_cast<uint16_t>(static_cast<const AclRuleUnderlaySetDscp *>(m_orch->getAclRule(table, rule))->getMetadata());
+        }
+
+        const AclRule *egressRule(uint32_t metadata)
+        {
+            return m_orch->getAclRule(m_egressTable, to_string(metadata));
+        }
+    };
+
+    TEST_F(UnderlayDscpAclTest, MetadataMatchUsesSupportedMask)
+    {
+        ASSERT_TRUE(addTable("UNDERLAY"));
+        // The VS fixture exposes three metadata bits.
+        const uint32_t supportedMask = 7;
+        auto createEntry = sai_acl_api->create_acl_entry;
+        auto spy = SpyOn<SAI_API_ACL, SAI_OBJECT_TYPE_ACL_ENTRY>(&sai_acl_api->create_acl_entry);
+        spy->callFake([=](sai_object_id_t *oid, sai_object_id_t switchId,
+                         uint32_t count, const sai_attribute_t *attrs) -> sai_status_t {
+            for (uint32_t i = 0; i < count; ++i)
+            {
+                if (attrs[i].id == SAI_ACL_ENTRY_ATTR_FIELD_ACL_USER_META &&
+                    attrs[i].value.aclfield.enable && attrs[i].value.aclfield.mask.u32 > supportedMask)
+                {
+                    return SAI_STATUS_INVALID_PARAMETER;
+                }
+            }
+            return createEntry(oid, switchId, count, attrs);
+        });
+
+        ASSERT_TRUE(addRule("UNDERLAY", "RULE", 10));
+        const auto md = metadata("UNDERLAY", "RULE");
+        ASSERT_NE(egressRule(md), nullptr);
+        const auto oid = Portal::AclRuleInternal::getRuleOid(egressRule(md));
+        sai_attribute_t attr = {};
+        attr.id = SAI_ACL_ENTRY_ATTR_FIELD_ACL_USER_META;
+        ASSERT_EQ(sai_acl_api->get_acl_entry_attribute(oid, 1, &attr), SAI_STATUS_SUCCESS);
+        EXPECT_EQ(attr.value.aclfield.mask.u32, supportedMask);
+    }
+
+    TEST_F(UnderlayDscpAclTest, TableDeleteReleasesMetadataAndRecreatesRule)
+    {
+        ASSERT_TRUE(addTable("UNDERLAY"));
+        ASSERT_TRUE(addRule("UNDERLAY", "RULE", 10));
+        ASSERT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:RULE"), 1u);
+
+        m_orch->doAclTableTask(deque<KeyOpFieldsValuesTuple>({ { "UNDERLAY", DEL_COMMAND, {} } }));
+        EXPECT_EQ(m_orch->getAclTable("UNDERLAY"), nullptr);
+        EXPECT_EQ(m_orch->getAclTable(m_egressTable), nullptr);
+        EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:RULE"), 0u);
+
+        ASSERT_TRUE(addTable("UNDERLAY"));
+        ASSERT_TRUE(addRule("UNDERLAY", "RULE", 10));
+        EXPECT_NE(egressRule(metadata("UNDERLAY", "RULE")), nullptr);
+
+        ASSERT_TRUE(m_orch->m_aclOrch->removeAclTable("UNDERLAY"));
+        ASSERT_TRUE(addTable("UNDERLAY"));
+        ASSERT_TRUE(addRule("UNDERLAY", "NEW_RULE", 10));
+        const auto md = metadata("UNDERLAY", "NEW_RULE");
+        EXPECT_EQ(m_orch->m_aclOrch->getMetaDataRefCount(md), 1u);
+        EXPECT_NE(egressRule(md), nullptr);
+    }
+
+    TEST_F(UnderlayDscpAclTest, TableDeletePreservesOtherTablesSharingMetadata)
+    {
+        ASSERT_TRUE(addTable("UNDERLAY"));
+        ASSERT_TRUE(addTable("UNDERLAY_EXTRA"));
+        ASSERT_TRUE(addRule("UNDERLAY", "FIRST", 10));
+        ASSERT_TRUE(addRule("UNDERLAY", "SECOND", 10));
+        ASSERT_TRUE(addRule("UNDERLAY_EXTRA", "SURVIVOR", 10));
+        const auto md = metadata("UNDERLAY", "FIRST");
+        ASSERT_EQ(metadata("UNDERLAY_EXTRA", "SURVIVOR"), md);
+        ASSERT_EQ(m_orch->m_aclOrch->getMetaDataRefCount(md), 3u);
+
+        ASSERT_TRUE(m_orch->m_aclOrch->removeAclTable("UNDERLAY"));
+        EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:FIRST"), 0u);
+        EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:SECOND"), 0u);
+        EXPECT_EQ(m_orch->m_aclOrch->getMetaDataRefCount(md), 1u);
+        EXPECT_NE(m_orch->getAclRule("UNDERLAY_EXTRA", "SURVIVOR"), nullptr);
+        EXPECT_NE(egressRule(md), nullptr);
+
+        ASSERT_TRUE(m_orch->m_aclOrch->removeAclTable("UNDERLAY_EXTRA"));
+        EXPECT_EQ(m_orch->m_aclOrch->getMetaDataRefCount(md), 0u);
+        EXPECT_EQ(m_orch->getAclTable(m_egressTable), nullptr);
+    }
+
+    TEST_F(UnderlayDscpAclTest, FailedIngressDeleteKeepsMetadataReservedUntilRetry)
+    {
+        ASSERT_TRUE(addTable("UNDERLAY"));
+        ASSERT_TRUE(addTable("OTHER"));
+        ASSERT_TRUE(addRule("UNDERLAY", "RULE", 10));
+        const auto md = metadata("UNDERLAY", "RULE");
+        const auto ruleOid = Portal::AclRuleInternal::getRuleOid(m_orch->getAclRule("UNDERLAY", "RULE"));
+        auto removeEntry = sai_acl_api->remove_acl_entry;
+        {
+            auto spy = SpyOn<SAI_API_ACL, SAI_OBJECT_TYPE_ACL_ENTRY>(&sai_acl_api->remove_acl_entry);
+            spy->callFake([=](sai_object_id_t oid) -> sai_status_t {
+                return oid == ruleOid ? SAI_STATUS_FAILURE : removeEntry(oid);
+            });
+
+            EXPECT_FALSE(m_orch->m_aclOrch->removeAclTable("UNDERLAY"));
+            EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:RULE"), 1u);
+            EXPECT_NE(egressRule(md), nullptr);
+            sai_attribute_t attr = {};
+            attr.id = SAI_ACL_ENTRY_ATTR_ACTION_SET_ACL_META_DATA;
+            ASSERT_EQ(sai_acl_api->get_acl_entry_attribute(ruleOid, 1, &attr), SAI_STATUS_SUCCESS);
+            EXPECT_EQ(attr.value.aclaction.parameter.u32, md);
+            ASSERT_TRUE(addRule("OTHER", "BEFORE_RETRY", 20));
+            EXPECT_NE(metadata("OTHER", "BEFORE_RETRY"), md);
+        }
+
+        ASSERT_TRUE(m_orch->m_aclOrch->removeAclTable("UNDERLAY"));
+        EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:RULE"), 0u);
+        ASSERT_TRUE(addRule("OTHER", "AFTER_RETRY", 30));
+        EXPECT_EQ(metadata("OTHER", "AFTER_RETRY"), md);
+    }
+
+    TEST_F(UnderlayDscpAclTest, FailedEgressCleanupIsRetriedAfterHardwareRulesAreRemoved)
+    {
+        ASSERT_TRUE(addTable("UNDERLAY"));
+        ASSERT_TRUE(addRule("UNDERLAY", "FIRST", 10));
+        ASSERT_TRUE(addRule("UNDERLAY", "SECOND", 20));
+        const auto md = metadata("UNDERLAY", "SECOND");
+        ASSERT_NE(egressRule(md), nullptr);
+        const auto egressOid = Portal::AclRuleInternal::getRuleOid(egressRule(md));
+        auto removeEntry = sai_acl_api->remove_acl_entry;
+        {
+            auto spy = SpyOn<SAI_API_ACL, SAI_OBJECT_TYPE_ACL_ENTRY>(&sai_acl_api->remove_acl_entry);
+            spy->callFake([=](sai_object_id_t oid) -> sai_status_t {
+                return oid == egressOid ? SAI_STATUS_FAILURE : removeEntry(oid);
+            });
+
+            EXPECT_FALSE(m_orch->m_aclOrch->removeAclTable("UNDERLAY"));
+            ASSERT_NE(m_orch->getAclTable("UNDERLAY"), nullptr);
+            ASSERT_NE(m_orch->getAclRule("UNDERLAY", "FIRST"), nullptr);
+            ASSERT_NE(m_orch->getAclRule("UNDERLAY", "SECOND"), nullptr);
+            EXPECT_EQ(Portal::AclRuleInternal::getRuleOid(m_orch->getAclRule("UNDERLAY", "FIRST")), SAI_NULL_OBJECT_ID);
+            EXPECT_EQ(Portal::AclRuleInternal::getRuleOid(m_orch->getAclRule("UNDERLAY", "SECOND")), SAI_NULL_OBJECT_ID);
+            EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:FIRST"), 0u);
+            EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:SECOND"), 1u);
+        }
+
+        ASSERT_TRUE(m_orch->m_aclOrch->removeAclTable("UNDERLAY"));
+        EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:SECOND"), 0u);
+        EXPECT_EQ(m_orch->getAclTable("UNDERLAY"), nullptr);
+        EXPECT_EQ(m_orch->getAclTable(m_egressTable), nullptr);
+    }
+
+    TEST_F(UnderlayDscpAclTest, RuleDeleteFailureKeepsMetadataReservedUntilRetry)
+    {
+        ASSERT_TRUE(addTable("UNDERLAY"));
+        ASSERT_TRUE(addRule("UNDERLAY", "RULE", 10));
+        const auto md = metadata("UNDERLAY", "RULE");
+        const auto ruleOid = Portal::AclRuleInternal::getRuleOid(m_orch->getAclRule("UNDERLAY", "RULE"));
+        auto removeEntry = sai_acl_api->remove_acl_entry;
+        {
+            auto spy = SpyOn<SAI_API_ACL, SAI_OBJECT_TYPE_ACL_ENTRY>(&sai_acl_api->remove_acl_entry);
+            spy->callFake([=](sai_object_id_t oid) -> sai_status_t {
+                return oid == ruleOid ? SAI_STATUS_FAILURE : removeEntry(oid);
+            });
+
+            EXPECT_FALSE(m_orch->m_aclOrch->removeAclRule("UNDERLAY", "RULE"));
+            EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:RULE"), 1u);
+            EXPECT_NE(egressRule(md), nullptr);
+            ASSERT_TRUE(addRule("UNDERLAY", "OTHER", 20));
+            EXPECT_NE(metadata("UNDERLAY", "OTHER"), md);
+        }
+
+        ASSERT_TRUE(m_orch->m_aclOrch->removeAclRule("UNDERLAY", "RULE"));
+        EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:RULE"), 0u);
+        EXPECT_EQ(egressRule(md), nullptr);
+    }
+
+    TEST_F(UnderlayDscpAclTest, TableDeleteRetriesFailedRuleCleanup)
+    {
+        ASSERT_TRUE(addTable("UNDERLAY"));
+        ASSERT_TRUE(addRule("UNDERLAY", "RULE", 10));
+        const auto md = metadata("UNDERLAY", "RULE");
+        ASSERT_NE(egressRule(md), nullptr);
+        const auto egressOid = Portal::AclRuleInternal::getRuleOid(egressRule(md));
+        auto removeEntry = sai_acl_api->remove_acl_entry;
+        {
+            auto spy = SpyOn<SAI_API_ACL, SAI_OBJECT_TYPE_ACL_ENTRY>(&sai_acl_api->remove_acl_entry);
+            spy->callFake([=](sai_object_id_t oid) -> sai_status_t {
+                return oid == egressOid ? SAI_STATUS_FAILURE : removeEntry(oid);
+            });
+
+            EXPECT_FALSE(m_orch->m_aclOrch->removeAclRule("UNDERLAY", "RULE"));
+            ASSERT_NE(m_orch->getAclRule("UNDERLAY", "RULE"), nullptr);
+            EXPECT_EQ(Portal::AclRuleInternal::getRuleOid(m_orch->getAclRule("UNDERLAY", "RULE")), SAI_NULL_OBJECT_ID);
+            EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:RULE"), 1u);
+        }
+
+        ASSERT_TRUE(m_orch->m_aclOrch->removeAclTable("UNDERLAY"));
+        EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:RULE"), 0u);
+        EXPECT_EQ(m_orch->getAclTable(m_egressTable), nullptr);
+    }
+
+    TEST_F(UnderlayDscpAclTest, TableDeleteReleasesMetadataBeforeIpv6Recreation)
+    {
+        ASSERT_TRUE(addTable("UNDERLAY"));
+        ASSERT_TRUE(addRule("UNDERLAY", "RULE", 10));
+
+        ASSERT_TRUE(m_orch->m_aclOrch->removeAclTable("UNDERLAY"));
+        EXPECT_EQ(m_orch->getAclRule("UNDERLAY", "RULE"), nullptr);
+        EXPECT_EQ(m_orch->m_aclOrch->hasMetaDataRefCount("UNDERLAY:RULE"), 0u);
+        ASSERT_TRUE(addTable("UNDERLAY", true));
+        ASSERT_TRUE(addRule("UNDERLAY", "RULE", 10, true));
+        EXPECT_NE(egressRule(metadata("UNDERLAY", "RULE")), nullptr);
     }
 } // namespace nsAclOrchTest

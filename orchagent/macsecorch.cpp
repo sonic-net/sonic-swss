@@ -639,9 +639,9 @@ MACsecOrch::MACsecOrch(
                             m_state_macsec_egress_sa(state_db, STATE_MACSEC_EGRESS_SA_TABLE_NAME),
                             m_state_macsec_ingress_sa(state_db, STATE_MACSEC_INGRESS_SA_TABLE_NAME),
                             m_applPortTable(app_db, APP_PORT_TABLE_NAME),
-                            m_counter_db("COUNTERS_DB", 0),
+                            m_counter_db("COUNTERS_DB", 0, false, "", true),
                             m_macsec_counters_map(&m_counter_db, COUNTERS_MACSEC_NAME_MAP),
-                            m_gb_counter_db("GB_COUNTERS_DB", 0),
+                            m_gb_counter_db("GB_COUNTERS_DB", 0, false, "", true),
                             m_gb_macsec_counters_map(&m_gb_counter_db, COUNTERS_MACSEC_NAME_MAP),
                             m_macsec_sa_attr_manager(
                                 COUNTERS_MACSEC_SA_ATTR_GROUP,
@@ -1181,7 +1181,13 @@ task_process_status MACsecOrch::taskUpdateIngressSA(
             if (has_active_field)
             {
                 // Delete MACsec SA explicitly by set active to false
-                return deleteMACsecSA(port_sci_an, SAI_MACSEC_DIRECTION_INGRESS);
+                auto status = deleteMACsecSA(port_sci_an, SAI_MACSEC_DIRECTION_INGRESS);
+                if (status == task_success && swss::fvsGetValue(sa_attr, "sak", true))
+                {
+                    // Retain replacement initialization for the later active=true SET.
+                    return task_need_retry;
+                }
+                return status;
             }
             else
             {

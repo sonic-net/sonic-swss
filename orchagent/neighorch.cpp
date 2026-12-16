@@ -61,7 +61,7 @@ NeighOrch::NeighOrch(DBConnector *appDb, string tableName, IntfsOrch *intfsOrch,
 
         //STATE DB connection for setting state of the remote neighbor SAI programming
         unique_ptr<DBConnector> stateDb;
-        stateDb = make_unique<DBConnector>("STATE_DB", 0);
+        stateDb = make_unique<DBConnector>("STATE_DB", 0, false, "", true);
         m_stateSystemNeighTable = unique_ptr<Table>(new Table(stateDb.get(), STATE_SYSTEM_NEIGH_TABLE_NAME));
     }
 }
@@ -3185,6 +3185,17 @@ bool NeighOrch::convertToPrefixBasedNbr(const NeighborEntry &neighborEntry, sai_
     {
         SWSS_LOG_ERROR("Failed to create prefix route for neighbor %s on %s, rv:%d",
                        ip_address.to_string().c_str(), alias.c_str(), status);
+
+        // NO_HOST_ROUTE removed the kernel /32 host route, and the prefix route
+        // failed to install. Put the host route back so the neighbor still has a
+        // route and the next update can retry the conversion.
+        neighbor_attr.value.booldata = 0;
+        sai_status_t revert = sai_neighbor_api->set_neighbor_entry_attribute(&neighbor_entry, &neighbor_attr);
+        if (revert != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Failed to restore host route for neighbor %s on %s, rv:%d",
+                           ip_address.to_string().c_str(), alias.c_str(), revert);
+        }
         return false;
     }
 
