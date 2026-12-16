@@ -15,9 +15,9 @@ using namespace swss;
 
 int main(int argc, char **argv)
 {
-    Logger::linkToDbNative("fdbsyncd");
+    Logger::linkToDbNative("fdbsyncd", "NOTICE", true);
 
-    DBConnector appDb("APPL_DB", 0);
+    DBConnector appDb("APPL_DB", 0, false, "", true);
     RedisPipeline pipelineAppDB(&appDb);
     DBConnector stateDb("STATE_DB", 0);
     DBConnector config_db("CONFIG_DB", 0);
@@ -86,13 +86,6 @@ int main(int argc, char **argv)
                 SWSS_LOG_ERROR("Error in RTM_GETLINK dump");
             }
 
-            netlink.dumpRequest(RTM_GETNEXTHOP);
-            ret = s.select(&temps, 1);
-            if (ret == Select::ERROR)
-            {
-                SWSS_LOG_ERROR("Error in RTM_GETNEXTHOP dump");
-            }
-
             sync.dumpBridgeFdb();
 
             s.addSelectable(sync.getFdbStateTable());
@@ -113,7 +106,14 @@ int main(int argc, char **argv)
                 }
                 else if (temps == (Selectable *)sync.getCfgEvpnNvoTable())
                 {
-                    sync.processCfgEvpnNvo();
+                    /*
+                     * L2 next hop groups are handled only while EVPN NVO is configured, so
+                     * the kernel's are replayed once it is: at startup, and after a re-add.
+                     */
+                    if (sync.processCfgEvpnNvo())
+                    {
+                        sync.dumpL2Nhg();
+                    }
                 }
                 else if (temps == (Selectable *)sync.getStateFdbSyncTable())
                 {

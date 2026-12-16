@@ -22,7 +22,6 @@ dist_swss_DATA = \
 		 pfc_detect_mellanox.lua  \
 		 pfc_detect_broadcom.lua \
 		 pfc_detect_marvell-prestera.lua \
-		 pfc_detect_barefoot.lua \
 		 pfc_detect_nephos.lua \
 		 pfc_detect_cisco-8000.lua \
 		 pfc_detect_vs.lua \
@@ -77,6 +76,7 @@ orchagent_SOURCES = \
             qosorch.cpp \
             buffer/bufferhelper.cpp \
             bufferorch.cpp \
+            mirror/mirror_capabilities.cpp \
             mirrororch.cpp \
             fdborch.cpp \
             macmoveguard.cpp \

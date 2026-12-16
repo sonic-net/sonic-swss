@@ -117,7 +117,7 @@ RouteOrch::RouteOrch(DBConnector *db, vector<table_name_with_pri_t> &tableNames,
         }
     }
 
-    m_stateDb = shared_ptr<DBConnector>(new DBConnector("STATE_DB", 0));
+    m_stateDb = shared_ptr<DBConnector>(new DBConnector("STATE_DB", 0, false, "", true));
     m_stateDefaultRouteTb = unique_ptr<swss::Table>(new Table(m_stateDb.get(), STATE_ROUTE_TABLE_NAME));
 
     IpPrefix default_ip_prefix("0.0.0.0/0");
@@ -714,7 +714,15 @@ void RouteOrch::doTask(ConsumerBase& consumer)
 
                 if (!m_vrfOrch->isVRFexists(vrf_name))
                 {
-                    it++;
+                    if (op == DEL_COMMAND)
+                    {
+                        SWSS_LOG_INFO("VRF %s does not exist, drop route DEL %s", vrf_name.c_str(), key.c_str());
+                        it = consumer.m_toSync.erase(it);
+                    }
+                    else
+                    {
+                        it++;
+                    }
                     continue;
                 }
                 vrf_id = m_vrfOrch->getVRFid(vrf_name);
@@ -1149,17 +1157,19 @@ void RouteOrch::doTask(ConsumerBase& consumer)
 
                 if (nhg.getSize() == 1 && nhg.hasIntfNextHop())
                 {
-                    if (alsv[0] == "unknown")
+                    // Named groups carry the interface alias in the group member.
+                    const auto& alias = alsv.empty() ? nhg.getNextHops().begin()->alias : alsv.front();
+                    if (alias == "unknown")
                     {
                         it = consumer.m_toSync.erase(it);
                     }
                     /* skip direct routes to tun0 */
-                    else if (alsv[0] == "tun0")
+                    else if (alias == "tun0")
                     {
                         it = consumer.m_toSync.erase(it);
                     }
                     /* directly connected route to VRF interface which come from kernel */
-                    else if (!alsv[0].compare(0, strlen(VRF_PREFIX), VRF_PREFIX))
+                    else if (!alias.compare(0, strlen(VRF_PREFIX), VRF_PREFIX))
                     {
                         it = consumer.m_toSync.erase(it);
                     }
@@ -1169,7 +1179,7 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                         it = consumer.m_toSync.erase(it);
                     }
                     /* fullmask subnet route is same as ip2me route */
-                    else if (ip_prefix.isFullMask() && m_intfsOrch->isPrefixSubnet(ip_prefix, alsv[0]))
+                    else if (ip_prefix.isFullMask() && m_intfsOrch->isPrefixSubnet(ip_prefix, alias))
                     {
                         /* The prefix is full mask (/32 or /128) and it is an interface subnet route, so IntfOrch has already
                          * created an IP2ME route for it and we skip programming such route here as it already exists.
@@ -2610,6 +2620,12 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
         next_hop_id = m_syncdNextHopGroups[nextHops].next_hop_group_id;
     }
 
+    if (ipPrefix.isFullMask() && nextHops.is_overlay_nexthop())
+    {
+        /* The VLAN neighbors of the address step aside before its host route over a tunnel is programmed */
+        m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), true);
+    }
+
     /* Sync the route entry */
     sai_route_entry_t route_entry;
     route_entry.vr_id = vrf_id;
@@ -2633,6 +2649,12 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
      */
     if (it_route == m_syncdRoutes.at(vrf_id).end() || gRouteBulker.bulk_entry_pending_removal(route_entry))
     {
+        if (it_route != m_syncdRoutes.at(vrf_id).end() && ipPrefix.isFullMask() && nextHops.is_overlay_nexthop())
+        {
+            /* Removed and created again in this batch: the removal must not bring the neighbors back */
+            m_tunnelHostRouteRecreates.insert(make_pair(vrf_id, ipPrefix));
+        }
+
         if (blackhole)
         {
             route_attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
@@ -2737,6 +2759,7 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
 
     const sai_object_id_t& vrf_id = ctx.vrf_id;
     const IpPrefix& ipPrefix = ctx.ip_prefix;
+    m_tunnelHostRouteRecreates.erase(make_pair(vrf_id, ipPrefix));
     bool isFineGrained = false;
     bool blackhole = false;
 
@@ -3175,6 +3198,11 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
 
     m_syncdRoutes[vrf_id][ipPrefix] = RouteNhg(nextHops, ctx.nhg_index, ctx.context_index, ctx.prot_nhg_key);
 
+    if (ipPrefix.isFullMask() && !nextHops.is_overlay_nexthop())
+    {
+        m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+    }
+
     /* If this was a temp route, record the original desired NHG key
      * so the guard in addRoute can detect NHG membership changes. */
     if (ctx.tmp_next_hop.getSize() > 0)
@@ -3219,6 +3247,10 @@ bool RouteOrch::removeRoute(RouteBulkContext& ctx)
     if (it_route_table == m_syncdRoutes.end())
     {
         SWSS_LOG_INFO("Failed to find route table, vrf_id 0x%" PRIx64 "\n", vrf_id);
+        if (ipPrefix.isFullMask())
+        {
+            m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+        }
         return true;
     }
 
@@ -3246,6 +3278,12 @@ bool RouteOrch::removeRoute(RouteBulkContext& ctx)
         }
         SWSS_LOG_INFO("Failed to find route entry, vrf_id 0x%" PRIx64 ", prefix %s\n", vrf_id,
                       ipPrefix.to_string().c_str());
+
+        if (ipPrefix.isFullMask())
+        {
+            /* A host route that never reached the SAI */
+            m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+        }
  
         return true;
     }
@@ -3460,6 +3498,12 @@ bool RouteOrch::removeRoutePost(const RouteBulkContext& ctx)
     else
     {
         it_route_table->second.erase(ipPrefix);
+
+        if (ipPrefix.isFullMask() && !m_tunnelHostRouteRecreates.count(make_pair(vrf_id, ipPrefix)))
+        {
+            /* Neighbors that stepped aside for a host route over a tunnel come back */
+            m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+        }
 
         /* Notify about the route next hop removal */
         notifyNextHopChangeObservers(vrf_id, ipPrefix, NextHopGroupKey(), false);
