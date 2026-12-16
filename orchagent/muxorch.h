@@ -100,6 +100,10 @@ public:
 
     virtual sai_object_id_t getNextHopId(const NextHopKey);
     MuxNeighbor getNeighbors() const { return neighbors_; };
+    bool hasNeighbor(const IpAddress &ip) const
+    {
+        return neighbors_.count(ip) > 0;
+    }
     string getAlias() const { return alias_; };
     void clearBulkers() { gRouteBulker.clear(); };
     virtual bool removeTunnelRouteEntry(const IpPrefix &pfx);
@@ -133,7 +137,7 @@ public:
     bool restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t, bool &restored) override
     {
         restored = true;
-        return neighbors_.find(pfx.getIp()) != neighbors_.end();
+        return hasNeighbor(pfx.getIp());
     }
 };
 
@@ -165,7 +169,7 @@ public:
             return nbr_handler_->restoreTunnelRouteEntry(pfx, tunnel_nh_id, restored);
         }
         restored = true;
-        return nbr_handler_->getNeighbors().count(pfx.getIp()) > 0;
+        return nbr_handler_->hasNeighbor(pfx.getIp());
     }
 
     using handler_pair = pair<MuxStateChange, bool (MuxCable::*)()>;
@@ -345,6 +349,7 @@ public:
     void updateRoute(const IpPrefix &pfx);
     bool updateMuxTunnelRoute(const IpPrefix &pfx, bool route_added);
     bool isStandaloneTunnelRouteInstalled(const IpAddress& neighborIp);
+    bool isStandaloneTunnelNeighborTracked(const IpAddress& neighborIp) const;
 
     void enableCachingNeighborUpdate()
     {

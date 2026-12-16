@@ -3436,7 +3436,7 @@ bool NeighOrch::addZeroMacTunnelRoute(const NeighborEntry& entry, const MacAddre
     MuxOrch* mux_orch = gDirectory.get<MuxOrch*>();
     NeighborUpdate update = {entry, mac, true};
     mux_orch->update(SUBJECT_TYPE_NEIGH_CHANGE, static_cast<void *>(&update));
-    if (mux_orch->isStandaloneTunnelRouteInstalled(entry.ip_address))
+    if (mux_orch->isStandaloneTunnelNeighborTracked(entry.ip_address))
     {
         setNeighbor(entry, { mac, false });
         return true;

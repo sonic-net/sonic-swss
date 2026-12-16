@@ -98,13 +98,8 @@ static inline MuxStateChange mux_state_change (MuxState prev, MuxState curr)
     return MuxStateChange::MUX_STATE_UNKNOWN_STATE;
 }
 
-static sai_status_t create_route(IpPrefix &pfx, sai_object_id_t nh, bool *out_created = nullptr)
+static sai_status_t create_route(IpPrefix &pfx, sai_object_id_t nh)
 {
-    if (out_created)
-    {
-        *out_created = false;
-    }
-
     sai_route_entry_t route_entry;
     route_entry.switch_id = gSwitchId;
     route_entry.vr_id = gVirtualRouterId;
@@ -127,7 +122,7 @@ static sai_status_t create_route(IpPrefix &pfx, sai_object_id_t nh, bool *out_cr
     {
         if (status == SAI_STATUS_ITEM_ALREADY_EXISTS) {
             SWSS_LOG_NOTICE("Tunnel route to %s already exists", pfx.to_string().c_str());
-            return SAI_STATUS_SUCCESS;
+            return status;
         }
         SWSS_LOG_ERROR("Failed to create tunnel route %s,nh %" PRIx64 " rv:%d",
                 pfx.getIp().to_string().c_str(), nh, status);
@@ -141,11 +136,6 @@ static sai_status_t create_route(IpPrefix &pfx, sai_object_id_t nh, bool *out_cr
     else
     {
         gCrmOrch->incCrmResUsedCounter(CrmResourceType::CRM_IPV6_ROUTE);
-    }
-
-    if (out_created)
-    {
-        *out_created = true;
     }
 
     SWSS_LOG_NOTICE("Created tunnel route to %s ", pfx.to_string().c_str());
@@ -732,7 +722,7 @@ void MuxCable::refreshSliceRoute()
     if (slice_route_nh_oid_ == SAI_NULL_OBJECT_ID)
     {
         sai_status_t status = create_route(slice_pfx, desired);
-        if (status != SAI_STATUS_SUCCESS)
+        if (status != SAI_STATUS_SUCCESS && status != SAI_STATUS_ITEM_ALREADY_EXISTS)
         {
             SWSS_LOG_ERROR("Mux %s: failed to install slice route %s nh 0x%" PRIx64 " rv %d",
                            mux_name_.c_str(), slice_pfx.to_string().c_str(),
@@ -801,9 +791,9 @@ void MuxNbrHandler::update(NextHopKey nh, sai_object_id_t tunnelId, bool add, Mu
             if (tunnel_routes_.count(pfx) == 0 &&
                 (!gRouteOrch || !gRouteOrch->isRouteExists(gVirtualRouterId, pfx)))
             {
-                bool created = false;
-                if (create_route(pfx, tunnelId, &created) == SAI_STATUS_SUCCESS &&
-                    (created || WarmStart::isWarmStart()))
+                sai_status_t status = create_route(pfx, tunnelId);
+                if (status == SAI_STATUS_SUCCESS ||
+                    (status == SAI_STATUS_ITEM_ALREADY_EXISTS && WarmStart::isWarmStart()))
                 {
                     tunnel_routes_.insert(pfx);
                 }
@@ -1199,7 +1189,7 @@ bool MuxNbrHandler::removeTunnelRouteEntry(const IpPrefix &pfx)
 
 bool MuxNbrHandler::restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t tunnel_nh_id, bool &restored)
 {
-    if (!pfx.isFullMask() || neighbors_.find(pfx.getIp()) == neighbors_.end())
+    if (!pfx.isFullMask() || !hasNeighbor(pfx.getIp()))
     {
         restored = true;
         return false;
@@ -1218,11 +1208,10 @@ bool MuxNbrHandler::restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t
     }
 
     IpPrefix route_pfx = pfx;
-    bool created = false;
-    sai_status_t status = create_route(route_pfx, tunnel_nh_id, &created);
-    if (status == SAI_STATUS_SUCCESS)
+    sai_status_t status = create_route(route_pfx, tunnel_nh_id);
+    if (status == SAI_STATUS_SUCCESS || status == SAI_STATUS_ITEM_ALREADY_EXISTS)
     {
-        if (created || WarmStart::isWarmStart())
+        if (status == SAI_STATUS_SUCCESS || WarmStart::isWarmStart())
         {
             tunnel_routes_.insert(pfx);
         }
@@ -2288,10 +2277,9 @@ void MuxOrch::updateNeighbor(const NeighborUpdate& update)
 
         if (update.add)
         {
-            standalone_zero_mac_neighbors_.insert(update.entry.ip_address);
-            if (!is_tunnel_route_installed)
+            if (is_tunnel_route_installed || createStandaloneTunnelRoute(update.entry.ip_address))
             {
-                createStandaloneTunnelRoute(update.entry.ip_address);
+                standalone_zero_mac_neighbors_.insert(update.entry.ip_address);
             }
             /* If the MAC address in the neighbor entry is zero but the neighbor IP
              * is already present in standalone_tunnel_neighbors_, assume we have already
@@ -2312,6 +2300,11 @@ void MuxOrch::updateNeighbor(const NeighborUpdate& update)
     }
     if ((is_tunnel_route_installed || had_zero_mac_neighbor) && !update.add)
     {
+        IpPrefix pfx(update.entry.ip_address.to_string());
+        if (pending_tunnel_route_restores_.erase(pfx) > 0)
+        {
+            updateRestoreTimer();
+        }
         // For deletions, standalone cleanup is complete. The neighbor was never
         // registered with MuxNbrHandler, so skip the downstream isIpInSubnet path
         // to avoid a double remove_route() on the already-removed SAI entry.
@@ -2600,6 +2593,7 @@ MuxOrch::MuxOrch(DBConnector *db, const std::vector<std::string> &tables,
     state_mux_cable_table_ = std::make_unique<Table>(state_db.get(), STATE_MUX_CABLE_TABLE_NAME);
 
     auto interv = timespec { .tv_sec = 1, .tv_nsec = 0 };
+    // Owned by Orch::m_consumerMap via ExecutableTimer, whose destructor deletes restore_timer_.
     restore_timer_ = new swss::SelectableTimer(interv);
     auto executor = new ExecutableTimer(restore_timer_, this, "MUX_TUNNEL_ROUTE_RESTORE_TIMER");
     Orch::addExecutor(executor);
@@ -2941,10 +2935,10 @@ bool MuxOrch::createStandaloneTunnelRoute(IpAddress neighborIp)
                       pfx.to_string().c_str());
         return true;
     }
-    bool created = false;
-    if (create_route(pfx, tunnel_nexthop, &created) == SAI_STATUS_SUCCESS)
+    sai_status_t status = create_route(pfx, tunnel_nexthop);
+    if (status == SAI_STATUS_SUCCESS || status == SAI_STATUS_ITEM_ALREADY_EXISTS)
     {
-        if (created || WarmStart::isWarmStart())
+        if (status == SAI_STATUS_SUCCESS || WarmStart::isWarmStart())
         {
             standalone_tunnel_neighbors_.insert(neighborIp);
         }
@@ -3121,6 +3115,12 @@ bool MuxOrch::updateMuxTunnelRoute(const IpPrefix &pfx, bool route_added)
 bool MuxOrch::isStandaloneTunnelRouteInstalled(const IpAddress& neighborIp)
 {
     return standalone_tunnel_neighbors_.find(neighborIp) != standalone_tunnel_neighbors_.end();
+}
+
+bool MuxOrch::isStandaloneTunnelNeighborTracked(const IpAddress& neighborIp) const
+{
+    return standalone_tunnel_neighbors_.count(neighborIp) > 0 ||
+           standalone_zero_mac_neighbors_.count(neighborIp) > 0;
 }
 
 void MuxOrch::updateCachedNeighbors()

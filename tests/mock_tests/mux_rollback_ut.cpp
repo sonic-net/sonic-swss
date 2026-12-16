@@ -1013,6 +1013,38 @@ namespace mux_rollback_test
             static_cast<Orch *>(gNeighOrch)->doTask();
         }
 
+        void ProgramVlanNeighbor(const string &ip, const string &mac, bool add)
+        {
+            auto *consumer = dynamic_cast<Consumer *>(gNeighOrch->getExecutor(APP_NEIGH_TABLE_NAME));
+            ASSERT_NE(consumer, nullptr);
+
+            string key = string(VLAN_1000) + ":" + ip;
+            std::deque<KeyOpFieldsValuesTuple> entries;
+            if (add)
+            {
+                entries.push_back({ key, SET_COMMAND, { { "neigh", mac }, { "family", "IPv4" } } });
+            }
+            else
+            {
+                entries.push_back({ key, DEL_COMMAND, {} });
+            }
+            consumer->addToSync(entries);
+            static_cast<Orch *>(gNeighOrch)->doTask();
+        }
+
+        bool IsSaiRoutePresent(const string &prefix)
+        {
+            sai_route_entry_t route_entry{};
+            route_entry.switch_id = gSwitchId;
+            route_entry.vr_id = gVirtualRouterId;
+            copy(route_entry.destination, IpPrefix(prefix));
+            subnet(route_entry.destination, route_entry.destination);
+
+            sai_attribute_t attr{};
+            attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
+            return sai_route_api->get_route_entry_attribute(&route_entry, 1, &attr) == SAI_STATUS_SUCCESS;
+        }
+
         void ProgramRoutes(const std::deque<KeyOpFieldsValuesTuple> &entries)
         {
             auto *consumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
@@ -1116,41 +1148,57 @@ namespace mux_rollback_test
         EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 0u);
     }
 
-    // Zero-MAC standalone neighbor updates must not create or delete a SAI
-    // route entry that is currently owned by RouteOrch, and must restore
-    // standalone tunnel forwarding if RouteOrch withdraws the prefix while
-    // the zero-MAC neighbor remains unresolved.
+    // Zero-MAC standalone neighbor updates driven through NEIGH_TABLE must not
+    // create or delete a SAI route entry owned by RouteOrch, must restore
+    // standalone tunnel forwarding if RouteOrch withdraws while the neighbor
+    // remains unresolved, and must leave no route behind if the neighbor is
+    // deleted from NEIGH_TABLE while RouteOrch still owns the prefix.
     TEST_F(MuxVipRouteCoexistenceTest, StandaloneTunnelRouteSkipsAndRestoresAroundRouteOrchPrefix)
     {
         const string vip_ip = "10.100.0.12";
         const string vip_prefix = "10.100.0.12/32";
+        const string deleted_while_owned_ip = "10.100.0.18";
+        const string deleted_while_owned_prefix = "10.100.0.18/32";
+        const string zero_mac = "00:00:00:00:00:00";
         setSaiFailureStatus(false);
 
         AddVlanNeighbor(BACKUP_NH_IP, BACKUP_NH_MAC);
 
-        // Ensure MuxTunnel0 encap next-hop exists via an initial zero-MAC neighbor
-        NeighborEntry entry(IpAddress(vip_ip), VLAN_1000);
-        NeighborUpdate add_zero{ entry, MacAddress(), true };
-        NeighborUpdate del_zero{ entry, MacAddress(), false };
+        // Case 1: BGP announces VIP -> zero-MAC SET in NEIGH_TABLE -> DEL in
+        // NEIGH_TABLE while BGP still owns /32 -> BGP withdraws VIP -> no route remains.
+        ProgramRoute(deleted_while_owned_prefix, SERVER_IP1, true);
+        ASSERT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(deleted_while_owned_prefix)));
 
+        ProgramVlanNeighbor(deleted_while_owned_ip, zero_mac, true);
+        EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(deleted_while_owned_ip)));
+        EXPECT_TRUE(m_MuxOrch->isStandaloneTunnelNeighborTracked(IpAddress(deleted_while_owned_ip)));
+
+        ProgramVlanNeighbor(deleted_while_owned_ip, zero_mac, false);
+        EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelNeighborTracked(IpAddress(deleted_while_owned_ip)));
+
+        ProgramRoute(deleted_while_owned_prefix, "", false);
+        EXPECT_FALSE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(deleted_while_owned_prefix)));
+        EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(deleted_while_owned_ip)));
+        EXPECT_FALSE(IsSaiRoutePresent(deleted_while_owned_prefix));
+
+        // Case 2: Withdraw RouteOrch prefix while zero-MAC neighbor is still active
+        // in NEIGH_TABLE: standalone tunnel route is installed, steps aside when
+        // RouteOrch re-adds the prefix, and leaves no route after DEL + withdraw.
         ProgramRoute(vip_prefix, SERVER_IP1, true);
         ASSERT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
 
-        m_MuxOrch->updateNeighbor(add_zero);
+        ProgramVlanNeighbor(vip_ip, zero_mac, true);
         EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(vip_ip)));
 
-        // Withdraw RouteOrch prefix while zero-MAC neighbor is still active:
-        // standalone tunnel route should be installed, then step aside when
-        // RouteOrch re-adds the prefix.
         ProgramRoute(vip_prefix, "", false);
         EXPECT_TRUE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(vip_ip)));
+        EXPECT_TRUE(IsSaiRoutePresent(vip_prefix));
 
         ProgramRoute(vip_prefix, SERVER_IP1, true);
         EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(vip_ip)));
 
-        // Deleting the zero-MAC neighbor clears standalone intent so a later
-        // RouteOrch withdrawal does not reinstall a tunnel route.
-        m_MuxOrch->updateNeighbor(del_zero);
+        ProgramVlanNeighbor(vip_ip, zero_mac, false);
+        EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelNeighborTracked(IpAddress(vip_ip)));
 
         ProgramRoute(vip_prefix, BACKUP_NH_IP, true);
         string sai_err;
@@ -1160,7 +1208,35 @@ namespace mux_rollback_test
 
         ProgramRoute(vip_prefix, "", false);
         EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(vip_ip)));
+        EXPECT_FALSE(IsSaiRoutePresent(vip_prefix));
     }
+
+    template <typename Fn>
+    class ScopedSaiFnOverride
+    {
+    public:
+        ScopedSaiFnOverride(Fn &target, Fn &saved_real, Fn replacement, int &fail_counter, int count)
+            : m_target(target), m_orig(target), m_fail_counter(fail_counter)
+        {
+            saved_real = m_orig;
+            m_fail_counter = count;
+            m_target = replacement;
+        }
+
+        ~ScopedSaiFnOverride()
+        {
+            m_target = m_orig;
+            m_fail_counter = 0;
+        }
+
+        ScopedSaiFnOverride(const ScopedSaiFnOverride &) = delete;
+        ScopedSaiFnOverride &operator=(const ScopedSaiFnOverride &) = delete;
+
+    private:
+        Fn &m_target;
+        Fn m_orig;
+        int &m_fail_counter;
+    };
 
     static sai_remove_route_entry_fn g_real_remove_route_entry = nullptr;
     static int g_fail_next_remove_route_count = 0;
@@ -1211,16 +1287,20 @@ namespace mux_rollback_test
         AddVlanNeighbor(vip_ip, MAC4);
         ASSERT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 1u);
 
-        g_real_remove_route_entry = sai_route_api->remove_route_entry;
-        g_fail_next_remove_route_count = 1;
-        sai_route_api->remove_route_entry = FailOnceRemoveRouteEntry;
+        {
+            ScopedSaiFnOverride<sai_remove_route_entry_fn> guard(
+                sai_route_api->remove_route_entry,
+                g_real_remove_route_entry,
+                FailOnceRemoveRouteEntry,
+                g_fail_next_remove_route_count,
+                1);
 
-        std::deque<KeyOpFieldsValuesTuple> batch = {
-            { vip_prefix, SET_COMMAND, { { "nexthop", string(BACKUP_NH_IP) }, { "ifname", string(VLAN_1000) } } },
-            { sibling_prefix, SET_COMMAND, { { "nexthop", string(BACKUP_NH_IP) }, { "ifname", string(VLAN_1000) } } },
-        };
-        ProgramRoutes(batch);
-        sai_route_api->remove_route_entry = g_real_remove_route_entry;
+            std::deque<KeyOpFieldsValuesTuple> batch = {
+                { vip_prefix, SET_COMMAND, { { "nexthop", string(BACKUP_NH_IP) }, { "ifname", string(VLAN_1000) } } },
+                { sibling_prefix, SET_COMMAND, { { "nexthop", string(BACKUP_NH_IP) }, { "ifname", string(VLAN_1000) } } },
+            };
+            ProgramRoutes(batch);
+        }
 
         // First attempt failed remove_route(): vip_prefix deferred without
         // aborting sibling_prefix or triggering SAI_STATUS_NOT_EXECUTED failure.
@@ -1259,6 +1339,7 @@ namespace mux_rollback_test
         const string vip_prefix = "10.100.0.15/32";
         const string standalone_ip = "10.100.0.16";
         const string standalone_prefix = "10.100.0.16/32";
+        const string zero_mac = "00:00:00:00:00:00";
         setSaiFailureStatus(false);
 
         InjectMuxPortFdb(MacAddress(MAC4));
@@ -1271,12 +1352,15 @@ namespace mux_rollback_test
         ASSERT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
         ASSERT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 0u);
 
-        g_real_create_route_entry = sai_route_api->create_route_entry;
-        g_fail_next_create_route_count = 1;
-        sai_route_api->create_route_entry = FailOnceCreateRouteEntry;
-
-        ProgramRoute(vip_prefix, "", false);
-        sai_route_api->create_route_entry = g_real_create_route_entry;
+        {
+            ScopedSaiFnOverride<sai_create_route_entry_fn> guard(
+                sai_route_api->create_route_entry,
+                g_real_create_route_entry,
+                FailOnceCreateRouteEntry,
+                g_fail_next_create_route_count,
+                1);
+            ProgramRoute(vip_prefix, "", false);
+        }
 
         EXPECT_FALSE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
         EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 0u);
@@ -1290,10 +1374,15 @@ namespace mux_rollback_test
 
         // 2. Guard: if RouteOrch re-adds the prefix (or mux switches Active) before timer fires, do not restore.
         ProgramRoute(vip_prefix, BACKUP_NH_IP, true);
-        g_fail_next_create_route_count = 1;
-        sai_route_api->create_route_entry = FailOnceCreateRouteEntry;
-        ProgramRoute(vip_prefix, "", false);
-        sai_route_api->create_route_entry = g_real_create_route_entry;
+        {
+            ScopedSaiFnOverride<sai_create_route_entry_fn> guard(
+                sai_route_api->create_route_entry,
+                g_real_create_route_entry,
+                FailOnceCreateRouteEntry,
+                g_fail_next_create_route_count,
+                1);
+            ProgramRoute(vip_prefix, "", false);
+        }
         ASSERT_EQ(m_MuxOrch->pending_tunnel_route_restores_.count(IpPrefix(vip_prefix)), 1u);
 
         ProgramRoute(vip_prefix, BACKUP_NH_IP, true);
@@ -1301,10 +1390,15 @@ namespace mux_rollback_test
         m_MuxOrch->doTask(*m_MuxOrch->restore_timer_);
         EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 0u);
 
-        g_fail_next_create_route_count = 1;
-        sai_route_api->create_route_entry = FailOnceCreateRouteEntry;
-        ProgramRoute(vip_prefix, "", false);
-        sai_route_api->create_route_entry = g_real_create_route_entry;
+        {
+            ScopedSaiFnOverride<sai_create_route_entry_fn> guard(
+                sai_route_api->create_route_entry,
+                g_real_create_route_entry,
+                FailOnceCreateRouteEntry,
+                g_fail_next_create_route_count,
+                1);
+            ProgramRoute(vip_prefix, "", false);
+        }
         ASSERT_EQ(m_MuxOrch->pending_tunnel_route_restores_.count(IpPrefix(vip_prefix)), 1u);
 
         SetAndAssertMuxState(ACTIVE_STATE);
@@ -1314,18 +1408,19 @@ namespace mux_rollback_test
         SetAndAssertMuxState(STANDBY_STATE);
 
         // 3. Standalone zero-MAC neighbor: fail create_route_entry once during withdrawal, then recover on timer tick.
-        NeighborEntry standalone_entry(IpAddress(standalone_ip), VLAN_1000);
-        NeighborUpdate add_zero{ standalone_entry, MacAddress(), true };
-        NeighborUpdate del_zero{ standalone_entry, MacAddress(), false };
-
         ProgramRoute(standalone_prefix, BACKUP_NH_IP, true);
-        m_MuxOrch->updateNeighbor(add_zero);
+        ProgramVlanNeighbor(standalone_ip, zero_mac, true);
         ASSERT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(standalone_ip)));
 
-        g_fail_next_create_route_count = 1;
-        sai_route_api->create_route_entry = FailOnceCreateRouteEntry;
-        ProgramRoute(standalone_prefix, "", false);
-        sai_route_api->create_route_entry = g_real_create_route_entry;
+        {
+            ScopedSaiFnOverride<sai_create_route_entry_fn> guard(
+                sai_route_api->create_route_entry,
+                g_real_create_route_entry,
+                FailOnceCreateRouteEntry,
+                g_fail_next_create_route_count,
+                1);
+            ProgramRoute(standalone_prefix, "", false);
+        }
 
         EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(standalone_ip)));
         EXPECT_EQ(m_MuxOrch->pending_tunnel_route_restores_.count(IpPrefix(standalone_prefix)), 1u);
@@ -1334,8 +1429,9 @@ namespace mux_rollback_test
         EXPECT_TRUE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(standalone_ip)));
         EXPECT_TRUE(m_MuxOrch->pending_tunnel_route_restores_.empty());
 
-        m_MuxOrch->updateNeighbor(del_zero);
+        ProgramVlanNeighbor(standalone_ip, zero_mac, false);
         EXPECT_FALSE(m_MuxOrch->isStandaloneTunnelRouteInstalled(IpAddress(standalone_ip)));
+        EXPECT_FALSE(IsSaiRoutePresent(standalone_prefix));
     }
 
     // In non-WarmStart runtime, if another orchestrator (e.g. IntfsOrch IP2ME or

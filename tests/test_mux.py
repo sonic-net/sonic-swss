@@ -2168,9 +2168,10 @@ class TestMuxTunnel(TestMuxTunnelBase):
             dvs_route.check_asicdb_route_entries([vip_prefix])
             assert self.check_route_nexthop(dvs_route, asicdb, vip_prefix, self.SERV1_IPV4)
 
-            # 2. Learn ARP for the same VIP IP on standby Ethernet4; RouteOrch route must remain intact.
+            # 2. Learn ARP for the same VIP IP on standby Ethernet4; wait for MuxOrch
+            #    to record the standby kernel tunnel route while keeping RouteOrch's ASIC route intact.
             self.add_neighbor(dvs, vip_ip, vip_mac)
-            time.sleep(1)
+            self.check_tunnel_route_in_app_db(dvs, [vip_prefix], expected=True)
             assert self.check_route_nexthop(dvs_route, asicdb, vip_prefix, self.SERV1_IPV4)
 
             # 3. Transition Ethernet4 Standby -> Active: MuxOrch must NOT delete RouteOrch's /32 SAI route.
@@ -2200,6 +2201,12 @@ class TestMuxTunnel(TestMuxTunnelBase):
             # 6. Transition Ethernet4 Standby -> Active: MuxOrch removes its restored tunnel route.
             self.set_mux_state(appdb, "Ethernet4", "active")
             dvs_route.check_asicdb_deleted_route_entries([vip_prefix])
+
+            marker_found, _ = wait_for_result(
+                lambda: (dvs.runcmd(['sh', '-c', f"grep -q '{marker}' /var/log/syslog"])[0] == 0, None),
+                PollingConfig(polling_interval=0.05, timeout=5.0, strict=False)
+            )
+            assert marker_found, f"Syslog marker {marker} not found in /var/log/syslog"
 
             _, err_cnt = dvs.runcmd([
                 'sh', '-c',
