@@ -4554,6 +4554,43 @@ namespace portsorch_test
         ASSERT_TRUE(gPortsOrch->m_isWarmRestoreStage);
     }
 
+    // Fast reboot enables warm-start replay too, but still needs default
+    // cleanup. Once fast reboot is finalized, warm boot must skip cleanup.
+    TEST_F(PortsOrchTest, PortsOrchCtorCleansDefaultsOnFastBootThenSkipsOnWarmBoot)
+    {
+        delete gPortsOrch;
+        gPortsOrch = nullptr;
+
+        DefaultVlanCleanupRecorder recorder;
+        WarmStartFlagGuard warmStart(true);
+        m_state_db->hset("FAST_RESTART_ENABLE_TABLE|system", "enable", "true");
+
+        ASSERT_NO_THROW(createPortsOrch());
+
+        ASSERT_EQ(recorder.vlanMemberListQueries, 1);
+        ASSERT_EQ(recorder.vlanMembersReported, defaultVlanCleanupEntryCount);
+        ASSERT_EQ(recorder.vlanMembersRemoved, recorder.vlanMembersReported);
+        ASSERT_EQ(recorder.bridgePortListQueries, 1);
+        ASSERT_EQ(recorder.bridgePortsReported, defaultVlanCleanupEntryCount);
+        ASSERT_EQ(recorder.bridgePortsRemoved, recorder.bridgePortsReported);
+        ASSERT_TRUE(gPortsOrch->m_isWarmRestoreStage);
+
+        delete gPortsOrch;
+        gPortsOrch = nullptr;
+        m_state_db->hset("FAST_RESTART_ENABLE_TABLE|system", "enable", "false");
+
+        ASSERT_NO_THROW(createPortsOrch());
+
+        // Warm recovery must not query or remove any more default objects.
+        ASSERT_EQ(recorder.vlanMemberListQueries, 1);
+        ASSERT_EQ(recorder.vlanMembersReported, defaultVlanCleanupEntryCount);
+        ASSERT_EQ(recorder.vlanMembersRemoved, recorder.vlanMembersReported);
+        ASSERT_EQ(recorder.bridgePortListQueries, 1);
+        ASSERT_EQ(recorder.bridgePortsReported, defaultVlanCleanupEntryCount);
+        ASSERT_EQ(recorder.bridgePortsRemoved, recorder.bridgePortsReported);
+        ASSERT_TRUE(gPortsOrch->m_isWarmRestoreStage);
+    }
+
     // Cold boot still removes the ports from the default VLAN and 1Q bridge.
     TEST_F(PortsOrchTest, PortsOrchCtorPerformsDefaultVlanCleanupOnColdBoot)
     {

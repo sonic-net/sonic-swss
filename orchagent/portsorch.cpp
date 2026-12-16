@@ -44,6 +44,7 @@
 #include "stringutility.h"
 #include "subscriberstatetable.h"
 #include "warm_restart.h"
+#include "restart_waiter.h"
 
 #include "saitam.h"
 
@@ -1086,7 +1087,9 @@ PortsOrch::PortsOrch(DBConnector *db, DBConnector *stateDb, vector<table_name_wi
         // Get System ports
         getSystemPorts();
 
-        if (!m_isWarmRestoreStage)
+        // Fast reboot also enables warm-start replay, but its default VLAN
+        // members and bridge ports still need to be removed.
+        if (!m_isWarmRestoreStage || RestartWaiter::isFastBootInProgress(*stateDb))
         {
             removeDefaultVlanMembers();
             removeDefaultBridgePorts();
