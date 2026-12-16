@@ -1371,7 +1371,7 @@ bool AclRule::processPendingIpFields()
         sai_acl_field_data_t matchData{};
         matchData.enable = true;
 
-        bool isV6 = (field == MATCH_SRC_IPV6 || field == MATCH_DST_IPV6);
+        bool isV6 = (field == MATCH_SRC_IPV6 || field == MATCH_DST_IPV6 || field == MATCH_INNER_SRC_IPV6);
 
         try
         {
