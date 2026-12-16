@@ -35,6 +35,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 routeorch_ut.cpp \
                 nhgorch_replace_ut.cpp \
                 qosorch_ut.cpp \
+                bufferhelper_ut.cpp \
                 bufferorch_ut.cpp \
                 buffermgrdyn_ut.cpp \
                 fdborch/flush_syncd_notif_ut.cpp \
