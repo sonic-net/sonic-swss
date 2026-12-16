@@ -249,7 +249,7 @@ std::map<std::string, gearbox_interface_t> GearboxUtils::loadInterfaceMap(Table 
                 else if (val.first == "alias")
                 {
                     interface.alias = val.second;
-                    SWSS_LOG_DEBUG("BOX alias = %d", interface.index);
+                    SWSS_LOG_DEBUG("BOX alias = %s", interface.alias.c_str());
                 }
                 else if (val.first == "index")
                 {

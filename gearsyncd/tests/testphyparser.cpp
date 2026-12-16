@@ -174,7 +174,9 @@ int unitTestMain()
     }
     if (ret == 0) 
     {
-        CU_basic_run_tests();
+        const auto error = CU_basic_run_tests();
+        ret = (error == CUE_SUCCESS && CU_get_number_of_failures() == 0) ? 0 : 1;
+        CU_cleanup_registry();
     }
     return ret;
 }
@@ -194,7 +196,6 @@ int main(int argc, char **argv)
 {
     swss::Logger::linkToDbNative("testphyparser");
 
-    unitTestMain();
-    return 1;
+    return unitTestMain();
 }
 
