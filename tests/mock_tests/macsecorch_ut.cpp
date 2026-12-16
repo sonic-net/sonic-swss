@@ -1,6 +1,7 @@
 #include "ut_helper.h"
 #include "mock_orchagent_main.h"
 
+#include <redisutility.h>
 #include <vector>
 #include <string>
 #include <cstring>
@@ -424,6 +425,171 @@ namespace macsecorch_test
     // A SAK as the macsec_sonic driver writes it: upper-case hex.
     static const std::string kNewSakHex =
         "C7AF571AC1A17C79DCD8C2F6E5DB1C18";
+
+    class MacsecOrchIngressInitTest : public MacsecOrchStaleSakTest
+    {
+    protected:
+        static constexpr sai_object_id_t kOldAn1Oid = 0x5c00000000005a5bULL;
+
+        void seedOccupiedIngressSlot()
+        {
+            seedSurvivingSa(SAI_MACSEC_DIRECTION_INGRESS, parseSciHex(kIngressSciHex));
+            auto &port = orch->m_macsec_ports.at(kPortName);
+            port->m_enable = true;
+            port->m_cipher_suite = SAI_MACSEC_CIPHER_SUITE_GCM_AES_XPN_128;
+            port->m_ingress_scs.at(parseSciHex(kIngressSciHex)).m_sa_ids[1] = kOldAn1Oid;
+            orch->m_state_macsec_ingress_sa.set(stateKey(0), {{"state", "ok"}});
+            orch->m_state_macsec_ingress_sa.set(stateKey(1), {{"state", "ok"}});
+        }
+
+        std::string stateKey(macsec_an_t an) const
+        {
+            return std::string(kPortName) + "|" + kIngressSciHex + "|" + std::to_string(an);
+        }
+
+        std::string appKey() const
+        {
+            return std::string(kPortName) + ":" + kIngressSciHex + ":1";
+        }
+
+        Consumer *ingressConsumer()
+        {
+            return dynamic_cast<Consumer *>(orch->getExecutor(APP_MACSEC_INGRESS_SA_TABLE_NAME));
+        }
+
+        void expectAn0Unchanged()
+        {
+            const auto &sc = orch->m_macsec_ports.at(kPortName)->m_ingress_scs.at(parseSciHex(kIngressSciHex));
+            ASSERT_EQ(sc.m_sa_ids.count(0), 1u);
+            EXPECT_EQ(sc.m_sa_ids.at(0), kStaleSaOid);
+            std::vector<FieldValueTuple> values;
+            ASSERT_TRUE(orch->m_state_macsec_ingress_sa.get(stateKey(0), values));
+            EXPECT_EQ(fvsGetValue(values, "state", true).get_value_or(""), "ok");
+            EXPECT_FALSE(macsec_flow_was_disabled());
+        }
+    };
+
+    constexpr sai_object_id_t MacsecOrchIngressInitTest::kOldAn1Oid;
+
+    TEST_F(MacsecOrchIngressInitTest, split_initialization_survives_removal_and_merges_activation)
+    {
+        seedOccupiedIngressSlot();
+        auto *consumer = ingressConsumer();
+        ASSERT_NE(consumer, nullptr);
+        const auto init = buildSaFvs(kNewSakHex, true, false, false);
+        consumer->addToSync(KeyOpFieldsValuesTuple(appKey(), SET_COMMAND, init));
+
+        orch->doTask(*consumer);
+
+        ASSERT_EQ(g_removed_sas.size(), 1u);
+        EXPECT_EQ(g_removed_sas[0], kOldAn1Oid);
+        EXPECT_TRUE(g_created_sas.empty());
+        expectAn0Unchanged();
+        const auto &sc = orch->m_macsec_ports.at(kPortName)->m_ingress_scs.at(parseSciHex(kIngressSciHex));
+        EXPECT_EQ(sc.m_sa_ids.count(1), 0u);
+        std::vector<FieldValueTuple> values;
+        EXPECT_FALSE(orch->m_state_macsec_ingress_sa.get(stateKey(1), values));
+        EXPECT_EQ(consumer->m_toSync.size(), 1u);
+        if (!consumer->m_toSync.empty())
+        {
+            EXPECT_EQ(kfvFieldsValues(consumer->m_toSync.begin()->second), init);
+        }
+
+        for (int retry = 0; retry < 3; ++retry)
+        {
+            orch->doTask(*consumer);
+            EXPECT_EQ(consumer->m_toSync.size(), 1u);
+        }
+        EXPECT_EQ(g_removed_sas.size(), 1u);
+        EXPECT_TRUE(g_created_sas.empty());
+        expectAn0Unchanged();
+
+        consumer->addToSync(KeyOpFieldsValuesTuple(appKey(), SET_COMMAND, {{"active", "true"}}));
+        ASSERT_EQ(consumer->m_toSync.size(), 1u);
+        const auto &merged = kfvFieldsValues(consumer->m_toSync.begin()->second);
+        EXPECT_EQ(fvsGetValue(merged, "active", true).get_value_or(""), "true");
+        for (const auto &field : init)
+        {
+            if (fvField(field) != "active")
+            {
+                EXPECT_EQ(fvsGetValue(merged, fvField(field), true).get_value_or(""), fvValue(field));
+            }
+        }
+
+        orch->doTask(*consumer);
+
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        ASSERT_EQ(g_created_sas.size(), 1u);
+        EXPECT_EQ(g_removed_sas.size(), 1u);
+        ASSERT_EQ(sc.m_sa_ids.count(1), 1u);
+        EXPECT_EQ(sc.m_sa_ids.at(1), g_created_sas[0].oid);
+        EXPECT_NE(sc.m_sa_ids.at(1), kOldAn1Oid);
+        const auto *an = find_sc_attr(g_created_sas[0].attrs, SAI_MACSEC_SA_ATTR_AN);
+        ASSERT_NE(an, nullptr);
+        EXPECT_EQ(an->value.u8, 1u);
+        const auto *sak = find_sc_attr(g_created_sas[0].attrs, SAI_MACSEC_SA_ATTR_SAK);
+        ASSERT_NE(sak, nullptr);
+        for (size_t byte = 0; byte < 16; ++byte)
+        {
+            const auto hex = kNewSakHex.substr(byte * 2, 2);
+            EXPECT_EQ(sak->value.macsecsak[byte + 16], std::strtoul(hex.c_str(), nullptr, 16));
+        }
+        ASSERT_TRUE(orch->m_state_macsec_ingress_sa.get(stateKey(1), values));
+        EXPECT_EQ(fvsGetValue(values, "state", true).get_value_or(""), "ok");
+        expectAn0Unchanged();
+    }
+
+    TEST_F(MacsecOrchIngressInitTest, disable_only_and_explicit_delete_are_consumed)
+    {
+        auto *consumer = ingressConsumer();
+        ASSERT_NE(consumer, nullptr);
+        for (const std::string op : {SET_COMMAND, DEL_COMMAND})
+        {
+            seedOccupiedIngressSlot();
+            const MACsecOrch::TaskArgs attrs = op == SET_COMMAND ?
+                MACsecOrch::TaskArgs{{"active", "false"}} : MACsecOrch::TaskArgs{};
+            consumer->addToSync(KeyOpFieldsValuesTuple(appKey(), op, attrs));
+            orch->doTask(*consumer);
+            EXPECT_TRUE(consumer->m_toSync.empty());
+            EXPECT_TRUE(g_created_sas.empty());
+            expectAn0Unchanged();
+        }
+        ASSERT_EQ(g_removed_sas.size(), 2u);
+        EXPECT_EQ(g_removed_sas[0], kOldAn1Oid);
+        EXPECT_EQ(g_removed_sas[1], kOldAn1Oid);
+    }
+
+    TEST_F(MacsecOrchIngressInitTest, delete_cancels_initialization_waiting_for_activation)
+    {
+        seedOccupiedIngressSlot();
+        auto *consumer = ingressConsumer();
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync(KeyOpFieldsValuesTuple(
+            appKey(), SET_COMMAND, buildSaFvs(kNewSakHex, true, false, false)));
+        orch->doTask(*consumer);
+        ASSERT_EQ(consumer->m_toSync.size(), 1u);
+
+        consumer->addToSync(KeyOpFieldsValuesTuple(appKey(), DEL_COMMAND, {}));
+        orch->doTask(*consumer);
+
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        EXPECT_EQ(g_removed_sas.size(), 1u);
+        EXPECT_TRUE(g_created_sas.empty());
+        expectAn0Unchanged();
+    }
+
+    TEST_F(MacsecOrchIngressInitTest, failed_removal_does_not_report_initialization_retry)
+    {
+        seedOccupiedIngressSlot();
+        g_remove_should_fail = true;
+
+        EXPECT_EQ(orch->taskUpdateIngressSA(
+            appKey(), buildSaFvs(kNewSakHex, true, false, false)), task_failed);
+
+        EXPECT_TRUE(g_removed_sas.empty());
+        EXPECT_TRUE(g_created_sas.empty());
+        expectAn0Unchanged();
+    }
 
     // ------------------------------------------------------------------
     // Test 1: SET on an existing ingress SA without key material
