@@ -308,14 +308,6 @@ task_process_status PfcWdHwOrch::createEntry(const string& key, const vector<Fie
         return task_process_status::task_invalid_entry;
     }
 
-    uint32_t detectionTime = 0;
-    uint32_t restorationTime = 0;
-    // The timers as configured, to compare with what CONFIG_DB holds now
-    string detectionTimeValue;
-    string restorationTimeValue;
-    // Default action is drop
-    PfcWdAction action = PfcWdAction::PFC_WD_ACTION_DROP;
-    string pfcStatHistory = "disable";
     Port port;
 
     if (!gPortsOrch->getPort(key, port))
@@ -330,113 +322,72 @@ task_process_status PfcWdHwOrch::createEntry(const string& key, const vector<Fie
         return task_process_status::task_invalid_entry;
     }
 
-    // Parse configuration fields
-    for (auto i : data)
+    // A SET behind its own deferred DEL waits for it, or the DEL would undo it
+    auto *consumer = dynamic_cast<Consumer *>(getExecutor(CFG_PFC_WD_TABLE_NAME));
+    if (consumer != nullptr)
     {
-        const auto &field = fvField(i);
-        const auto &value = fvValue(i);
-
-        try
+        auto range = consumer->m_toSync.equal_range(key);
+        if (std::any_of(range.first, range.second,
+                        [](const auto& t) { return kfvOp(t.second) == DEL_COMMAND; }))
         {
-            if (field == PFC_WD_DETECTION_TIME)
+            if (m_pfcwd_ports.count(port.m_alias))
             {
-                detectionTime = to_uint<uint32_t>(value);
-                detectionTimeValue = value;
+                logWaitPending(port, "PFC watchdog on port " + port.m_alias +
+                               " keeps its previous entry until its queued delete can run");
             }
-            else if (field == PFC_WD_RESTORATION_TIME)
-            {
-                restorationTime = to_uint<uint32_t>(value);
-                restorationTimeValue = value;
-            }
-            else if (field == PFC_WD_ACTION)
-            {
-                action = deserializeAction(value);
-                if (action == PfcWdAction::PFC_WD_ACTION_UNKNOWN)
-                {
-                    SWSS_LOG_ERROR("Invalid PFC Watchdog action %s", value.c_str());
-                    return task_process_status::task_invalid_entry;
-                }
-            }
-            else if (field == PFC_STAT_HISTORY)
-            {
-                pfcStatHistory = value;
-            }
-            else
-            {
-                SWSS_LOG_ERROR("Unknown PFC Watchdog configuration field %s", field.c_str());
-                return task_process_status::task_invalid_entry;
-            }
-        }
-        catch (const invalid_argument& e)
-        {
-            SWSS_LOG_ERROR("Failed to parse PFC Watchdog %s attribute %s invalid argument error",
-                          key.c_str(), field.c_str());
-            return task_process_status::task_invalid_entry;
-        }
-        catch (const out_of_range& e)
-        {
-            SWSS_LOG_ERROR("Failed to parse PFC Watchdog %s attribute %s out of range error",
-                          key.c_str(), field.c_str());
-            return task_process_status::task_invalid_entry;
-        }
-        catch (...)
-        {
-            SWSS_LOG_ERROR("Failed to parse PFC Watchdog %s attribute %s. Unknown error has been occurred",
-                          key.c_str(), field.c_str());
-            return task_process_status::task_invalid_entry;
+            return task_process_status::task_need_retry;
         }
     }
 
-    // Validation
-    if (detectionTime == 0)
+    // A change writes the SET soon after the DEL; one long after it starts afresh
+    auto deleted = m_stoppedByDeleteAt.find(port.m_alias);
+    if (deleted != m_stoppedByDeleteAt.end())
     {
-        SWSS_LOG_ERROR("%s missing", PFC_WD_DETECTION_TIME);
-        return task_process_status::task_invalid_entry;
-    }
-
-    // Hardware detection and recovery are one SAI attribute, so a queue cannot
-    // be watched without also being recovered. Only drop and forward are
-    // supported here.
-    if (action == PfcWdAction::PFC_WD_ACTION_ALERT)
-    {
-        SWSS_LOG_ERROR("%s is not supported in hardware PFC watchdog mode on %s, use drop or forward",
-                       serializeAction(action).c_str(), key.c_str());
-        return task_process_status::task_invalid_entry;
-    }
-
-    // Checked after parsing so a missing detection time is caught; restoration time is optional
-    if (m_timerRangesValid)
-    {
-        if (detectionTime < m_detectionTimeMin || detectionTime > m_detectionTimeMax)
+        if (std::chrono::steady_clock::now() - deleted->second > m_changeAfterDelete)
         {
-            if (timerSuperseded(key, PFC_WD_DETECTION_TIME, detectionTimeValue))
+            m_stoppedForChange.erase(port.m_alias);
+        }
+        m_stoppedByDeleteAt.erase(deleted);
+    }
+
+    HwWdEntry entry;
+    string error;
+    string badField;
+    string badValue;
+    switch (parseEntry(key, data, entry, error, badField, badValue))
+    {
+        case EntryCheck::Valid:
+            break;
+        case EntryCheck::TimerOutOfRange:
+            if (timerSuperseded(key, badField, badValue))
             {
+                m_waitingPorts.erase(port.m_alias);
+                unpark(port.m_alias);
                 return task_process_status::task_ignore;
             }
-
-            SWSS_LOG_ERROR("Detection time %u ms is outside the supported range [%u-%u] ms on port %s",
-                           detectionTime, m_detectionTimeMin, m_detectionTimeMax, key.c_str());
-            return task_process_status::task_invalid_entry;
-        }
-
-        if (restorationTime != 0 &&
-            (restorationTime < m_restorationTimeMin || restorationTime > m_restorationTimeMax))
-        {
-            if (timerSuperseded(key, PFC_WD_RESTORATION_TIME, restorationTimeValue))
+            /* fall through */
+        case EntryCheck::Invalid:
+            SWSS_LOG_ERROR("%s", error.c_str());
+            m_waitingPorts.erase(port.m_alias);
+            unpark(port.m_alias);
+            // A refused entry leaves a port stopped for a change on its previous entry, unless no port
+            // runs: the old action is then gone, and restoring it from one refused row could spread to all
+            rearmStopped(port);
+            m_stoppedForChange.erase(port.m_alias);
+            m_rearmedAt.erase(port.m_alias);
+            if (m_pfcwd_ports.count(port.m_alias))
             {
-                return task_process_status::task_ignore;
+                // Nothing waits for the port any more
+                m_pfcWdHwStateTable->hset(port.m_alias, "status", "configured");
             }
-
-            SWSS_LOG_ERROR("Restoration time %u ms is outside the supported range [%u-%u] ms on port %s",
-                           restorationTime, m_restorationTimeMin, m_restorationTimeMax, key.c_str());
             return task_process_status::task_invalid_entry;
-        }
     }
-    if (pfcStatHistory != "enable" && pfcStatHistory != "disable")
-    {
-        SWSS_LOG_ERROR("%s is invalid value for %s", pfcStatHistory.c_str(), PFC_STAT_HISTORY);
-        return task_process_status::task_invalid_entry;
-    }
+
+    const uint32_t detectionTime = entry.detectionTime;
+    const uint32_t restorationTime = entry.restorationTime;
+    const PfcWdAction action = entry.action;
+    const string& pfcStatHistory = entry.pfcStatHistory;
+
     if (pfcStatHistory == "enable")
     {
         // The field is only consumed by the software detection plugin, which reads it from
@@ -448,37 +399,62 @@ task_process_status PfcWdHwOrch::createEntry(const string& key, const vector<Fie
     }
 
     // All ports must use the same switch-level PFC DLR packet action.
-    // Action can only change when no ports are configured, or when
-    // reconfiguring the single existing port.
-    PfcWdAction currentAction = this->getPfcDlrPacketAction();
-
-    bool isSinglePortReconfiguration = (m_pfcwd_ports.size() == 1 &&
-                                        m_pfcwd_ports.find(port.m_alias) != m_pfcwd_ports.end());
-
-    if (currentAction != PfcWdAction::PFC_WD_ACTION_UNKNOWN &&
-        currentAction != action &&
-        !isSinglePortReconfiguration)
+    switch (actionFit(port, action))
     {
-        // A stop followed by a start with a new action: once the queued DELs
-        // remove every other port, the action resets and this entry applies.
-        bool othersBeingRemoved = std::all_of(m_pfcwd_ports.begin(), m_pfcwd_ports.end(),
-            [&](const string& alias) { return alias == port.m_alias || isDeletePending(alias); });
-        if (othersBeingRemoved)
+        case ActionFit::Applies:
+            break;
+        case ActionFit::Changing:
         {
-            SWSS_LOG_NOTICE("PFC watchdog on port %s with action %s waits for the ports using action %s to be removed",
-                            port.m_alias.c_str(),
-                            serializeAction(action).c_str(),
-                            serializeAction(currentAction).c_str());
+            // A port that cannot stop yet would leave the ports stopped before it
+            // with no watchdog, so they keep theirs until it can
+            bool othersCanStop = !otherPortCannotStop(port.m_alias);
+            // A re-armed port stops again only after a hold-off, so a storm that
+            // comes and goes does not stop and start every port on each pass
+            auto rearmed = m_rearmedAt.find(port.m_alias);
+            bool holding = rearmed != m_rearmedAt.end() &&
+                           std::chrono::steady_clock::now() - rearmed->second < m_rearmHoldOff;
+            bool rearmedNow = false;
+            if (othersCanStop && !holding && m_pfcwd_ports.count(port.m_alias))
+            {
+                if (portStormed(port.m_alias))
+                {
+                    logWaitPending(port, "PFC watchdog on port " + port.m_alias +
+                                   " changes its action once its storm ends");
+                    return task_process_status::task_need_retry;
+                }
+                rememberStopForChange(port.m_alias);
+                if (!stopWdOnPort(port))
+                {
+                    m_stoppedForChange.erase(port.m_alias);
+                    m_stopFailed.insert(port.m_alias);
+                    logWaitPending(port, stopFailedWait(port));
+                    return task_process_status::task_need_retry;
+                }
+            }
+            else if (!othersCanStop && rearmStopped(port))
+            {
+                // It runs its previous entry, not the one CONFIG_DB asks for, until the others can stop
+                m_rearmedAt[port.m_alias] = std::chrono::steady_clock::now();
+                rearmedNow = true;
+            }
+
+            // A re-arm has just rewritten the row as configured
+            logWaitPending(port, "PFC watchdog on port " + port.m_alias + " with action " +
+                           serializeAction(action) + " waits for the ports using action " +
+                           serializeAction(this->getPfcDlrPacketAction()) + " to change", rearmedNow);
             return task_process_status::task_need_retry;
         }
+        case ActionFit::Conflict:
+        {
+            // Kept out of m_toSync, so the wait holds up no warm restart
+            m_actionParked[port.m_alias] = action;
 
-        SWSS_LOG_ERROR("PFC DLR packet action mismatch on port %s: current=%s, requested=%s. "
-                      "All ports must use the same action. "
-                      "Action can only be changed when no ports are configured or when reconfiguring the only configured port.",
-                      port.m_alias.c_str(),
-                      serializeAction(currentAction).c_str(),
-                      serializeAction(action).c_str());
-        return task_process_status::task_invalid_entry;
+            // A port stopped for a change that cannot complete yet runs its previous entry again
+            rearmStopped(port);
+            logParked(port, action);
+            writeParkedStatus(port);
+            return task_process_status::task_ignore;
+        }
     }
 
     // Check if port is already configured and has any queue in stormed state
@@ -486,8 +462,8 @@ task_process_status PfcWdHwOrch::createEntry(const string& key, const vector<Fie
     {
         if (isPortInStormedState(port))
         {
-            SWSS_LOG_INFO("Port %s is stormed, deferring the configuration change",
-                          port.m_alias.c_str());
+            logWaitPending(port, "PFC watchdog on port " + port.m_alias +
+                           " applies its new entry once its storm ends");
             return task_process_status::task_need_retry;
         }
     }
@@ -513,6 +489,8 @@ task_process_status PfcWdHwOrch::createEntry(const string& key, const vector<Fie
                       port.m_alias.c_str());
         if (!stopWdOnPort(port))
         {
+            m_stopFailed.insert(port.m_alias);
+            logWaitPending(port, stopFailedWait(port));
             return task_process_status::task_need_retry;
         }
     }
@@ -523,6 +501,12 @@ task_process_status PfcWdHwOrch::createEntry(const string& key, const vector<Fie
     }
 
     clearPfcWdPending(port);
+    m_runningEntry[port.m_alias] = data;
+    m_stopFailed.erase(port.m_alias);
+    m_stoppedForChange.erase(port.m_alias);
+    m_rearmedAt.erase(port.m_alias);
+    m_waitingPorts.erase(port.m_alias);
+    unpark(port.m_alias);
     SWSS_LOG_NOTICE("Started PFC Watchdog on port %s", port.m_alias.c_str());
     // Port is tracked in m_pfcwd_ports by configureHwWatchdog
     return task_process_status::task_success;
@@ -540,10 +524,17 @@ task_process_status PfcWdHwOrch::deleteEntry(const string& key)
         return task_process_status::task_success;
     }
 
+    // A removed row asks for no action
+    unpark(key);
+    m_stoppedForChange.erase(key);
+    m_stoppedByDeleteAt.erase(key);
+    m_rearmedAt.erase(key);
+
     Port port;
     if (!gPortsOrch->getPort(key, port))
     {
         SWSS_LOG_ERROR("Invalid port interface %s", key.c_str());
+        m_waitingPorts.erase(key);
         return task_process_status::task_invalid_entry;
     }
 
@@ -560,14 +551,34 @@ task_process_status PfcWdHwOrch::deleteEntry(const string& key)
         }
     }
 
+    // A change may rewrite a row as a DEL and a SET (the CLI, a direct CONFIG_DB write), read together
+    // or apart: the port can run its entry again if that SET's change cannot complete
+    bool running = m_pfcwd_ports.count(key) != 0;
+    if (running)
+    {
+        rememberStopForChange(key);
+        m_stoppedByDeleteAt[key] = std::chrono::steady_clock::now();
+    }
+
     // Delegate to base implementation to stop watchdog on the port and
     // update common bookkeeping. A failed teardown is retried rather than
     // dropped, so a queue is never left armed without a pending delete.
     task_process_status status = PfcWdBaseOrch::deleteEntry(key);
+    if (status != task_process_status::task_success)
+    {
+        m_stoppedForChange.erase(key);
+        m_stoppedByDeleteAt.erase(key);
+        if (running && m_pfcwd_ports.count(key))
+        {
+            m_stopFailed.insert(key);
+        }
+    }
     if (status == task_process_status::task_failed)
     {
         return task_process_status::task_need_retry;
     }
+    // Kept while the DEL waits, so a SET behind it logs and writes its wait once
+    m_waitingPorts.erase(key);
 
     // A port deferred for a missing lossless TC is only removed from the pending
     // set when it starts, so a port deleted while still deferred would stay there
@@ -734,6 +745,12 @@ bool PfcWdHwOrch::configureHwWatchdog(const Port& port, uint32_t detectionTime,
 
     // Track this port
     m_pfcwd_ports.insert(port.m_alias);
+    // A port starting with the action in force can make a change wait again,
+    // unless it is itself changing (a port running its previous entry again)
+    if (m_changingTo != PfcWdAction::PFC_WD_ACTION_UNKNOWN && !changeQueuedTo(port.m_alias, m_changingTo))
+    {
+        m_changingTo = PfcWdAction::PFC_WD_ACTION_UNKNOWN;
+    }
 
     SWSS_LOG_NOTICE("Successfully configured hardware PFC watchdog on port %s with %zu lossless TCs",
                    port.m_alias.c_str(), losslessTc.size());
@@ -1064,6 +1081,8 @@ bool PfcWdHwOrch::disableHwWatchdog(const Port& port, bool bestEffort)
 
     // Remove port from tracking set
     m_pfcwd_ports.erase(port.m_alias);
+    m_runningEntry.erase(port.m_alias);
+    m_stopFailed.erase(port.m_alias);
 
     // Remove entry from STATE_DB
     m_pfcWdHwStateTable->del(port.m_alias);
@@ -1187,6 +1206,19 @@ void PfcWdHwOrch::doTask(SelectableTimer &timer)
 {
     SWSS_LOG_ENTER();
 
+    // A parked entry is logged at WARN once it has waited m_waitWarnAfter; a port
+    // with a task queued is logged by that task instead
+    auto *consumer = dynamic_cast<Consumer *>(getExecutor(CFG_PFC_WD_TABLE_NAME));
+    for (const auto& parked : m_actionParked)
+    {
+        Port port;
+        if ((consumer == nullptr || consumer->m_toSync.count(parked.first) == 0) &&
+            gPortsOrch->getPort(parked.first, port))
+        {
+            logParked(port, parked.second);
+        }
+    }
+
     for (auto queueId : m_stormedQueues)
     {
         updateQueueCounters(sai_serialize_object_id(queueId), queueId, true);
@@ -1269,3 +1301,415 @@ bool PfcWdHwOrch::isPortInStormedState(const Port& port)
     return false;
 }
 
+
+PfcWdHwOrch::EntryCheck PfcWdHwOrch::parseEntry(const string& key, const vector<FieldValueTuple>& data,
+                                              HwWdEntry& entry, string& error,
+                                              string& badField, string& badValue) const
+{
+    // A timer outside the hardware range is told apart from other errors, as the
+    // value may be one CONFIG_DB has already replaced.
+    auto outOfRange = [&](const string& field, const string& value, const string& reason) {
+        badField = field;
+        badValue = value;
+        error = reason;
+        return EntryCheck::TimerOutOfRange;
+    };
+    auto invalid = [&](const string& reason) {
+        error = reason;
+        return EntryCheck::Invalid;
+    };
+
+    // The timers as configured, to compare with what CONFIG_DB holds now
+    string detectionTimeValue;
+    string restorationTimeValue;
+
+    for (const auto& i : data)
+    {
+        const auto &field = fvField(i);
+        const auto &value = fvValue(i);
+
+        try
+        {
+            if (field == PFC_WD_DETECTION_TIME)
+            {
+                entry.detectionTime = to_uint<uint32_t>(value);
+                detectionTimeValue = value;
+            }
+            else if (field == PFC_WD_RESTORATION_TIME)
+            {
+                entry.restorationTime = to_uint<uint32_t>(value);
+                restorationTimeValue = value;
+            }
+            else if (field == PFC_WD_ACTION)
+            {
+                entry.action = deserializeAction(value);
+                if (entry.action == PfcWdAction::PFC_WD_ACTION_UNKNOWN)
+                {
+                    return invalid("Invalid PFC Watchdog action " + value);
+                }
+            }
+            else if (field == PFC_STAT_HISTORY)
+            {
+                entry.pfcStatHistory = value;
+            }
+            else
+            {
+                return invalid("Unknown PFC Watchdog configuration field " + field);
+            }
+        }
+        catch (const invalid_argument& e)
+        {
+            return invalid("Failed to parse PFC Watchdog " + key + " attribute " + field +
+                           " invalid argument error");
+        }
+        catch (const out_of_range& e)
+        {
+            return invalid("Failed to parse PFC Watchdog " + key + " attribute " + field +
+                           " out of range error");
+        }
+        catch (...)
+        {
+            return invalid("Failed to parse PFC Watchdog " + key + " attribute " + field +
+                           ". Unknown error has been occurred");
+        }
+    }
+
+    if (entry.detectionTime == 0)
+    {
+        return invalid(string(PFC_WD_DETECTION_TIME) + " missing");
+    }
+
+    // Hardware detection and recovery are one SAI attribute, so a queue cannot
+    // be watched without also being recovered. Only drop and forward are
+    // supported here.
+    if (entry.action == PfcWdAction::PFC_WD_ACTION_ALERT)
+    {
+        return invalid(serializeAction(entry.action) + " is not supported in hardware PFC watchdog mode on " +
+                       key + ", use drop or forward");
+    }
+
+    // Checked after parsing so a missing detection time is caught; restoration time is optional
+    if (m_timerRangesValid)
+    {
+        if (entry.detectionTime < m_detectionTimeMin || entry.detectionTime > m_detectionTimeMax)
+        {
+            return outOfRange(PFC_WD_DETECTION_TIME, detectionTimeValue,
+                              "Detection time " + to_string(entry.detectionTime) +
+                              " ms is outside the supported range [" + to_string(m_detectionTimeMin) + "-" +
+                              to_string(m_detectionTimeMax) + "] ms on port " + key);
+        }
+
+        if (entry.restorationTime != 0 &&
+            (entry.restorationTime < m_restorationTimeMin || entry.restorationTime > m_restorationTimeMax))
+        {
+            return outOfRange(PFC_WD_RESTORATION_TIME, restorationTimeValue,
+                              "Restoration time " + to_string(entry.restorationTime) +
+                              " ms is outside the supported range [" + to_string(m_restorationTimeMin) + "-" +
+                              to_string(m_restorationTimeMax) + "] ms on port " + key);
+        }
+    }
+
+    if (entry.pfcStatHistory != "enable" && entry.pfcStatHistory != "disable")
+    {
+        return invalid(entry.pfcStatHistory + " is invalid value for " + PFC_STAT_HISTORY);
+    }
+
+    return EntryCheck::Valid;
+}
+
+PfcWdHwOrch::ActionFit PfcWdHwOrch::actionFit(const Port& port, PfcWdAction action)
+{
+    // The action can change when no port is configured, or only this one is. After a restart
+    // the first row in key order sets it, and rows asking for another are parked unwatched.
+    PfcWdAction currentAction = this->getPfcDlrPacketAction();
+    bool isSinglePortReconfiguration = (m_pfcwd_ports.size() == 1 &&
+                                        m_pfcwd_ports.find(port.m_alias) != m_pfcwd_ports.end());
+    if (currentAction == PfcWdAction::PFC_WD_ACTION_UNKNOWN || currentAction == action ||
+        isSinglePortReconfiguration)
+    {
+        return ActionFit::Applies;
+    }
+
+    // Otherwise every other running port must be removed or set to this action; each
+    // stops as its entry is processed. Changing holds in a pass until m_changingTo is reset.
+    if (action == m_changingTo)
+    {
+        return ActionFit::Changing;
+    }
+
+    auto changing = [&](const string& alias) { return alias == port.m_alias || changeQueuedTo(alias, action); };
+    // A conflict usually goes on for the port that blocked the last check, so that
+    // port is tried first rather than every running port each time.
+    if (m_pfcwd_ports.count(m_actionBlocker) && !changing(m_actionBlocker))
+    {
+        return ActionFit::Conflict;
+    }
+    auto blocker = std::find_if_not(m_pfcwd_ports.begin(), m_pfcwd_ports.end(), changing);
+    if (blocker != m_pfcwd_ports.end())
+    {
+        m_actionBlocker = *blocker;
+        return ActionFit::Conflict;
+    }
+    m_changingTo = action;
+    return ActionFit::Changing;
+}
+
+bool PfcWdHwOrch::changeQueuedTo(const string& alias, PfcWdAction action)
+{
+    // The queue as it is now: m_toSync is ordered by key, not arrival, so the
+    // port's task may still be queued behind the entry being processed.
+    auto *consumer = dynamic_cast<Consumer *>(getExecutor(CFG_PFC_WD_TABLE_NAME));
+    if (consumer == nullptr || consumer->m_toSync.count(alias) == 0)
+    {
+        // A parked entry passed parseEntry before it was parked
+        auto parked = m_actionParked.find(alias);
+        return parked != m_actionParked.end() && parked->second == action;
+    }
+    // A key holds at most a DEL followed by a SET, so the last task is what applies
+    auto range = consumer->m_toSync.equal_range(alias);
+    const auto& last = std::prev(range.second)->second;
+    if (kfvOp(last) == DEL_COMMAND)
+    {
+        return true;
+    }
+
+    // Only a SET that will be applied changes the port; one refused for its
+    // timers or fields leaves it on the action in force.
+    HwWdEntry entry;
+    string error;
+    string badField;
+    string badValue;
+    return parseEntry(alias, kfvFieldsValues(last), entry, error, badField, badValue) == EntryCheck::Valid &&
+           entry.action == action;
+}
+
+bool PfcWdHwOrch::portStormed(const string& alias) const
+{
+    // As isPortInStormedState, without its log, as a waiting change asks on every pass
+    for (auto queueId : m_stormedQueues)
+    {
+        auto it = m_queueToPortMap.find(queueId);
+        if (it != m_queueToPortMap.end() && it->second.port_alias == alias)
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+bool PfcWdHwOrch::otherPortCannotStop(const string& alias) const
+{
+    // A port in storm cannot be reprogrammed, a failed stop leaves the port running,
+    // and a re-armed port holds off before stopping again
+    auto blocks = [&](const string& other) { return other != alias && m_pfcwd_ports.count(other); };
+    if (std::any_of(m_stopFailed.begin(), m_stopFailed.end(), blocks))
+    {
+        return true;
+    }
+    auto now = std::chrono::steady_clock::now();
+    if (std::any_of(m_rearmedAt.begin(), m_rearmedAt.end(),
+                    [&](const auto& r) { return blocks(r.first) && now - r.second < m_rearmHoldOff; }))
+    {
+        return true;
+    }
+    for (auto queueId : m_stormedQueues)
+    {
+        auto it = m_queueToPortMap.find(queueId);
+        if (it != m_queueToPortMap.end() && blocks(it->second.port_alias))
+        {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+void PfcWdHwOrch::logParked(const Port& port, PfcWdAction action)
+{
+    bool running = m_pfcwd_ports.count(port.m_alias) != 0;
+    logWaitOnce(port.m_alias, "PFC watchdog on port " + port.m_alias + " with action " +
+                serializeAction(action) + " is not applied: other ports use action " +
+                serializeAction(this->getPfcDlrPacketAction()) +
+                ", and the hardware has one action for all ports" +
+                (running ? "; the port keeps its previous watchdog" : "; the port has no watchdog"),
+                !running);
+}
+
+bool PfcWdHwOrch::writePendingStatus(const Port& port)
+{
+    // The row's action and hw_* still describe the watchdog that runs
+    if (!m_pfcwd_ports.count(port.m_alias))
+    {
+        return false;
+    }
+    m_pfcWdHwStateTable->hset(port.m_alias, "status", "pending");
+    return true;
+}
+
+void PfcWdHwOrch::logWaitPending(const Port& port, const string& wait, bool rewrite)
+{
+    if (logWaitOnce(port.m_alias, wait) || rewrite)
+    {
+        writePendingStatus(port);
+    }
+}
+
+string PfcWdHwOrch::stopFailedWait(const Port& port) const
+{
+    return "PFC watchdog on port " + port.m_alias + " keeps its previous entry: it could not be stopped";
+}
+
+void PfcWdHwOrch::writeParkedStatus(const Port& port)
+{
+    if (!writePendingStatus(port))
+    {
+        writeFailureStatus(port);
+    }
+}
+
+void PfcWdHwOrch::unpark(const string& alias)
+{
+    if (m_actionParked.erase(alias))
+    {
+        // The port no longer counts as changing to the action it was parked for
+        m_changingTo = PfcWdAction::PFC_WD_ACTION_UNKNOWN;
+    }
+}
+
+void PfcWdHwOrch::rememberStopForChange(const string& alias)
+{
+    auto running = m_runningEntry.find(alias);
+    if (running != m_runningEntry.end())
+    {
+        m_stoppedForChange[alias] = running->second;
+    }
+}
+
+bool PfcWdHwOrch::rearmStopped(const Port& port)
+{
+    auto stopped = m_stoppedForChange.find(port.m_alias);
+    if (stopped == m_stoppedForChange.end() || m_pfcwd_ports.count(port.m_alias))
+    {
+        return false;
+    }
+
+    // Only while the action it ran is still the one in force
+    HwWdEntry entry;
+    string error;
+    string badField;
+    string badValue;
+    if (parseEntry(port.m_alias, stopped->second, entry, error, badField, badValue) != EntryCheck::Valid ||
+        entry.action != this->getPfcDlrPacketAction())
+    {
+        return false;
+    }
+
+    // Kept until the start succeeds, so a failed re-arm is tried again
+    if (!startWdOnPort(port, entry.detectionTime, entry.restorationTime, entry.action, entry.pfcStatHistory))
+    {
+        SWSS_LOG_WARN("PFC watchdog on port %s could not run its previous entry again", port.m_alias.c_str());
+        return false;
+    }
+
+    clearPfcWdPending(port);
+    m_runningEntry[port.m_alias] = stopped->second;
+    m_stoppedForChange.erase(stopped);
+    SWSS_LOG_NOTICE("PFC watchdog on port %s runs its previous entry (action %s) again until its change can complete",
+                    port.m_alias.c_str(), serializeAction(entry.action).c_str());
+    return true;
+}
+
+void PfcWdHwOrch::doTask(Consumer& consumer)
+{
+    SWSS_LOG_ENTER();
+
+    // What is queued may have changed since the last pass
+    m_changingTo = PfcWdAction::PFC_WD_ACTION_UNKNOWN;
+    PfcWdAction before = this->getPfcDlrPacketAction();
+    PfcWdBaseOrch::doTask(consumer);
+
+    if ((consumer.getDbName() == "CONFIG_DB") && (consumer.getTableName() == CFG_PFC_WD_TABLE_NAME))
+    {
+        // Entries that waited earlier in the pass for the action to change apply now, not a pass later
+        if (this->getPfcDlrPacketAction() != before && !consumer.m_toSync.empty())
+        {
+            m_changingTo = PfcWdAction::PFC_WD_ACTION_UNKNOWN;
+            PfcWdBaseOrch::doTask(consumer);
+        }
+        retryParked(consumer);
+    }
+}
+
+void PfcWdHwOrch::retryParked(Consumer& consumer)
+{
+    // Every entry is judged before any leaves m_actionParked, as a parked port
+    // counts as changing for the others
+    vector<string> fit;
+    for (auto it = m_actionParked.begin(); it != m_actionParked.end();)
+    {
+        const string& alias = it->first;
+
+        Port port;
+        if (!gPortsOrch->getPort(alias, port))
+        {
+            m_waitingPorts.erase(alias);
+            it = m_actionParked.erase(it);
+            m_changingTo = PfcWdAction::PFC_WD_ACTION_UNKNOWN;
+            continue;
+        }
+
+        // A task queued for the port decides for it
+        if (!consumer.m_toSync.count(alias) && actionFit(port, it->second) != ActionFit::Conflict)
+        {
+            fit.push_back(alias);
+        }
+        ++it;
+    }
+
+    deque<KeyOpFieldsValuesTuple> retries;
+    for (const auto& alias : fit)
+    {
+        // Without a row the port's DEL is on the way
+        vector<FieldValueTuple> fvs;
+        if (m_cfgPfcWdTable->get(alias, fvs))
+        {
+            SWSS_LOG_INFO("PFC watchdog on port %s with action %s can now be applied",
+                          alias.c_str(), serializeAction(m_actionParked[alias]).c_str());
+            retries.emplace_back(alias, SET_COMMAND, fvs);
+        }
+        unpark(alias);
+    }
+
+    if (!retries.empty())
+    {
+        consumer.addToSync(retries);
+    }
+}
+
+bool PfcWdHwOrch::logWaitOnce(const string& alias, const string& wait, bool warnFirst)
+{
+    auto now = std::chrono::steady_clock::now();
+    auto& state = m_waitingPorts[alias];
+    if (state.wait != wait)
+    {
+        state = { wait, now, warnFirst };
+        if (warnFirst)
+        {
+            SWSS_LOG_WARN("%s", wait.c_str());
+        }
+        else
+        {
+            SWSS_LOG_NOTICE("%s", wait.c_str());
+        }
+        return true;
+    }
+
+    if (!state.warned && now - state.since >= m_waitWarnAfter)
+    {
+        state.warned = true;
+        SWSS_LOG_WARN("%s: still waiting after %lld s", wait.c_str(),
+                      static_cast<long long>(std::chrono::duration_cast<std::chrono::seconds>(now - state.since).count()));
+    }
+    return false;
+}

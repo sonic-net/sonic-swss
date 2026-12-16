@@ -5,6 +5,8 @@
 #include "timer.h"
 #include "dbconnector.h"
 
+#include <chrono>
+
 extern "C" {
 #include "sai.h"
 }
@@ -52,6 +54,10 @@ public:
 
     // Periodic refresh of the watchdog counters for queues in storm
     void doTask(SelectableTimer &timer) override;
+
+    // CONFIG_DB PFC_WD, followed by the parked entries that can now be applied
+    void doTask(Consumer &consumer) override;
+
     void onQueuePfcDeadlock(uint32_t count, sai_queue_deadlock_notification_data_t *data);
 
 private:
@@ -158,6 +164,83 @@ private:
 
     // Queue ID to the hardware counters sampled when its storm began
     std::unordered_map<sai_object_id_t, PfcWdHwStats> m_queueBaselineStats;
+
+    // A PFC_WD port entry as createEntry applies it
+    struct HwWdEntry
+    {
+        uint32_t detectionTime = 0;
+        uint32_t restorationTime = 0;
+        PfcWdAction action = PfcWdAction::PFC_WD_ACTION_DROP;
+        std::string pfcStatHistory = "disable";
+    };
+    enum class EntryCheck { Valid, Invalid, TimerOutOfRange };
+    // Parse and check an entry without acting on it or logging. On failure, error
+    // holds the reason, and badField/badValue a timer outside the hardware range.
+    EntryCheck parseEntry(const std::string& key, const vector<FieldValueTuple>& data,
+                          HwWdEntry& entry, std::string& error,
+                          std::string& badField, std::string& badValue) const;
+    // Whether the port's queued CONFIG_DB entry, or else its parked one, removes it
+    // or applies this action
+    bool changeQueuedTo(const std::string& alias, PfcWdAction action);
+
+    // Whether an entry's action applies now, waits for the other ports to change,
+    // or conflicts with a port keeping the action in force
+    enum class ActionFit { Applies, Changing, Conflict };
+    ActionFit actionFit(const Port& port, PfcWdAction action);
+    // The running port that last made an entry conflict: a hint, checked again
+    // before use, so a stale value costs a full scan, never a wrong result
+    std::string m_actionBlocker;
+    // The action entries were last found Changing to in this pass; reset at each
+    // pass, when a port starts, and when a port leaves m_actionParked
+    PfcWdAction m_changingTo = PfcWdAction::PFC_WD_ACTION_UNKNOWN;
+
+    // Valid entries another port's action keeps from applying, by the action they
+    // ask for. Kept out of m_toSync; retryParked queues their rows again once they fit.
+    std::map<std::string, PfcWdAction> m_actionParked;
+    // The entry each port's watchdog was started with
+    std::map<std::string, vector<FieldValueTuple>> m_runningEntry;
+    void retryParked(Consumer& consumer);
+    void logParked(const Port& port, PfcWdAction action);
+    // STATE_DB pending for a port that runs its previous watchdog while a newer entry
+    // waits; false, writing nothing, when it runs none
+    bool writePendingStatus(const Port& port);
+    // Log a wait once and mark a running port pending once per wait (or now, if rewrite)
+    void logWaitPending(const Port& port, const std::string& wait, bool rewrite = false);
+    std::string stopFailedWait(const Port& port) const;
+    // STATE_DB for a parked port: pending while it runs its previous watchdog, else failed
+    void writeParkedStatus(const Port& port);
+    void unpark(const std::string& alias);
+
+    // The entry a port ran when it stopped for a change of action, which it runs
+    // again while the change cannot complete
+    std::map<std::string, vector<FieldValueTuple>> m_stoppedForChange;
+    // When a DEL stopped the port: only a SET read within m_changeAfterDelete continues a change
+    std::map<std::string, std::chrono::steady_clock::time_point> m_stoppedByDeleteAt;
+    std::chrono::seconds m_changeAfterDelete{10};
+    // When each port last ran its previous entry again because another changing
+    // port could not stop; it stops for the change again only after m_rearmHoldOff
+    std::map<std::string, std::chrono::steady_clock::time_point> m_rearmedAt;
+    std::chrono::seconds m_rearmHoldOff{5};
+    void rememberStopForChange(const std::string& alias);
+    bool rearmStopped(const Port& port);
+    // Running ports whose last stop failed; like a port in storm, they hold up a change
+    std::set<std::string> m_stopFailed;
+    bool portStormed(const std::string& alias) const;
+    // Whether a running port other than this one cannot stop now
+    bool otherPortCannotStop(const std::string& alias) const;
+
+    // What each port's entry waits for: logged once per wait (WARN if warnFirst,
+    // else NOTICE), and at WARN if it still waits after m_waitWarnAfter
+    struct PortWait
+    {
+        std::string wait;
+        std::chrono::steady_clock::time_point since;
+        bool warned = false;
+    };
+    std::map<std::string, PortWait> m_waitingPorts;
+    std::chrono::seconds m_waitWarnAfter{60};
+    // True when the wait is new
+    bool logWaitOnce(const std::string& alias, const std::string& wait, bool warnFirst = false);
 };
 
 #endif
