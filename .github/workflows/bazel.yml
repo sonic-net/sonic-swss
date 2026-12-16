@@ -9,6 +9,8 @@ on:
         default: false
   pull_request:
     branches: [master]
+  merge_group:
+    types: [checks_requested]
   push:
     branches: [master]
 
@@ -69,7 +71,9 @@ jobs:
         run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
       - name: Run build contract unit tests
-        run: python3 -m unittest discover -s bazel/tests -v
+        run: |
+          python3 -m unittest discover -s bazel/tests -v
+          python3 -m unittest discover -s .github/scripts/tests -v
 
       - name: Configure the native production source selection
         run: |
