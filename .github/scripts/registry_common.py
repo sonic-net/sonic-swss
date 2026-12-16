@@ -3,6 +3,7 @@
 import ast
 import base64
 import hashlib
+import io
 import json
 import subprocess
 import time
@@ -11,6 +12,7 @@ import urllib.request
 
 
 REGISTRY = "sonic-net/sonic-bazel-registry"
+MAX_ARCHIVE_BYTES = 256 * 1024 * 1024
 
 
 class PublicationPending(Exception):
@@ -48,6 +50,14 @@ def read_file(path):
 
 
 def module_version(text, module, replacement=None):
+    try:
+        return _module_version(text, module, replacement)
+    except (SyntaxError, ValueError, TypeError) as error:
+        raise ValueError("Invalid MODULE.bazel: expected one module(name=..., version=...) "
+                         "declaration with string literals for " + module) from error
+
+
+def _module_version(text, module, replacement):
     matches = []
     for node in ast.parse(text).body:
         if not (isinstance(node, ast.Expr) and isinstance(node.value, ast.Call)
@@ -88,12 +98,25 @@ def download_archive(source):
         try:
             request = urllib.request.Request(source["url"], headers={"User-Agent": "sonic-registry-publisher"})
             with opener.open(request, timeout=120) as response:
-                require(response.status == 200, "Source archive download failed")
-                data = response.read()
+                require(response.getcode() == 200, "Source archive download failed")
+                output = io.BytesIO()
+                digest = hashlib.sha256()
+                while True:
+                    chunk = response.read(min(1024 * 1024, MAX_ARCHIVE_BYTES - output.tell() + 1))
+                    if not chunk:
+                        break
+                    require(output.tell() + len(chunk) <= MAX_ARCHIVE_BYTES,
+                            "Source archive exceeds the download size limit")
+                    digest.update(chunk)
+                    output.write(chunk)
+                data = output.getvalue()
             if source.get("integrity"):
-                require(integrity(data) == source["integrity"], "Source archive integrity mismatch")
+                require("sha256-" + base64.b64encode(digest.digest()).decode() == source["integrity"],
+                        "Source archive integrity mismatch")
             return data
-        except (urllib.error.URLError, TimeoutError):
+        except (urllib.error.URLError, TimeoutError) as error:
+            if isinstance(error, urllib.error.HTTPError) and 400 <= error.code < 500 and error.code != 429:
+                raise
             if attempt == 2:
                 raise
             time.sleep(2 ** attempt)

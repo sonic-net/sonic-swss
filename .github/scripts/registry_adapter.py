@@ -8,6 +8,7 @@ import json
 from pathlib import Path, PurePosixPath
 import re
 import shutil
+import subprocess
 import tarfile
 import tempfile
 
@@ -17,6 +18,8 @@ from registry_common import (
 
 
 SETTINGS = json.loads(read_file(Path(__file__).with_name("registry-modules.json")))
+require(isinstance(SETTINGS, dict) and len(SETTINGS) == 1,
+        "This repository adapter requires exactly one opted-in module")
 MODULE, CONFIG = next(iter(SETTINGS.items()))
 UPSTREAM = CONFIG["repository"]
 VERSION = re.compile(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:\.sonic\.([0-9]+)|-([0-9a-f]{40}))")
@@ -45,7 +48,7 @@ def versions(registry):
 
 def source_commit(source, version):
     allowed = {UPSTREAM, CONFIG["legacy_repository"]}
-    match = re.fullmatch(r"https://github.com/([^/]+/[^/]+)/archive/([0-9a-f]{40})\.tar\.gz",
+    match = re.fullmatch(r"https://github\.com/([^/]+/[^/]+)/archive/([0-9a-f]{40})\.tar\.gz",
                          source.get("url", ""))
     require(match is not None and match.group(1) in allowed,
             "Source must identify an allowed repository and full commit")
@@ -104,7 +107,11 @@ def recipe(registry, version):
     require(module_version(read_file(directory / "MODULE.bazel").decode(), MODULE) == version,
             "Registry module differs from its release")
     presubmit = json.loads(read_file(directory / "presubmit.json"))
-    require(set(presubmit["architectures"]) == set(CONFIG["architectures"]),
+    architectures = presubmit.get("architectures") if isinstance(presubmit, dict) else None
+    require(isinstance(architectures, list) and architectures
+            and all(isinstance(item, str) for item in architectures),
+            "Invalid presubmit.json: architectures must be a non-empty list of strings")
+    require(set(architectures) == set(CONFIG["architectures"]),
             "Reviewed registry architectures changed")
     if presubmit.get("generated_module_overlay"):
         run("python3", "-B", "ci/registry_ci.py", "sync-module", "--module", MODULE,
@@ -156,9 +163,10 @@ def patched_paths(directory, source):
 def validate_version_patch(directory, name, original, version):
     data = read_file(directory / "patches" / name)
     marker = data.find(b"--- a/MODULE.bazel\n")
-    require(marker >= 0 and all(not line or line[:1] in (b" ", b"+", b"-", b"@")
-                               or line == b"\\ No newline at end of file"
-                               for line in data[marker:].splitlines()),
+    require(marker >= 0 and all(
+        not line or line[:1] in (b" ", b"+", b"-", b"@")
+        or line == b"\\ No newline at end of file"
+        for line in data[marker:].splitlines()),
             "Existing packaging is not a version-only patch; manual review is required")
     with tempfile.TemporaryDirectory(prefix="registry-patch-") as temporary:
         checkout = Path(temporary)
@@ -189,6 +197,38 @@ def stamp_references(data, previous, version):
     for start, end in sorted(replacements, reverse=True):
         data = data[:start] + json.dumps(version).encode() + data[end:]
     return data
+
+
+def stamp_packaging_patch(template, destination, source, before, previous, version):
+    patches = list(source.get("patches", {}))
+    module_patches = [index for index, name in enumerate(patches)
+                      if b"+++ b/MODULE.bazel\n" in read_file(template / "patches" / name)]
+    if not module_patches:
+        return
+    last = module_patches[-1]
+    with tempfile.TemporaryDirectory(prefix="registry-module-patch-") as temporary:
+        checkout = Path(temporary)
+        run("git", "init", "--quiet", str(checkout))
+        for name, (executable, data) in before.items():
+            path = checkout / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(data)
+            path.chmod(0o755 if executable else 0o644)
+        for index, name in enumerate(patches[:last + 1]):
+            if index == last:
+                run("git", "add", "--all", cwd=checkout)
+                base = run("git", "write-tree", cwd=checkout)
+            run("git", "apply", str(template / "patches" / name), cwd=checkout)
+        path = checkout / "MODULE.bazel"
+        text = path.read_text()
+        if module_version(text, MODULE) == previous:
+            path.write_text(module_version(text, MODULE, version))
+            run("git", "add", "--all", cwd=checkout)
+            patch_data = subprocess.check_output(
+                ("git", "-c", "color.ui=false", "diff", "--cached", "--binary", "--no-renames", base),
+                cwd=checkout,
+            )
+            (destination / "patches" / patches[last]).write_bytes(patch_data)
 
 
 def prepare_release(registry, commit, archive, old_archive):
@@ -237,7 +277,10 @@ def prepare_release(registry, commit, archive, old_archive):
                 "Upstream changes would be hidden by overlays or invalidate patches; manual review required")
     major, minor, patch, revision, _ = VERSION.fullmatch(previous).groups()
     if revision is not None:
-        version = f"{major}.{minor}.{patch}.sonic.{int(revision) + 1}"
+        series = (int(major), int(minor), int(patch))
+        allocated = [version_key(item)[3] for item in metadata["versions"]
+                     if version_key(item)[:3] == series]
+        version = f"{major}.{minor}.{patch}.sonic.{max(allocated) + 1}"
     else:
         native_version = module_version(upstream, MODULE)
         native = VERSION.fullmatch(native_version) or re.fullmatch(
@@ -250,16 +293,15 @@ def prepare_release(registry, commit, archive, old_archive):
     require(not destination.exists(), "Registry candidate already exists")
     shutil.copytree(template, destination)
     for path in destination.rglob("*"):
-        if path.is_file() and previous.encode() in read_file(path):
-            if path.name == "MODULE.bazel":
-                path.write_bytes(stamp_references(read_file(path), previous, version))
-            elif revision is None:
-                path.write_bytes(read_file(path).replace(previous.encode(), version.encode()))
+        if path.is_file() and path.name == "MODULE.bazel":
+            path.write_bytes(stamp_references(read_file(path), previous, version))
     source = dict(old_source, url=f"https://github.com/{UPSTREAM}/archive/{commit}.tar.gz",
                   strip_prefix=MODULE + "-" + commit, integrity=integrity(archive))
     if CONFIG["mode"] == "native":
         declaration = module_version(upstream, MODULE, version)
         (destination / "patches" / CONFIG["patches"][0]).write_bytes(version_patch(upstream, declaration))
+    elif CONFIG["mode"] == "patched":
+        stamp_packaging_patch(template, destination, old_source, before, previous, version)
     for field in ("patches", "overlay"):
         if field in source:
             source[field] = {name: integrity(read_file(destination / field / name)) for name in source[field]}
