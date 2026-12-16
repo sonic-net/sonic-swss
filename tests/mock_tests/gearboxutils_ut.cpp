@@ -165,15 +165,108 @@ TEST_F(GearboxPortStatsConfigTest, DefaultsForLegacyDatabaseRecord)
     EXPECT_EQ(loadPhys().at(1).port_stats_supported_sides, "both");
 }
 
-TEST_F(GearboxPortStatsConfigTest, RejectsMalformedDatabaseCapabilities)
+TEST_F(GearboxPortStatsConfigTest, BreakoutAliasesPreserveKeysAndCapabilities)
+{
+    config["phys"].erase(1);
+    config["phys"][0]["phy_id"] = 0;
+    config["phys"][0]["port_stats_supported_sides"] = "line";
+    config["interfaces"][0]["phy_id"] = 0;
+    config["interfaces"][0]["alias"] = "Eth1/1";
+    auto second = config["interfaces"][0];
+    second["name"] = "Ethernet1";
+    second["alias"] = "Eth1/2";
+    second["system_lanes"] = {2};
+    second["line_lanes"] = {3};
+    config["interfaces"].push_back(second);
+
+    json phy;
+    {
+        std::ifstream file(phy_path);
+        file >> phy;
+    }
+    phy["ports"][0]["alias"] = "Eth1/1";
+    auto secondPort = phy["ports"][0];
+    secondPort["alias"] = "Eth1/2";
+    phy["ports"].push_back(secondPort);
+    {
+        std::ofstream file(phy_path);
+        file << phy;
+    }
+
+    ASSERT_TRUE(parse());
+    swss::DBConnector db("APPL_DB", 0);
+    swss::Table table(&db, "GEARBOX_TABLE");
+    std::vector<std::string> keys;
+    table.getKeys(keys);
+    const std::set<std::string> expectedKeys = {
+        "phy:0", "phy:0:lanes:0", "phy:0:ports:Eth1/1", "phy:0:ports:Eth1/2",
+        "interface:Eth1/1", "interface:Eth1/2"
+    };
+    EXPECT_EQ(std::set<std::string>(keys.begin(), keys.end()), expectedKeys);
+    std::string value;
+    ASSERT_TRUE(table.hget("phy:0", "port_stats_supported_sides", value));
+    EXPECT_EQ(value, "line");
+    for (const std::string alias : {"Eth1/1", "Eth1/2"})
+    {
+        SCOPED_TRACE(alias);
+        for (const std::string prefix : {"interface:", "phy:0:ports:"})
+        {
+            ASSERT_TRUE(table.hget(prefix + alias, "alias", value));
+            EXPECT_EQ(value, alias);
+            ASSERT_TRUE(table.hget(prefix + alias, "index", value));
+            EXPECT_EQ(value, "0");
+        }
+    }
+    swss::GearboxUtils utils;
+    const auto interfaces = utils.loadInterfaceMap(&table);
+    const auto ports = utils.loadPortMap(&table);
+    ASSERT_EQ(interfaces.size(), 2u);
+    ASSERT_EQ(ports.size(), 2u);
+    EXPECT_EQ(interfaces.at("Eth1/1").name, "Ethernet0");
+    EXPECT_EQ(interfaces.at("Eth1/2").name, "Ethernet1");
+    EXPECT_EQ(ports.at("Eth1/1").alias, "Eth1/1");
+    EXPECT_EQ(ports.at("Eth1/2").alias, "Eth1/2");
+    EXPECT_EQ(loadPhys().at(0).port_stats_supported_sides, "line");
+}
+
+TEST_F(GearboxPortStatsConfigTest, LegacyJsonPreservesNumericKeysAndAliases)
+{
+    ASSERT_TRUE(parse());
+    swss::DBConnector db("APPL_DB", 0);
+    swss::Table table(&db, "GEARBOX_TABLE");
+    std::string value;
+    for (const std::string key : {"interface:0", "phy:1:ports:0", "phy:2:ports:0"})
+    {
+        SCOPED_TRACE(key);
+        ASSERT_TRUE(table.hget(key, "alias", value));
+        EXPECT_EQ(value, "0");
+        ASSERT_TRUE(table.hget(key, "index", value));
+        EXPECT_EQ(value, "0");
+    }
+    ASSERT_TRUE(table.hget("phy:1", "port_stats_supported_sides", value));
+    EXPECT_EQ(value, "both");
+    swss::GearboxUtils utils;
+    const auto interfaces = utils.loadInterfaceMap(&table);
+    ASSERT_EQ(interfaces.size(), 1u);
+    EXPECT_EQ(interfaces.at("0").name, "Ethernet0");
+    EXPECT_EQ(utils.loadPortMap(&table).at("0").alias, "0");
+}
+
+TEST_F(GearboxPortStatsConfigTest, MalformedDatabaseCapabilitiesDisableOnlyAffectedPhy)
 {
     swss::DBConnector db("APPL_DB", 0);
     swss::Table table(&db, "GEARBOX_TABLE");
-    for (const std::string value : {"", "host", "LINE", " line", "line,system", "system,line", "both,line", "line,line", "line,", "[\"line\"]"})
+    table.set("phy:2", {{"phy_id", "2"}, {"port_stats_supported_sides", "line"}});
+    for (const std::string value : {"", "host", "Line", "LINE", " line", "line,system", "system,line", "both,line", "line,line", "line,", "[\"line\"]"})
     {
         SCOPED_TRACE(value);
         table.set("phy:1", {{"phy_id", "1"}, {"port_stats_supported_sides", value}});
-        EXPECT_THROW(loadPhys(), std::invalid_argument);
+        const auto phys = loadPhys();
+        ASSERT_EQ(phys.size(), 2u);
+        EXPECT_TRUE(phys.at(1).port_stats_supported_sides.empty());
+        EXPECT_EQ(phys.at(2).port_stats_supported_sides, "line");
     }
+    table.set("phy:1", {{"port_stats_supported_sides", "system"}});
+    EXPECT_EQ(loadPhys().at(1).port_stats_supported_sides, "system");
 }
 }

@@ -66,6 +66,7 @@ typedef struct
     uint32_t macsec_ipg;
     bool macsec_supported;
     // Port statistics subscriptions only; both hardware ports are still created.
+    // Empty internally disables polling after an invalid database capability.
     std::string port_stats_supported_sides = "both";
 } gearbox_phy_t;
 

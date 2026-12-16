@@ -1,4 +1,5 @@
 #define private public // make Directory::m_values available to clean it.
+#include "logger.h"
 #include "directory.h"
 #undef private
 
@@ -7316,6 +7317,9 @@ TEST_F(PfcWdHwOrchTest, SAIFailureQueueDldr)
         sai_switch_api_t switch_api;
         sai_switch_api_t *original_api;
         bool traditional;
+        std::map<std::string, Port> original_ports;
+        swss::Logger::Output log_output;
+        swss::Logger::Priority log_priority;
 
         void SetUp() override
         {
@@ -7327,15 +7331,29 @@ TEST_F(PfcWdHwOrchTest, SAIFailureQueueDldr)
             gearboxStatsOriginalSet = switch_api.set_switch_attribute;
             switch_api.set_switch_attribute = captureGearboxStats;
             sai_switch_api = &switch_api;
+            _hook_sai_port_api();
             gearboxStatsSubscriptions.clear();
+            // Tests supply already-created gearbox OIDs and exercise counter
+            // registration, without asking VS to create gearbox hardware.
+            gPortsOrch->m_gearboxEnabled = false;
+            original_ports.swap(gPortsOrch->m_portList);
+            log_output = swss::Logger::getInstance().m_output.load();
+            log_priority = swss::Logger::getMinPrio();
+            swss::Logger::getInstance().m_output = swss::Logger::SWSS_STDERR;
+            swss::Logger::setMinPrio(swss::Logger::SWSS_ERROR);
         }
 
         void TearDown() override
         {
+            gPortsOrch->m_portList.clear();
+            original_ports.swap(gPortsOrch->m_portList);
+            _unhook_sai_port_api();
             PortsOrchTest::TearDown();
             sai_switch_api = original_api;
             gTraditionalFlexCounter = traditional;
             gearboxStatsSubscriptions.clear();
+            swss::Logger::getInstance().m_output = log_output;
+            swss::Logger::setMinPrio(log_priority);
         }
 
         Port addPort(const std::string &alias, int phy_id, sai_object_id_t base)
@@ -7355,6 +7373,20 @@ TEST_F(PfcWdHwOrchTest, SAIFailureQueueDldr)
         bool registered(sai_object_id_t oid)
         {
             return gearboxStatsSubscriptions.count("PORT_STAT_COUNTER:" + sai_serialize_object_id(oid));
+        }
+
+        bool mainPortPending(sai_object_id_t oid)
+        {
+            const auto &pending = gPortsOrch->port_stat_manager.cached_objects.pending_objects_map;
+            for (const auto &entry : pending)
+            {
+                if (entry.first.counter_type == CounterType::PORT &&
+                    entry.first.switch_id == gSwitchId && entry.second.count(oid))
+                {
+                    return true;
+                }
+            }
+            return false;
         }
     };
 
@@ -7395,12 +7427,8 @@ TEST_F(PfcWdHwOrchTest, SAIFailureQueueDldr)
         gPortsOrch->m_isPortCounterMapGenerated = false;
         gPortsOrch->generatePortCounterMap();
         // Main ASIC counters are cached until the bulk registration flush.
-        const auto &pending = gPortsOrch->port_stat_manager.cached_objects.pending_objects_map;
-        ASSERT_EQ(pending.size(), 1u);
-        EXPECT_EQ(pending.begin()->first.counter_type, CounterType::PORT);
-        EXPECT_EQ(pending.begin()->first.switch_id, gSwitchId);
-        EXPECT_TRUE(pending.begin()->second.count(lineOnly.m_port_id));
-        EXPECT_TRUE(pending.begin()->second.count(both.m_port_id));
+        EXPECT_TRUE(mainPortPending(lineOnly.m_port_id));
+        EXPECT_TRUE(mainPortPending(both.m_port_id));
         EXPECT_FALSE(registered(lineOnly.m_system_side_id));
         EXPECT_TRUE(registered(lineOnly.m_line_side_id));
         EXPECT_TRUE(registered(both.m_system_side_id));
@@ -7418,5 +7446,84 @@ TEST_F(PfcWdHwOrchTest, SAIFailureQueueDldr)
         gPortsOrch->addGearboxPortCounters(port, {"SAI_PORT_STAT_IF_IN_ERRORS"});
         EXPECT_FALSE(registered(port.m_system_side_id));
         EXPECT_TRUE(registered(port.m_line_side_id));
+    }
+
+    TEST_F(GearboxPortStatsTest, InitialRegistrationHonorsLineOnlyCapability)
+    {
+        auto port = addPort("Ethernet0", 1, 0x1000);
+        gPortsOrch->m_gearboxPhyMap[1].port_stats_supported_sides = "line";
+        m_flexCounterOrch->m_port_counter_enabled = true;
+        gPortsOrch->registerPort(port);
+        EXPECT_TRUE(gPortsOrch->m_portList.at(port.m_alias).m_init);
+        EXPECT_TRUE(mainPortPending(port.m_port_id));
+        EXPECT_FALSE(registered(port.m_system_side_id));
+        ASSERT_TRUE(registered(port.m_line_side_id));
+        EXPECT_EQ(gearboxStatsSubscriptions.at("PORT_STAT_COUNTER:" + sai_serialize_object_id(port.m_line_side_id)), port.m_switch_id);
+    }
+
+    TEST_F(GearboxPortStatsTest, InitialRegistrationHonorsSystemOnlyCapability)
+    {
+        auto port = addPort("Ethernet0", 1, 0x1000);
+        gPortsOrch->m_gearboxPhyMap[1].port_stats_supported_sides = "system";
+        m_flexCounterOrch->m_port_counter_enabled = true;
+        gPortsOrch->registerPort(port);
+        EXPECT_TRUE(mainPortPending(port.m_port_id));
+        EXPECT_TRUE(registered(port.m_system_side_id));
+        EXPECT_FALSE(registered(port.m_line_side_id));
+    }
+
+    TEST_F(GearboxPortStatsTest, NonGearboxPortSkipsRegistrationWithoutError)
+    {
+        Port port("Ethernet0", Port::PHY);
+        ASSERT_EQ(port.m_system_side_id, SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(port.m_line_side_id, SAI_NULL_OBJECT_ID);
+        testing::internal::CaptureStderr();
+        gPortsOrch->addGearboxPortCounters(port, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        const auto errors = testing::internal::GetCapturedStderr();
+        EXPECT_TRUE(errors.empty()) << errors;
+        EXPECT_TRUE(gearboxStatsSubscriptions.empty());
+    }
+
+    TEST_F(GearboxPortStatsTest, MissingInterfaceSkipsRegistrationWithError)
+    {
+        const auto port = addPort("Ethernet0", 1, 0x1000);
+        gPortsOrch->m_gearboxInterfaceMap.clear();
+        testing::internal::CaptureStderr();
+        gPortsOrch->addGearboxPortCounters(port, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        const auto errors = testing::internal::GetCapturedStderr();
+        EXPECT_NE(errors.find("Cannot determine gearbox port statistics capability for Ethernet0"), std::string::npos);
+        EXPECT_TRUE(gearboxStatsSubscriptions.empty());
+    }
+
+    TEST_F(GearboxPortStatsTest, MissingPhySkipsRegistrationWithError)
+    {
+        const auto port = addPort("Ethernet0", 1, 0x1000);
+        gPortsOrch->m_gearboxPhyMap.clear();
+        testing::internal::CaptureStderr();
+        gPortsOrch->addGearboxPortCounters(port, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        const auto errors = testing::internal::GetCapturedStderr();
+        EXPECT_NE(errors.find("Cannot determine gearbox port statistics capability for Ethernet0"), std::string::npos);
+        EXPECT_TRUE(gearboxStatsSubscriptions.empty());
+    }
+
+    TEST_F(GearboxPortStatsTest, InvalidDatabaseCapabilityDisablesBothSides)
+    {
+        const auto invalid = addPort("Ethernet0", 1, 0x1000);
+        const auto valid = addPort("Ethernet4", 2, 0x2000);
+        swss::Table table(m_app_db.get(), "GEARBOX_TABLE");
+        table.set("phy:1", {{"phy_id", "1"}, {"port_stats_supported_sides", "Line"}});
+        table.set("phy:2", {{"phy_id", "2"}, {"port_stats_supported_sides", "line"}});
+        swss::GearboxUtils utils;
+        testing::internal::CaptureStderr();
+        EXPECT_NO_THROW(gPortsOrch->m_gearboxPhyMap = utils.loadPhyMap(&table));
+        const auto errors = testing::internal::GetCapturedStderr();
+        EXPECT_NE(errors.find("Disabling port statistics for gearbox phy:1"), std::string::npos);
+        EXPECT_NE(errors.find("Line"), std::string::npos);
+        gPortsOrch->addGearboxPortCounters(invalid, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        gPortsOrch->addGearboxPortCounters(valid, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        EXPECT_FALSE(registered(invalid.m_system_side_id));
+        EXPECT_FALSE(registered(invalid.m_line_side_id));
+        EXPECT_FALSE(registered(valid.m_system_side_id));
+        EXPECT_TRUE(registered(valid.m_line_side_id));
     }
 }

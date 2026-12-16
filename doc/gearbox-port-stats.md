@@ -17,12 +17,16 @@ including MACsec, keep their existing behavior.
 
 The field takes one string: `"line"`, `"system"`, or `"both"`. An absent field
 defaults to `"both"`, preserving registration of both sides. Arrays, empty
-strings, comma-separated lists, and other values are rejected.
+strings, comma-separated lists, and other values are rejected by the JSON parser.
 
 gearsyncd publishes the same string in the PHY record in APPL_DB.
 `GearboxUtils::loadPhyMap()` validates that representation too, and defaults
 to `"both"` when reading an older record without the field. An invalid database
-value raises an error instead of silently enabling a side.
+value logs an ERROR with the PHY key and invalid value and disables both sides'
+port-statistics subscriptions for that PHY. Internally this is represented by an
+empty capability string; it is not an accepted configuration value. Hardware
+initialization, main ASIC counters, and other PHYs are unaffected, and orchagent
+continues to start. Correct the value and reinitialize to restore polling.
 
 When CONFIG_DB's `GEARBOX` table is populated, gearsyncd uses it in preference
 to the JSON fallback. Configure the `phy:<id>` record there using a string:
