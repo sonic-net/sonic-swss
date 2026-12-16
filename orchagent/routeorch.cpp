@@ -2660,7 +2660,13 @@ bool RouteOrch::addRoute(RouteBulkContext& ctx, const NextHopGroupKey &nextHops)
             {
                 if (it_route == m_syncdRoutes.at(vrf_id).end())
                 {
-                    mux_orch->updateMuxTunnelRoute(ipPrefix, true);
+                    if (!mux_orch->updateMuxTunnelRoute(ipPrefix, true))
+                    {
+                        SWSS_LOG_WARN("Failed to remove existing mux tunnel route %s; deferring RouteOrch create",
+                                      ipPrefix.to_string().c_str());
+                        object_statuses.emplace_back(SAI_STATUS_ITEM_ALREADY_EXISTS);
+                        return false;
+                    }
                 }
                 else
                 {
@@ -2942,6 +2948,10 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
             // Another orchestrator (e.g. VNetRouteOrch) owns this route.
             // Do not account for it or cache it in m_syncdRoutes: a later
             // DEL would otherwise remove that orchestrator's SAI entry.
+            if (ipPrefix.isFullMask() && nextHops.is_overlay_nexthop())
+            {
+                m_neighOrch->updateTunnelHostRoute(vrf_id, ipPrefix.getIp(), false);
+            }
             if (!ctx.prot_nhg_key.empty())
             {
                 // NhgOrch owns the protection NHG; nextHops is not a RouteOrch group.

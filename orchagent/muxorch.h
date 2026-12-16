@@ -102,8 +102,8 @@ public:
     MuxNeighbor getNeighbors() const { return neighbors_; };
     string getAlias() const { return alias_; };
     void clearBulkers() { gRouteBulker.clear(); };
-    virtual void removeTunnelRouteEntry(const IpPrefix &pfx);
-    virtual bool restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t tunnel_nh_id);
+    virtual bool removeTunnelRouteEntry(const IpPrefix &pfx);
+    virtual bool restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t tunnel_nh_id, bool &restored);
 
 protected:
     bool removeRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list);
@@ -129,9 +129,10 @@ public:
     bool enable(bool update_rt) override;
     bool disable(sai_object_id_t) override;
     void update(NextHopKey nh, sai_object_id_t, bool = true, MuxState = MuxState::MUX_STATE_INIT) override;
-    void removeTunnelRouteEntry(const IpPrefix &) override {}
-    bool restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t) override
+    bool removeTunnelRouteEntry(const IpPrefix &) override { return true; }
+    bool restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t, bool &restored) override
     {
+        restored = true;
         return neighbors_.find(pfx.getIp()) != neighbors_.end();
     }
 };
@@ -152,17 +153,18 @@ public:
         return (state_ == MuxState::MUX_STATE_STANDBY);
     }
 
-    void removeTunnelRouteEntry(const IpPrefix &pfx)
+    bool removeTunnelRouteEntry(const IpPrefix &pfx)
     {
-        nbr_handler_->removeTunnelRouteEntry(pfx);
+        return nbr_handler_->removeTunnelRouteEntry(pfx);
     }
 
-    bool restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t tunnel_nh_id)
+    bool restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t tunnel_nh_id, bool &restored)
     {
         if (isStandby())
         {
-            return nbr_handler_->restoreTunnelRouteEntry(pfx, tunnel_nh_id);
+            return nbr_handler_->restoreTunnelRouteEntry(pfx, tunnel_nh_id, restored);
         }
+        restored = true;
         return nbr_handler_->getNeighbors().count(pfx.getIp()) > 0;
     }
 
@@ -337,8 +339,11 @@ public:
     sai_object_id_t getNextHopTunnelId(std::string tunnelKey, IpAddress& ipAddr);
     sai_object_id_t getTunnelNextHopId();
 
+    using Orch::doTask;
+    void doTask(swss::SelectableTimer &timer) override;
+
     void updateRoute(const IpPrefix &pfx);
-    void updateMuxTunnelRoute(const IpPrefix &pfx, bool route_added);
+    bool updateMuxTunnelRoute(const IpPrefix &pfx, bool route_added);
     bool isStandaloneTunnelRouteInstalled(const IpAddress& neighborIp);
 
     void enableCachingNeighborUpdate()
@@ -353,6 +358,7 @@ public:
     bool getMuxPort(const MacAddress&, const string&, string&);
 
 private:
+    using Orch2::doTask;
     virtual bool addOperation(const Request& request);
     virtual bool delOperation(const Request& request);
 
@@ -369,8 +375,11 @@ private:
      * Methods for managing tunnel routes for neighbor IPs not associated
      * with a specific mux cable
     ***/
-    void createStandaloneTunnelRoute(IpAddress neighborIp);
+    bool createStandaloneTunnelRoute(IpAddress neighborIp);
     void removeStandaloneTunnelRoute(IpAddress neighborIp);
+    bool tryRestoreMuxTunnelRoute(const IpPrefix &pfx);
+    void retryPendingTunnelRouteRestores();
+    void updateRestoreTimer();
 
     void addSkipNeighbors(const std::set<IpAddress> &neighbors, const std::string& port_name)
     {
@@ -404,6 +413,9 @@ private:
     MuxCfgRequest request_;
     std::set<IpAddress> standalone_tunnel_neighbors_;
     std::set<IpAddress> standalone_zero_mac_neighbors_;
+    std::set<IpPrefix> pending_tunnel_route_restores_;
+    swss::SelectableTimer *restore_timer_ = nullptr;
+    bool restore_timer_armed_ = false;
     std::map<IpAddress, std::string> skip_neighbors_;
     // NHs disabled in SAI due to slice port-affinity; MAC kept for FDB-move lookup.
     std::map<NeighborEntry, MacAddress> suppressed_neighbors_;
