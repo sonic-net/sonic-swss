@@ -74,6 +74,9 @@ StpOrch *gStpOrch;
 MuxOrch *gMuxOrch;
 IcmpOrch *gIcmpOrch;
 HFTelOrch *gHFTOrch;
+#if SAI_API_VERSION >= SAI_VERSION(1, 18, 1)
+CsigOrch *gCsigOrch;
+#endif
 ShlOrch *gShlOrch;
 EvpnMhOrch *gEvpnMhOrch;
 L2NhgOrch *gL2NhgOrch;
@@ -934,13 +937,23 @@ bool OrchDaemon::init()
     TwampOrch *twamp_orch = new TwampOrch(confDbTwampTable, stateDbTwampTable, gSwitchOrch, gPortsOrch, vrf_orch);
     m_orchList.push_back(twamp_orch);
 
+#if SAI_API_VERSION >= SAI_VERSION(1, 18, 1)
+    const vector<string> csig_tables = {
+        CFG_CSIG_PROFILE_TABLE_NAME,
+        CFG_CSIG_GLOBAL_TABLE_NAME,
+        CFG_CSIG_PORT_TABLE_NAME
+    };
+    gCsigOrch = new CsigOrch(m_configDb, m_stateDb, csig_tables, gSwitchOrch, gPortsOrch);
+    m_orchList.push_back(gCsigOrch);
+#endif
+
     if (HFTelOrch::isSupportedHFTel(gSwitchId))
     {
         const vector<string> stel_tables = {
             CFG_HIGH_FREQUENCY_TELEMETRY_PROFILE_TABLE_NAME,
             CFG_HIGH_FREQUENCY_TELEMETRY_GROUP_TABLE_NAME
         };
-        gHFTOrch = new HFTelOrch(m_configDb, m_stateDb, stel_tables);
+        gHFTOrch = new HFTelOrch(m_configDb, m_stateDb, stel_tables, gSwitchOrch);
         m_orchList.push_back(gHFTOrch);
         SWSS_LOG_NOTICE("High Frequency Telemetry is supported on this platform");
     }

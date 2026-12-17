@@ -311,7 +311,7 @@ namespace bufferorch_test
                 CFG_HIGH_FREQUENCY_TELEMETRY_PROFILE_TABLE_NAME,
                 CFG_HIGH_FREQUENCY_TELEMETRY_GROUP_TABLE_NAME
             };
-            gHFTOrch = new HFTelOrch(m_config_db.get(), m_state_db.get(), stel_tables);
+            gHFTOrch = new HFTelOrch(m_config_db.get(), m_state_db.get(), stel_tables, gSwitchOrch);
 
             ASSERT_EQ(gPortsOrch, nullptr);
             gPortsOrch = new PortsOrch(m_app_db.get(), m_state_db.get(), ports_tables, m_chassis_app_db.get());

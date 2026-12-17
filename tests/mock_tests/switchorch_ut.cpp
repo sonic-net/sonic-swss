@@ -70,6 +70,12 @@ namespace switchorch_test
     sai_object_id_t _ut_removed_switch_tunnel;
     int _ut_remove_switch_tunnel_count;
 
+    // Last SAI_SWITCH_ATTR_TAM_OBJECT_ID list written, the number of writes,
+    // and whether the next write fails.
+    vector<sai_object_id_t> _ut_tam_list;
+    int _ut_tam_list_writes;
+    bool _ut_tam_list_fail_next;
+
     sai_status_t _ut_stub_remove_switch_tunnel(_In_ sai_object_id_t switch_tunnel_id)
     {
         _ut_removed_switch_tunnel = switch_tunnel_id;
@@ -90,6 +96,16 @@ namespace switchorch_test
     {
         switch (attr[0].id)
         {
+        case SAI_SWITCH_ATTR_TAM_OBJECT_ID:
+            _ut_tam_list_writes++;
+            if (_ut_tam_list_fail_next)
+            {
+                _ut_tam_list_fail_next = false;
+                return SAI_STATUS_INSUFFICIENT_RESOURCES;
+            }
+            _ut_tam_list.assign(attr[0].value.objlist.list,
+                                attr[0].value.objlist.list + attr[0].value.objlist.count);
+            return SAI_STATUS_SUCCESS;
         case SAI_SWITCH_ATTR_VXLAN_DEFAULT_PORT:
         case SAI_SWITCH_ATTR_VXLAN_DEFAULT_ROUTER_MAC:
             _ut_vxlan_switch_attr_set_count[attr[0].id]++;
@@ -178,6 +194,9 @@ namespace switchorch_test
             _ut_vxlan_router_mac_get_fails = false;
             _ut_removed_switch_tunnel = SAI_NULL_OBJECT_ID;
             _ut_remove_switch_tunnel_count = 0;
+            _ut_tam_list.clear();
+            _ut_tam_list_writes = 0;
+            _ut_tam_list_fail_next = false;
 
             map<string, string> profile = {
                 { "SAI_VS_SWITCH_TYPE", "SAI_VS_SWITCH_TYPE_BCM56850" },
@@ -646,6 +665,68 @@ namespace switchorch_test
         EXPECT_EQ(_ut_removed_switch_tunnel, SAI_NULL_OBJECT_ID);
 
         gMacAddress = savedSwitchMac;
+        _unhook_sai_apis();
+    }
+
+    // Every owner's TAM object is written as one sorted union, so registering
+    // or unregistering one owner keeps the others bound.
+    TEST_F(SwitchOrchTest, TamRegistryWritesUnionOfOwners)
+    {
+        _hook_sai_apis();
+        initSwitchOrch();
+
+        const sai_object_id_t csig = 0x30, hftel = 0x10, sflow = 0x20;
+        ASSERT_TRUE(gSwitchOrch->registerTamObject("CsigOrch", csig));
+        EXPECT_EQ(_ut_tam_list, vector<sai_object_id_t>({csig}));
+        ASSERT_TRUE(gSwitchOrch->registerTamObject("HFTelOrch", hftel));
+        ASSERT_TRUE(gSwitchOrch->registerTamObject("SflowDropMonitor", sflow));
+        EXPECT_EQ(_ut_tam_list, vector<sai_object_id_t>({hftel, sflow, csig}));
+
+        ASSERT_TRUE(gSwitchOrch->unregisterTamObject("SflowDropMonitor"));
+        EXPECT_EQ(_ut_tam_list, vector<sai_object_id_t>({hftel, csig}));
+
+        // Re-registering an owner replaces its object.
+        ASSERT_TRUE(gSwitchOrch->registerTamObject("CsigOrch", 0x40));
+        EXPECT_EQ(_ut_tam_list, vector<sai_object_id_t>({hftel, 0x40}));
+
+        ASSERT_TRUE(gSwitchOrch->unregisterTamObject("CsigOrch"));
+        ASSERT_TRUE(gSwitchOrch->unregisterTamObject("HFTelOrch"));
+        EXPECT_TRUE(_ut_tam_list.empty());
+
+        _unhook_sai_apis();
+    }
+
+    // A failed SAI write leaves the registry as it was, so the next write
+    // neither includes the rejected owner nor drops the retained one.
+    TEST_F(SwitchOrchTest, TamRegistryRollsBackOnSaiFailure)
+    {
+        _hook_sai_apis();
+        initSwitchOrch();
+
+        ASSERT_TRUE(gSwitchOrch->registerTamObject("HFTelOrch", 0x10));
+
+        _ut_tam_list_fail_next = true;
+        EXPECT_FALSE(gSwitchOrch->registerTamObject("CsigOrch", 0x30));
+        EXPECT_EQ(_ut_tam_list, vector<sai_object_id_t>({0x10}));
+
+        _ut_tam_list_fail_next = true;
+        EXPECT_FALSE(gSwitchOrch->unregisterTamObject("HFTelOrch"));
+
+        ASSERT_TRUE(gSwitchOrch->registerTamObject("SflowDropMonitor", 0x20));
+        EXPECT_EQ(_ut_tam_list, vector<sai_object_id_t>({0x10, 0x20}));
+
+        _unhook_sai_apis();
+    }
+
+    TEST_F(SwitchOrchTest, TamRegistryIgnoresNullObjectAndUnknownOwner)
+    {
+        _hook_sai_apis();
+        initSwitchOrch();
+
+        EXPECT_FALSE(gSwitchOrch->registerTamObject("CsigOrch", SAI_NULL_OBJECT_ID));
+        EXPECT_TRUE(gSwitchOrch->unregisterTamObject("CsigOrch"));
+        EXPECT_EQ(_ut_tam_list_writes, 0);
+
         _unhook_sai_apis();
     }
 }
