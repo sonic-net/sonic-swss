@@ -208,7 +208,12 @@ std::map<int, gearbox_phy_t> GearboxUtils::loadPhyMap(Table *gearboxTable)
     return gearboxPhyMap;
 }
 
-std::map<int, gearbox_interface_t> GearboxUtils::loadInterfaceMap(Table *gearboxTable)
+/*
+ * Load gearbox interface records from APPL_DB, keyed by alias to support breakout ports
+ * where multiple interfaces share the same numeric index. Falls back to the numeric
+ * index as key when no alias is configured.
+ */
+std::map<std::string, gearbox_interface_t> GearboxUtils::loadInterfaceMap(Table *gearboxTable)
 {
     std::vector<FieldValueTuple> ovalues;
     std::tuple <std::string, std::string, std::string> keyt;
@@ -235,10 +240,21 @@ std::map<int, gearbox_interface_t> GearboxUtils::loadInterfaceMap(Table *gearbox
             gearboxTable->get(k, ovalues);
             for (auto &val : ovalues)
             {
-                if (val.first == "index")
+                // name and alias identify the interface for breakout configs
+                // where multiple interfaces share the same numeric index.
+                if (val.first == "name")
+                {
+                    interface.name = val.second;
+                }
+                else if (val.first == "alias")
+                {
+                    interface.alias = val.second;
+                    SWSS_LOG_DEBUG("BOX alias = %s", interface.alias.c_str());
+                }
+                else if (val.first == "index")
                 {
                     interface.index = std::stoi(val.second);
-                    SWSS_LOG_DEBUG("BOX interface = %d", interface.index);
+                    SWSS_LOG_DEBUG("BOX index = %d", interface.index);
                 }
                 else if (val.first == "phy_id")
                 {
@@ -279,7 +295,12 @@ std::map<int, gearbox_interface_t> GearboxUtils::loadInterfaceMap(Table *gearbox
                     interface.tx_firs[val.first] = val.second;
                 }
             }
-            gearboxInterfaceMap[interface.index] = interface;
+            // Use alias as map key so breakout interfaces with shared indices
+            // remain distinct; fall back to numeric index for legacy configs
+            std::string key = interface.alias.empty()
+                ? std::to_string(interface.index)
+                : interface.alias;
+            gearboxInterfaceMap[key] = interface;
         }
     }
 
@@ -353,7 +374,12 @@ std::map<int, gearbox_lane_t> GearboxUtils::loadLaneMap(Table *gearboxTable)
     return gearboxLaneMap;
 }
 
-std::map<int, gearbox_port_t> GearboxUtils::loadPortMap(Table *gearboxTable)
+/*
+ * Load gearbox port configuration from APPL_DB, keyed by alias (or index as fallback).
+ * Each "ports" record is parsed into a gearbox_port_t with system-side, line-side, and
+ * advertisement attributes.
+ */
+std::map<std::string, gearbox_port_t> GearboxUtils::loadPortMap(Table *gearboxTable)
 {
     std::vector<FieldValueTuple> ovalues;
     std::tuple <std::string, std::string, std::string> keyt;
@@ -380,7 +406,18 @@ std::map<int, gearbox_port_t> GearboxUtils::loadPortMap(Table *gearboxTable)
             gearboxTable->get(k, ovalues);
             for (auto &val : ovalues)
             {
-                if (val.first == "index")
+                // name and alias identify the port for breakout configs
+                // where multiple ports share the same numeric index.
+                if (val.first == "name")
+                {
+                    port.name = val.second;
+                }
+                else if (val.first == "alias")
+                {
+                    port.alias = val.second;
+                    SWSS_LOG_DEBUG("BOX port alias = %s", port.alias.c_str());
+                }
+                else if (val.first == "index")
                 {
                     port.index = std::stoi(val.second);
                 }
@@ -473,7 +510,12 @@ std::map<int, gearbox_port_t> GearboxUtils::loadPortMap(Table *gearboxTable)
                     port.line_adver_media_type = val.second;
                 }
             }
-            gearboxPortMap[port.index] = port;
+            // Use alias as map key so breakout ports with shared indices
+            // remain distinct; fall back to numeric index for legacy configs.
+            std::string key = port.alias.empty()
+                ? std::to_string(port.index)
+                : port.alias;
+            gearboxPortMap[key] = port;
         }
     }
     return gearboxPortMap;
