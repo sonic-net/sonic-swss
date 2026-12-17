@@ -3924,28 +3924,37 @@ namespace aclorch_test
         );
         ASSERT_NE(orch->getAclTable(aclTableName), nullptr);
 
-        // Create ACL rule with INNER_SRC_IPV6 match
-        orch->doAclRuleTask(
-            deque<KeyOpFieldsValuesTuple>(
-                {
+        const vector<pair<string, string>> matches = {
+            { "2001:db8::/32", "2001:db8::&mask:ffff:ffff::" },
+            { "2001:db8::1/128", "2001:db8::1&mask:ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" },
+            { "2001:db8::1", "2001:db8::1&mask:ffff:ffff:ffff:ffff:ffff:ffff:ffff:ffff" },
+        };
+        for (const auto& match : matches)
+        {
+            SCOPED_TRACE(match.first);
+            orch->doAclRuleTask(
+                deque<KeyOpFieldsValuesTuple>(
                     {
-                        aclTableName + "|" + aclRuleName,
-                        SET_COMMAND,
                         {
-                            { RULE_PRIORITY, "100" },
-                            { MATCH_INNER_SRC_IPV6, "2001:db8::/32" },
-                            { MATCH_TUNNEL_VNI, "1000" },
-                            { ACTION_PACKET_ACTION, PACKET_ACTION_DROP },
+                            aclTableName + "|" + aclRuleName,
+                            SET_COMMAND,
+                            {
+                                { RULE_PRIORITY, "100" },
+                                { MATCH_INNER_SRC_IPV6, match.first },
+                                { MATCH_TUNNEL_VNI, "1000" },
+                                { ACTION_PACKET_ACTION, PACKET_ACTION_DROP },
+                            }
                         }
                     }
-                }
-            )
-        );
-        ASSERT_NE(orch->getAclRule(aclTableName, aclRuleName), nullptr);
-
-        auto rule = orch->getAclRule(aclTableName, aclRuleName);
-        ASSERT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_PRIORITY), "100");
-        ASSERT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_FIELD_TUNNEL_VNI), "1000&mask:0xffffffff");
+                )
+            );
+            auto rule = orch->getAclRule(aclTableName, aclRuleName);
+            ASSERT_NE(rule, nullptr);
+            EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_PRIORITY), "100");
+            EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_FIELD_TUNNEL_VNI), "1000&mask:0xffffffff");
+            EXPECT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_FIELD_INNER_SRC_IPV6), match.second);
+            ASSERT_TRUE(orch->m_aclOrch->removeAclRule(aclTableName, aclRuleName));
+        }
 
         // Validate that an invalid IPv4 address is rejected for INNER_SRC_IPV6
         orch->doAclRuleTask(
@@ -3967,7 +3976,8 @@ namespace aclorch_test
         ASSERT_EQ(orch->getAclRule(aclTableName, "INNER_IPV6_RULE_INVALID"), nullptr);
 
         // Cleanup
-        ASSERT_TRUE(orch->m_aclOrch->removeAclRule(aclTableName, aclRuleName));
+        orch->doAclTableTask(deque<KeyOpFieldsValuesTuple>({ { aclTableName, DEL_COMMAND, {} } }));
+        ASSERT_EQ(orch->getAclTable(aclTableName), nullptr);
     }
     struct UnderlayDscpAclTest : public AclOrchTest
     {
