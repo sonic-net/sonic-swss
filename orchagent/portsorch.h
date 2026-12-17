@@ -438,6 +438,7 @@ private:
 
     void doTask(NotificationConsumer &consumer);
     void handleNotification(NotificationConsumer &consumer, KeyOpFieldsValuesTuple& entry);
+    void informNextHopsOfPortStateBatch(const std::deque<KeyOpFieldsValuesTuple> &entries);
     void doTask(swss::SelectableTimer &timer);
 
     void removePortFromLanesMap(string alias);

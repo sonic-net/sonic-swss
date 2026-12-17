@@ -10019,9 +10019,98 @@ void PortsOrch::doTask(NotificationConsumer &consumer)
     std::deque<KeyOpFieldsValuesTuple> entries;
     consumer.pops(entries);
 
+    if (&consumer == m_portStatusNotificationConsumer)
+    {
+        informNextHopsOfPortStateBatch(entries);
+    }
+
     for (auto& entry : entries)
     {
         handleNotification(consumer, entry);
+    }
+}
+
+/*
+ * Update next hops for all ports whose oper status changes in this batch of
+ * port_state_change notifications, before the per-port handling below.
+ * Next hop group members of down ports are removed in one bulk operation
+ * instead of one SAI call per member per port, and this happens before the
+ * host interface and STATE_DB updates of the batch. The per-port
+ * updatePortOperStatus() call then finds the next hops already in the final
+ * state and does not change them again.
+ */
+void PortsOrch::informNextHopsOfPortStateBatch(const std::deque<KeyOpFieldsValuesTuple> &entries)
+{
+    SWSS_LOG_ENTER();
+
+    /* alias -> (port as known before this batch, last status in this batch) */
+    std::map<std::string, std::pair<Port, sai_port_oper_status_t>> last_status;
+
+    for (const auto &entry : entries)
+    {
+        if (kfvOp(entry) != "port_state_change")
+        {
+            continue;
+        }
+
+        uint32_t count;
+        sai_port_oper_status_notification_t *portoperstatus = nullptr;
+        sai_deserialize_port_oper_status_ntf(kfvKey(entry), count, &portoperstatus);
+
+        for (uint32_t i = 0; i < count; i++)
+        {
+            Port port;
+            if (!getPort(portoperstatus[i].port_id, port) || port.m_type == Port::TUNNEL)
+            {
+                continue;
+            }
+
+            auto it = last_status.find(port.m_alias);
+            if (it == last_status.end())
+            {
+                last_status.emplace(port.m_alias, std::make_pair(port, portoperstatus[i].port_state));
+            }
+            else
+            {
+                it->second.second = portoperstatus[i].port_state;
+            }
+        }
+
+        sai_deserialize_free_port_oper_status_ntf(count, portoperstatus);
+    }
+
+    vector<string> down_aliases;
+    vector<string> up_aliases;
+    for (const auto &it : last_status)
+    {
+        const Port &port = it.second.first;
+        sai_port_oper_status_t status = it.second.second;
+        if (status == port.m_oper_status)
+        {
+            continue;
+        }
+
+        auto &aliases = (status == SAI_PORT_OPER_STATUS_UP) ? up_aliases : down_aliases;
+        aliases.push_back(port.m_alias);
+        aliases.insert(aliases.end(), port.m_child_ports.begin(), port.m_child_ports.end());
+    }
+
+    if (!down_aliases.empty())
+    {
+        SWSS_LOG_NOTICE("Updating next hops of %zu interfaces going down", down_aliases.size());
+        if (!gNeighOrch->ifChangeInformNextHops(down_aliases, false))
+        {
+            SWSS_LOG_WARN("Inform nexthop operation failed for some interfaces going down");
+        }
+    }
+
+    if (!up_aliases.empty())
+    {
+        SWSS_LOG_NOTICE("Updating next hops of %zu interfaces going up", up_aliases.size());
+        if (!gNeighOrch->ifChangeInformNextHops(up_aliases, true))
+        {
+            SWSS_LOG_WARN("Inform nexthop operation failed for some interfaces going up");
+        }
     }
 }
 
