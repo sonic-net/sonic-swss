@@ -1631,7 +1631,10 @@ bool AclRule::removeRule()
 
     decreaseNextHopRefCount();
 
-    return true;
+    auto res = removeRanges();
+    m_ranges.clear();
+
+    return res;
 }
 
 bool AclRule::remove()
