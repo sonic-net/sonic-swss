@@ -212,6 +212,22 @@ class GitHub:
                         pull["base"]["ref"] == BASE_BRANCH and
                         sha in (pull["head"]["sha"],
                                 pull.get("merge_commit_sha"))):
+                    found = True
+                    yield pull
+            if len(pulls) < 100:
+                break
+            page += 1
+        if found:
+            return
+        # Fork PR commits are absent from both the event payload and the
+        # commit-to-PR association, so match open PR heads directly.
+        page = 1
+        while True:
+            pulls = self.request(
+                f"{repo_url}/pulls?state=open&base={BASE_BRANCH}"
+                f"&per_page=100&page={page}")
+            for pull in pulls:
+                if sha in (pull["head"]["sha"], pull.get("merge_commit_sha")):
                     yield pull
             if len(pulls) < 100:
                 return
