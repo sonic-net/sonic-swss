@@ -1339,12 +1339,16 @@ TEST_F(HwsflowSessionTest, VoqSessionExportsThroughTheRecircPortWithTheRouterMac
         ASSERT_TRUE(state.hget(name, "dst_mac", value));
         EXPECT_EQ(value, gMacAddress.to_string());
 
-        // A new next hop keeps the recirc port and the router MAC.
+        // A new next hop keeps the recirc port and the router MAC. An HWSFLOW session sends no set.
         session.neighborInfo.portId = portOid("Ethernet4");
         session.neighborInfo.mac = MacAddress("00:11:22:33:44:66");
         ASSERT_TRUE(gMirrorOrch->updateSessionDstPort(name, session));
         ASSERT_TRUE(gMirrorOrch->updateSessionDstMac(name, session));
-        ASSERT_EQ(g_mirror_sets.size(), 2u);
+        ASSERT_EQ(g_mirror_sets.size(), session.type == MIRROR_SESSION_HWSFLOW ? 0u : 2u);
+        ASSERT_TRUE(state.hget(name, "monitor_port", value));
+        EXPECT_EQ(value, "Ethernet12");
+        ASSERT_TRUE(state.hget(name, "dst_mac", value));
+        EXPECT_EQ(value, gMacAddress.to_string());
         for (const auto& attr : g_mirror_sets)
         {
             if (attr.id == SAI_MIRROR_SESSION_ATTR_MONITOR_PORT)

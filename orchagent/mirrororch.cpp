@@ -1506,9 +1506,16 @@ bool MirrorOrch::updateSessionDstMac(const string& name, MirrorEntry& session)
 
     assert(session.sessionId != SAI_NULL_OBJECT_ID);
 
+    if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_HWSFLOW))
+    {
+        session.programmedDestination.mac = session.neighborInfo.mac;
+        setSessionState(name, session, MIRROR_SESSION_DST_MAC_ADDRESS);
+        return true;
+    }
+
     sai_attribute_t attr;
     attr.id = SAI_MIRROR_SESSION_ATTR_DST_MAC_ADDRESS;
-    if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN || session.type == MIRROR_SESSION_HWSFLOW))
+    if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN))
     {
          memcpy(attr.value.mac, gMacAddress.getMac(), sizeof(sai_mac_t));
     } else
@@ -2225,13 +2232,20 @@ bool MirrorOrch::updateSessionDstPort(const string& name, MirrorEntry& session)
     }
     assert(session.sessionId != SAI_NULL_OBJECT_ID);
 
+    if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_HWSFLOW))
+    {
+        session.programmedDestination.portId = session.neighborInfo.portId;
+        setSessionState(name, session, MIRROR_SESSION_MONITOR_PORT);
+        return true;
+    }
+
     Port port;
     m_portsOrch->getPort(session.neighborInfo.portId, port);
 
     sai_attribute_t attr;
     attr.id = SAI_MIRROR_SESSION_ATTR_MONITOR_PORT;
     // Set monitor port to recirc port in voq switch.
-    if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN || session.type == MIRROR_SESSION_HWSFLOW))
+    if ((gMySwitchType == "voq") && (session.type == MIRROR_SESSION_ERSPAN))
     {
          if (!m_portsOrch->getRecircPort(port, Port::Role::Rec))
          {
