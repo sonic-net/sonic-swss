@@ -224,6 +224,64 @@ bool NbrMgr::setNeighbor(const string& alias, const IpAddress& ip, const MacAddr
     return send_message(m_nl_sock, msg);
 }
 
+bool NbrMgr::delNeighbor(const string& alias, const IpAddress& ip)
+{
+    SWSS_LOG_ENTER();
+
+    struct nl_msg *msg = nlmsg_alloc();
+    if (!msg)
+    {
+        SWSS_LOG_ERROR("Netlink message alloc failed for '%s'", ip.to_string().c_str());
+        return false;
+    }
+
+    auto flags = (NLM_F_REQUEST | NLM_F_ACK);
+
+    struct nlmsghdr *hdr = nlmsg_put(msg, NL_AUTO_PORT, NL_AUTO_SEQ, RTM_DELNEIGH, 0, flags);
+    if (!hdr)
+    {
+        SWSS_LOG_ERROR("Netlink message header alloc failed for '%s'", ip.to_string().c_str());
+        nlmsg_free(msg);
+        return false;
+    }
+
+    struct ndmsg *nd_msg = static_cast<struct ndmsg *>
+                           (nlmsg_reserve(msg, sizeof(struct ndmsg), NLMSG_ALIGNTO));
+    if (!nd_msg)
+    {
+        SWSS_LOG_ERROR("Netlink ndmsg reserve failed for '%s'", ip.to_string().c_str());
+        nlmsg_free(msg);
+        return false;
+    }
+
+    memset(nd_msg, 0, sizeof(struct ndmsg));
+
+    nd_msg->ndm_ifindex = if_nametoindex(alias.c_str());
+
+    auto ip_addr = ip.getIp();
+    int rc;
+
+    if (ip.isV4())
+    {
+        nd_msg->ndm_family = AF_INET;
+        rc = nla_put(msg, NDA_DST, sizeof(struct in_addr), &ip_addr.ip_addr.ipv4_addr);
+    }
+    else
+    {
+        nd_msg->ndm_family = AF_INET6;
+        rc = nla_put(msg, NDA_DST, sizeof(struct in6_addr), &ip_addr.ip_addr.ipv6_addr);
+    }
+
+    if (rc < 0)
+    {
+        SWSS_LOG_ERROR("Netlink rtattr (IP) failed for '%s'", ip.to_string().c_str());
+        nlmsg_free(msg);
+        return false;
+    }
+
+    return send_message(m_nl_sock, msg);
+}
+
 bool NbrMgr::setFailedNeighborIncomplete(const string& alias, const IpAddress& ip)
 {
     SWSS_LOG_ENTER();
@@ -528,7 +586,14 @@ void NbrMgr::doSetNeighTask(Consumer &consumer)
         }
         else if (op == DEL_COMMAND)
         {
-            SWSS_LOG_NOTICE("Not yet implemented, key '%s'", kfvKey(t).c_str());
+            if (!delNeighbor(alias, ip))
+            {
+                SWSS_LOG_ERROR("Neigh entry delete failed for '%s'", kfvKey(t).c_str());
+            }
+            else
+            {
+                SWSS_LOG_NOTICE("Neigh entry deleted for '%s'", kfvKey(t).c_str());
+            }
         }
         else
         {

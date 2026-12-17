@@ -1,5 +1,6 @@
 #include "gtest/gtest.h"
 #include <iostream>
+#include <arpa/inet.h>
 #include <netlink/netlink.h>
 #include <netlink/msg.h>
 #include <linux/neighbour.h>
@@ -17,6 +18,8 @@ struct CapturedNeighborRequest
     unsigned int neighborFlags;
     int family;
     int messageFlags;
+    int messageType;
+    std::string dst;
 };
 
 static std::vector<CapturedNeighborRequest> capturedNeighborRequests;
@@ -48,8 +51,16 @@ int __wrap_nl_send_auto(struct nl_sock *sk, struct nl_msg *msg)
 {
     struct nlmsghdr *hdr = nlmsg_hdr(msg);
     struct ndmsg *nd = static_cast<struct ndmsg *>(NLMSG_DATA(hdr));
+    std::string dst;
+    struct nlattr *dstAttr = nlmsg_find_attr(hdr, sizeof(struct ndmsg), NDA_DST);
+    if (dstAttr)
+    {
+        char buf[INET6_ADDRSTRLEN] = {0};
+        inet_ntop(nd->ndm_family, nla_data(dstAttr), buf, sizeof(buf));
+        dst = buf;
+    }
     capturedNeighborRequests.push_back(
-        {nd->ndm_state, nd->ndm_flags, nd->ndm_family, hdr->nlmsg_flags});
+        {nd->ndm_state, nd->ndm_flags, nd->ndm_family, hdr->nlmsg_flags, hdr->nlmsg_type, dst});
     operationOrder.push_back("netlink");
     return mockNlSendResult;
 }
@@ -344,6 +355,64 @@ namespace nbrmgr_ut
         EXPECT_TRUE(capturedNeighborRequests.empty());
         EXPECT_TRUE(mockCallArgs.empty());
         EXPECT_FALSE(hasPendingFailedNeighborTask(nbrmgr));
+    }
+
+    /*
+     * Deleting a CONFIG_DB NEIGH key removes the static neighbor from the kernel.
+     * The DEL does not carry the MAC, so the netlink request only names the
+     * interface and the address.
+     */
+    TEST_F(NbrMgrTest, DeleteStaticNeighbor)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        swss::Table stateIntfTable(m_state_db.get(), STATE_INTERFACE_TABLE_NAME);
+        stateIntfTable.set("Ethernet0", {{"vrf", ""}});
+
+        auto consumer = dynamic_cast<Consumer *>(nbrmgr.getExecutor(CFG_NEIGH_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync(std::deque<swss::KeyOpFieldsValuesTuple>{
+            {"Ethernet0|10.10.1.5", SET_COMMAND, {{"neigh", "02:11:22:33:44:05"}, {"family", "IPv4"}}},
+            {"Ethernet0|FC00::5", SET_COMMAND, {{"neigh", "02:11:22:33:44:06"}, {"family", "IPv6"}}}});
+        nbrmgr.doTask();
+        ASSERT_EQ(capturedNeighborRequests.size(), 2u);
+        capturedNeighborRequests.clear();
+
+        consumer->addToSync(std::deque<swss::KeyOpFieldsValuesTuple>{
+            {"Ethernet0|10.10.1.5", DEL_COMMAND, {}},
+            {"Ethernet0|FC00::5", DEL_COMMAND, {}}});
+        nbrmgr.doTask();
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 2u);
+        EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_DELNEIGH);
+        EXPECT_EQ(capturedNeighborRequests[0].family, AF_INET);
+        EXPECT_EQ(capturedNeighborRequests[0].dst, "10.10.1.5");
+        EXPECT_EQ(capturedNeighborRequests[1].messageType, RTM_DELNEIGH);
+        EXPECT_EQ(capturedNeighborRequests[1].family, AF_INET6);
+        EXPECT_EQ(capturedNeighborRequests[1].dst, "fc00::5");
+        EXPECT_TRUE(consumer->m_toSync.empty());
+    }
+
+    /*
+     * A failed netlink send of the delete is logged and the task is dropped,
+     * so that nbrmgrd does not retry it forever.
+     */
+    TEST_F(NbrMgrTest, DeleteStaticNeighborSendFailureIsDropped)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        auto consumer = dynamic_cast<Consumer *>(nbrmgr.getExecutor(CFG_NEIGH_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        mockNlSendResult = -NLE_FAILURE;
+        consumer->addToSync(std::deque<swss::KeyOpFieldsValuesTuple>{
+            {"Ethernet0|10.10.1.5", DEL_COMMAND, {}}});
+        nbrmgr.doTask();
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_DELNEIGH);
+        EXPECT_TRUE(consumer->m_toSync.empty());
     }
 
     TEST_F(NbrMgrTest, DoesNotSubscribeToFailedNeighborTableOnNonDualTor)
