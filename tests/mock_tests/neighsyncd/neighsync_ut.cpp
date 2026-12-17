@@ -7,13 +7,23 @@
 #include <net/if.h>
 #include <netlink/addr.h>
 #include <netlink/msg.h>
+#include <netlink/route/link.h>
 #include <netlink/route/neighbour.h>
 #include <string>
 #include <vector>
 
 #include "../mock_table.h"
 #include "linkcache.h"
+#include "dbconnector.h"
+#include "producerstatetable.h"
+#include "subscriberstatetable.h"
+#include "netmsg.h"
+#include "warmRestartAssist.h"
+
+// Limit private-member access to NeighSync rather than its dependencies.
+#define private public
 #include "neighsyncd/neighsync.h"
+#undef private
 #include "redisutility.h"
 
 using namespace swss;
@@ -130,6 +140,7 @@ class NeighSyncTest : public ::testing::Test
     {
         Table peerSwitchTable(m_configDb.get(), CFG_PEER_SWITCH_TABLE_NAME);
         peerSwitchTable.set("peer_switch_hostname", {{"address_ipv4", "10.0.0.1"}});
+        m_sync->m_isDualToR = true;
     }
 
     bool failedNeighborExists(const std::string& ip, std::vector<FieldValueTuple>* fields = nullptr)
@@ -155,6 +166,34 @@ class NeighSyncTest : public ::testing::Test
         }
 
         return false;
+    }
+
+    // the neighbor's interface (lo, see createNeighbor) becomes a VLAN bound to the given VRF
+    void bindNeighborInterfaceToVrf(const std::string& vrf)
+    {
+        const int vrfIndex = 4242;
+        struct nl_cache *cache = nullptr;
+        ASSERT_EQ(nl_cache_alloc_name("route/link", &cache), 0);
+
+        struct rtnl_link *vlan = rtnl_link_alloc();
+        rtnl_link_set_ifindex(vlan, static_cast<int>(if_nametoindex("lo")));
+        rtnl_link_set_name(vlan, mockInterfaceName.c_str());
+        rtnl_link_set_master(vlan, vrfIndex);
+        ASSERT_EQ(nl_cache_add(cache, OBJ_CAST(vlan)), 0);
+        rtnl_link_put(vlan);
+
+        struct rtnl_link *master = rtnl_link_alloc();
+        rtnl_link_set_ifindex(master, vrfIndex);
+        rtnl_link_set_name(master, vrf.c_str());
+        ASSERT_EQ(nl_cache_add(cache, OBJ_CAST(master)), 0);
+        rtnl_link_put(master);
+
+        if (m_sync->m_link_cache)
+        {
+            nl_cache_free(m_sync->m_link_cache);
+        }
+        m_sync->m_link_cache = cache;
+        m_sync->m_isEvpnNvoExist = true;
     }
 
     std::shared_ptr<DBConnector> m_appDb;
@@ -247,6 +286,53 @@ TEST_F(NeighSyncTest, RemovesFailedNeighborEntryWhenDeleted)
     EXPECT_FALSE(failedNeighborExists("2001:db8::5"));
 }
 
+TEST_F(NeighSyncTest, RemovesFailedNeighborEntryWhenDeletedBeforeConsumed)
+{
+    enableDualTor();
+    auto failed = createNeighbor(AF_INET6, "2001:db8::8", NUD_FAILED);
+    ASSERT_TRUE(failed.get() != nullptr);
+    m_sync->onMsg(RTM_NEWNEIGH, reinterpret_cast<struct nl_object *>(failed.get()));
+
+    // Deleting a resolved neighbor reports NUD_FAILED immediately followed by
+    // RTM_DELNEIGH, before nbrmgrd consumes the published entry. The mock
+    // producer writes straight to the table, so hide the entry to model that.
+    Table failedNeighborTable(m_appDb.get(), APP_NEIGH_FAILED_TABLE_NAME);
+    failedNeighborTable.del("Vlan1000:2001:db8::8");
+    ASSERT_FALSE(failedNeighborExists("2001:db8::8"));
+    testing_db::resetOperationCounters();
+
+    auto deleted = createNeighbor(AF_INET6, "2001:db8::8", NUD_FAILED);
+    ASSERT_TRUE(deleted.get() != nullptr);
+    m_sync->onMsg(RTM_DELNEIGH, reinterpret_cast<struct nl_object *>(deleted.get()));
+
+    EXPECT_EQ(testing_db::getProducerDelCount(APP_NEIGH_FAILED_TABLE_NAME), 1u);
+}
+
+TEST_F(NeighSyncTest, DoesNotRemoveMissingFailedNeighborEntryWhenResolved)
+{
+    enableDualTor();
+    testing_db::resetOperationCounters();
+
+    auto reachable = createNeighbor(AF_INET6, "2001:db8::9", NUD_REACHABLE);
+    ASSERT_TRUE(reachable.get() != nullptr);
+    m_sync->onMsg(RTM_NEWNEIGH, reinterpret_cast<struct nl_object *>(reachable.get()));
+
+    EXPECT_EQ(testing_db::getProducerDelCount(APP_NEIGH_FAILED_TABLE_NAME), 0u);
+}
+
+TEST_F(NeighSyncTest, DoesNotRemoveMissingFailedNeighborEntryOnNonVlanDelete)
+{
+    enableDualTor();
+    mockInterfaceName = "PortChannel101";
+    testing_db::resetOperationCounters();
+
+    auto deleted = createNeighbor(AF_INET6, "2001:db8:3::2", NUD_FAILED);
+    ASSERT_TRUE(deleted.get() != nullptr);
+    m_sync->onMsg(RTM_DELNEIGH, reinterpret_cast<struct nl_object *>(deleted.get()));
+
+    EXPECT_EQ(testing_db::getProducerDelCount(APP_NEIGH_FAILED_TABLE_NAME), 0u);
+}
+
 TEST_F(NeighSyncTest, DoesNotPublishFailedIpv6NeighborWithoutDualTor)
 {
     auto neigh = createNeighbor(AF_INET6, "2001:db8::6", NUD_FAILED);
@@ -285,3 +371,46 @@ TEST_F(NeighSyncTest, RemovesStaleFailedNeighborOnNonVlanInterface)
 }
 
 } // namespace
+
+TEST_F(NeighSyncTest, KeepsEvpnRemoteHostRouteForRemoteNeighbor)
+{
+    ASSERT_NO_FATAL_FAILURE(bindNeighborInterfaceToVrf("Vrf1"));
+
+    ProducerStateTable routeTable(m_pipeline.get(), APP_ROUTE_TABLE_NAME);
+    routeTable.set("Vrf1:10.1.0.5", {{"nexthop", "2.2.2.2"}, {"vni_label", "1000"}});
+
+    // zebra installs a remote host's neighbor as NOARP and externally learned
+    auto neigh = createNeighbor(AF_INET, "10.1.0.5", NUD_NOARP);
+    ASSERT_TRUE(neigh.get() != nullptr);
+    rtnl_neigh_set_flags(neigh.get(), NTF_EXT_LEARNED);
+
+    m_sync->onMsg(RTM_NEWNEIGH, reinterpret_cast<struct nl_object *>(neigh.get()));
+
+    std::vector<FieldValueTuple> values;
+    Table appRouteTable(m_appDb.get(), APP_ROUTE_TABLE_NAME);
+    EXPECT_TRUE(appRouteTable.get("Vrf1:10.1.0.5", values));
+
+    Table appNeighTable(m_appDb.get(), APP_NEIGH_TABLE_NAME);
+    EXPECT_TRUE(appNeighTable.get("Vlan1000:10.1.0.5", values));
+}
+
+TEST_F(NeighSyncTest, DeletesEvpnHostRouteForLocalNeighbor)
+{
+    ASSERT_NO_FATAL_FAILURE(bindNeighborInterfaceToVrf("Vrf1"));
+
+    ProducerStateTable routeTable(m_pipeline.get(), APP_ROUTE_TABLE_NAME);
+    routeTable.set("Vrf1:10.1.0.6", {{"nexthop", "2.2.2.2"}, {"vni_label", "1000"}});
+
+    // a host that turned local
+    auto local = createNeighbor(AF_INET, "10.1.0.6", NUD_REACHABLE);
+    ASSERT_TRUE(local.get() != nullptr);
+    rtnl_neigh_set_flags(local.get(), NTF_EXT_LEARNED);
+    m_sync->onMsg(RTM_NEWNEIGH, reinterpret_cast<struct nl_object *>(local.get()));
+
+    std::vector<FieldValueTuple> values;
+    Table appRouteTable(m_appDb.get(), APP_ROUTE_TABLE_NAME);
+    EXPECT_FALSE(appRouteTable.get("Vrf1:10.1.0.6", values));
+
+    Table appNeighTable(m_appDb.get(), APP_NEIGH_TABLE_NAME);
+    EXPECT_TRUE(appNeighTable.get("Vlan1000:10.1.0.6", values));
+}

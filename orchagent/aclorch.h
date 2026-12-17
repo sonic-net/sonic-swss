@@ -83,6 +83,7 @@
 #define ACTION_COUNTER                      "COUNTER"
 #define ACTION_META_DATA                    "META_DATA_ACTION"
 #define ACTION_DSCP                         "DSCP_ACTION"
+#define ACTION_TC                           "TC_ACTION"
 #define ACTION_INNER_SRC_MAC_REWRITE_ACTION "INNER_SRC_MAC_REWRITE_ACTION"
 #define ACTION_POLICER_ACTION               "POLICER_ACTION"
 
@@ -486,6 +487,7 @@ public:
 
     bool validateAddAction(string attr_name, string attr_value);
     bool validate();
+    bool remove() override;
     void onUpdate(SubjectType, void *) override;
     uint32_t getDscpValue() const;
     uint32_t getMetadata() const;
@@ -591,6 +593,7 @@ public:
             DTelOrch                *m_dTelOrch = NULL);
     ~AclOrch();
     void update(SubjectType, void *);
+    void onWarmBootEnd() override;
 
     sai_object_id_t getTableById(string table_id);
     const AclTable* getTableByOid(sai_object_id_t oid) const;
@@ -737,6 +740,7 @@ private:
     acl_capabilities_t m_aclCapabilities;
     acl_action_enum_values_capabilities_t m_aclEnumActionCapabilities;
     FlexCounterManager m_flex_counter_manager;
+    bool m_isWarmRestoreStage = false;
 };
 
 #endif /* SWSS_ACLORCH_H */

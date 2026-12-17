@@ -15,6 +15,7 @@
 #include "directory.h"
 #include "saihelper.h"
 #include "policerorch.h"
+#include "warm_restart.h"
 
 using namespace std;
 using namespace swss;
@@ -23,7 +24,7 @@ map<acl_range_properties_t, AclRange*> AclRange::m_ranges;
 sai_uint32_t AclRule::m_minPriority = 0;
 sai_uint32_t AclRule::m_maxPriority = 0;
 
-swss::DBConnector AclOrch::m_countersDb("COUNTERS_DB", 0);
+swss::DBConnector AclOrch::m_countersDb("COUNTERS_DB", 0, false, "", true);
 swss::Table AclOrch::m_countersTable(&m_countersDb, "COUNTERS");
 
 extern sai_acl_api_t*    sai_acl_api;
@@ -116,7 +117,8 @@ static acl_rule_attr_lookup_t aclL3ActionLookup =
     { ACTION_REDIRECT_ACTION,                  SAI_ACL_ENTRY_ATTR_ACTION_REDIRECT },
     { ACTION_DO_NOT_NAT_ACTION,                SAI_ACL_ENTRY_ATTR_ACTION_NO_NAT },
     { ACTION_DISABLE_TRIM,                     SAI_ACL_ENTRY_ATTR_ACTION_PACKET_TRIM_DISABLE },
-    { ACTION_POLICER_ACTION,                   SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER }
+    { ACTION_POLICER_ACTION,                   SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER },
+    { ACTION_TC,                               SAI_ACL_ENTRY_ATTR_ACTION_SET_TC }
 };
 
 static acl_rule_attr_lookup_t aclInnerActionLookup =
@@ -1308,7 +1310,7 @@ bool AclRule::validateAddMatch(string attr_name, string attr_value)
         else if (attr_name == MATCH_METADATA)
         {
             matchData.data.u32 = to_uint<uint32_t>(attr_value);
-            matchData.mask.u32 = 0xFFFFFFFF;
+            matchData.mask.u32 = m_pAclOrch->getAclMetaDataMax();
 
             if (matchData.data.u32 < m_pAclOrch->getAclMetaDataMin() || matchData.data.u32 > m_pAclOrch->getAclMetaDataMax())
             {
@@ -1369,7 +1371,7 @@ bool AclRule::processPendingIpFields()
         sai_acl_field_data_t matchData{};
         matchData.enable = true;
 
-        bool isV6 = (field == MATCH_SRC_IPV6 || field == MATCH_DST_IPV6);
+        bool isV6 = (field == MATCH_SRC_IPV6 || field == MATCH_DST_IPV6 || field == MATCH_INNER_SRC_IPV6);
 
         try
         {
@@ -2014,6 +2016,10 @@ shared_ptr<AclRule> AclRule::makeShared(AclOrch *acl, MirrorOrch *mirror, DTelOr
         {
             return make_shared<AclRuleUnderlaySetDscp>(acl, rule, table, m_metadataMgr);
         }
+        else if (action == ACTION_DSCP)
+        {
+            return make_shared<AclRulePacket>(acl, rule, table);
+        }
         else if (aclDTelActionLookup.find(action) != aclDTelActionLookup.cend())
         {
             if (!dtel)
@@ -2262,6 +2268,22 @@ bool AclRulePacket::validateAddAction(string attr_name, string _attr_value)
         }
         actionData.parameter.oid = param_id;
     }
+    else if (attr_name == ACTION_DSCP || attr_name == ACTION_TC)
+    {
+        try
+        {
+            actionData.parameter.u8 = to_uint<uint8_t>(attr_value, 0,
+                attr_name == ACTION_DSCP ? 0x3F : 0xFF);
+        }
+        catch (const exception &e)
+        {
+            SWSS_LOG_ERROR("Invalid %s value '%s': %s", attr_name.c_str(), attr_value.c_str(), e.what());
+            return false;
+        }
+        actionData.enable = true;
+        return setAction(attr_name == ACTION_DSCP ?
+            SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP : SAI_ACL_ENTRY_ATTR_ACTION_SET_TC, actionData);
+    }
     // SET_POLICER attaches a policer (by name -> OID) to the ACL entry.
     else if (attr_name == ACTION_POLICER_ACTION)
     {
@@ -2398,16 +2420,18 @@ bool AclRulePacket::validate()
         return false;
     }
 
-    size_t nonPolicerActions = 0;
+    size_t nonModifierActions = 0;
     for (const auto& action : m_actions)
     {
-        if (action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER)
+        if (action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_POLICER &&
+            action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_DSCP &&
+            action.first != SAI_ACL_ENTRY_ATTR_ACTION_SET_TC)
         {
-            nonPolicerActions++;
+            nonModifierActions++;
         }
     }
 
-    if (nonPolicerActions > 1)
+    if (nonModifierActions > 1)
     {
         return false;
     }
@@ -2726,6 +2750,10 @@ void AclRuleMirror::onUpdate(SubjectType type, void *cntx)
 
     if (update->active)
     {
+        if (update->recoveredInPlace && m_state)
+        {
+            return;
+        }
         SWSS_LOG_INFO("Activating mirroring ACL %s for session %s", m_id.c_str(), m_sessionName.c_str());
         // During mirror session activation, the newly created counter needs to be registered to the FC.
         if(activate() && hasCounter())
@@ -2831,6 +2859,24 @@ bool AclRuleUnderlaySetDscp::validate()
         return false;
     }
 
+    return true;
+}
+
+bool AclRuleUnderlaySetDscp::remove()
+{
+    SWSS_LOG_ENTER();
+
+    if (!AclRule::remove())
+    {
+        return false;
+    }
+
+    // Keep metadata reserved until its ACL entry has been removed.
+    const string key = table_id + ":" + m_id;
+    if (m_pAclOrch->hasMetaDataRefCount(key) > 0)
+    {
+        return m_pAclOrch->removeEgrSetDscpRule(key);
+    }
     return true;
 }
 
@@ -3776,9 +3822,8 @@ void AclOrch::init(vector<TableConnector>& connectors, PortsOrch *portOrch, Mirr
     string platform = getenv("platform") ? getenv("platform") : "";
     string sub_platform = getenv("sub_platform") ? getenv("sub_platform") : "";
     if (platform == BRCM_PLATFORM_SUBSTRING ||
-            platform == CISCO_8000_PLATFORM_SUBSTRING ||
+            isCiscoPlatform(platform) ||
             platform == MLNX_PLATFORM_SUBSTRING ||
-            platform == BFN_PLATFORM_SUBSTRING  ||
             platform == MRVL_PRST_PLATFORM_SUBSTRING ||
             platform == MRVL_TL_PLATFORM_SUBSTRING ||
             platform == NPS_PLATFORM_SUBSTRING ||
@@ -3837,7 +3882,7 @@ void AclOrch::init(vector<TableConnector>& connectors, PortsOrch *portOrch, Mirr
     // In Mellanox platform, V4 and V6 rules are stored in different tables
     // In Broadcom DNX platform also, V4 and V6 rules are stored in different tables
     if (platform == MLNX_PLATFORM_SUBSTRING ||
-        platform == CISCO_8000_PLATFORM_SUBSTRING ||
+        isCiscoPlatform(platform) ||
         platform == MRVL_PRST_PLATFORM_SUBSTRING ||
         platform == XS_PLATFORM_SUBSTRING ||
         platform == CLX_PLATFORM_SUBSTRING ||
@@ -4357,10 +4402,10 @@ void AclOrch::putAclActionCapabilityInDB(acl_stage_type_t stage)
     string delimiter;
     ostringstream acl_action_value_stream;
     ostringstream is_action_list_mandatory_stream;
-    acl_rule_attr_lookup_t metadataActionLookup = {};
-    if (isAclMetaDataSupported())
+    auto metadataActionLookup = aclMetadataDscpActionLookup;
+    if (!isAclMetaDataSupported())
     {
-        metadataActionLookup = aclMetadataDscpActionLookup;
+        metadataActionLookup.erase(ACTION_META_DATA);
     }
     for (const auto& action_map: {aclL3ActionLookup, aclMirrorStageLookup, aclDTelActionLookup, metadataActionLookup, aclInnerActionLookup})
     {
@@ -4506,6 +4551,7 @@ AclOrch::AclOrch(vector<TableConnector>& connectors, DBConnector* stateDb, Switc
 {
     SWSS_LOG_ENTER();
 
+    m_isWarmRestoreStage = WarmStart::isWarmStart();
     init(connectors, portOrch, mirrorOrch, neighOrch, routeOrch);
 
     /* Initialize retry caches for rule consumers so that resource-exhaustion
@@ -5124,6 +5170,13 @@ bool AclOrch::removeAclTable(string table_id)
 {
     SWSS_LOG_ENTER();
 
+    sai_object_id_t table_oid = getTableById(table_id);
+    if (table_oid != SAI_NULL_OBJECT_ID && !m_AclTables.at(table_oid).clear())
+    {
+        SWSS_LOG_ERROR("Failed to remove ACL rules in table %s", table_id.c_str());
+        return false;
+    }
+
     if (m_egrSetDscpRef.find(table_id) != m_egrSetDscpRef.end())
     {
         if (!removeEgrSetDscpTable(table_id))
@@ -5133,20 +5186,12 @@ bool AclOrch::removeAclTable(string table_id)
         }
     }
 
-    sai_object_id_t table_oid = getTableById(table_id);
     if (table_oid == SAI_NULL_OBJECT_ID)
     {
         SWSS_LOG_WARN("Skip deleting ACL table %s. Table does not exist.", table_id.c_str());
         return true;
     }
 
-    /* If ACL rules associate with this table, remove the rules first.*/
-    bool suc = m_AclTables[table_oid].clear();
-    if (!suc)
-    {
-        SWSS_LOG_ERROR("Failed to remove ACL rules in table %s", table_id.c_str());
-         return false;
-    }
     // Unbind table from switch if needed.
     AclTable &table = m_AclTables.at(table_oid);
     if (table.bindToSwitch)
@@ -5285,35 +5330,40 @@ bool AclOrch::addAclRule(shared_ptr<AclRule> newRule, string table_id)
 
 bool AclOrch::removeAclRule(string table_id, string rule_id)
 {
-    string key = table_id + ":" + rule_id;
-    if (m_egrDscpRuleMetadata.find(key) != m_egrDscpRuleMetadata.end())
-    {
-        if (!removeEgrSetDscpRule(key))
-        {
-            return false;
-        }
-    }
     sai_object_id_t table_oid = getTableById(table_id);
     if (table_oid == SAI_NULL_OBJECT_ID)
     {
         SWSS_LOG_WARN("Skip removing rule %s from ACL table %s. Table does not exist", rule_id.c_str(), table_id.c_str());
-        return true;
     }
-
-    auto rule = getAclRule(table_id, rule_id);
-    if (!rule)
+    else
     {
-        SWSS_LOG_NOTICE("ACL rule [%s] in table [%s] already deleted",
-                        rule_id.c_str(), table_id.c_str());
-        return true;
+        auto rule = getAclRule(table_id, rule_id);
+        if (rule)
+        {
+            if (rule->hasCounter())
+            {
+                deregisterFlexCounter(*rule);
+            }
+
+            if (!m_AclTables.at(table_oid).remove(rule_id))
+            {
+                return false;
+            }
+        }
+        else
+        {
+            SWSS_LOG_NOTICE("ACL rule [%s] in table [%s] already deleted",
+                           rule_id.c_str(), table_id.c_str());
+        }
     }
 
-    if (rule->hasCounter())
+    // Clean up metadata even if the ingress table or rule is already absent.
+    string key = table_id + ":" + rule_id;
+    if (m_egrDscpRuleMetadata.find(key) != m_egrDscpRuleMetadata.end())
     {
-        deregisterFlexCounter(*rule);
+        return removeEgrSetDscpRule(key);
     }
-
-    return m_AclTables[table_oid].remove(rule_id);
+    return true;
 }
 
 AclRule* AclOrch::getAclRule(string table_id, string rule_id)
@@ -6493,7 +6543,12 @@ void AclOrch::registerFlexCounter(const AclRule& rule)
         serializedCounterStatAttrs.insert(sai_serialize_attr_id(*meta));
     }
 
-    m_flex_counter_manager.setCounterIdList(rule.getCounterOid(), CounterType::ACL_COUNTER, serializedCounterStatAttrs);
+    // During warm restore syncd has no VID->RID mapping for new ACL counters
+    // until APPLY_VIEW; onWarmBootEnd() registers them for polling instead.
+    if (!m_isWarmRestoreStage)
+    {
+        m_flex_counter_manager.setCounterIdList(rule.getCounterOid(), CounterType::ACL_COUNTER, serializedCounterStatAttrs);
+    }
     m_countersDb.hset(COUNTERS_ACL_COUNTER_RULE_MAP, ruleIdentifier, counterOidStr);
 }
 
@@ -6502,6 +6557,23 @@ void AclOrch::deregisterFlexCounter(const AclRule& rule)
     auto ruleIdentifier = generateAclRuleIdentifierInCountersDb(rule);
     m_countersDb.hdel(COUNTERS_ACL_COUNTER_RULE_MAP, ruleIdentifier);
     m_flex_counter_manager.clearCounterIdList(rule.getCounterOid());
+}
+
+void AclOrch::onWarmBootEnd()
+{
+    SWSS_LOG_ENTER();
+
+    m_isWarmRestoreStage = false;
+    for (const auto& table : m_AclTables)
+    {
+        for (const auto& rule : table.second.rules)
+        {
+            if (rule.second->hasCounter())
+            {
+                registerFlexCounter(*rule.second);
+            }
+        }
+    }
 }
 
 string AclOrch::generateAclRuleIdentifierInCountersDb(const AclRule& rule) const
