@@ -67,6 +67,7 @@ extern string gMySwitchType;
 #define ICMP_SESSION_KEY            "ICMP_SESSION"
 #define SWITCH_KEY                  "SWITCH"
 #define HA_SET_KEY                  "HA_SET"
+#define COPP_STATS_KEY               "COPP_STATS"
 
 unordered_map<string, string> flexCounterGroupMap =
 {
@@ -99,7 +100,8 @@ unordered_map<string, string> flexCounterGroupMap =
     {SRV6_KEY, SRV6_STAT_COUNTER_FLEX_COUNTER_GROUP},
     {ICMP_SESSION_KEY, ICMP_SESSION_STAT_COUNTER_FLEX_COUNTER_GROUP},
     {SWITCH_KEY, SWITCH_STAT_COUNTER_FLEX_COUNTER_GROUP},
-    {HA_SET_KEY, HA_SET_STAT_COUNTER_FLEX_COUNTER_GROUP}
+    {HA_SET_KEY, HA_SET_STAT_COUNTER_FLEX_COUNTER_GROUP},
+    {COPP_STATS_KEY, COPP_STATS_COUNTER_FLEX_COUNTER_GROUP},
 };
 
 
@@ -323,6 +325,21 @@ void FlexCounterOrch::doTask(Consumer &consumer)
                         {
                             gCoppOrch->clearHostIfTrapCounterIdList();
                             m_hostif_trap_counter_enabled = false;
+                        }
+                    }
+                    if (gCoppOrch && (key == COPP_STATS_KEY))
+                    {
+                        // No-op when the SAI doesn't advertise policer stats;
+                        // the flag still tracks the user toggle.
+                        if (value == "enable")
+                        {
+                            m_copp_stats_counter_enabled = true;
+                            gCoppOrch->generatePolicerCounterIdList();
+                        }
+                        else if (value == "disable")
+                        {
+                            gCoppOrch->clearPolicerCounterIdList();
+                            m_copp_stats_counter_enabled = false;
                         }
                     }
                     if (gFlowCounterRouteOrch && gFlowCounterRouteOrch->getRouteFlowCounterSupported() && key == FLOW_CNT_ROUTE_KEY)
@@ -577,6 +594,11 @@ map<string, FlexCounterQueueStates> FlexCounterOrch::getQueueConfigurations()
         for (const auto& configPortName : configPortNames)
         {
             uint32_t maxQueueNumber = gPortsOrch->getNumberOfPortSupportedQueueCounters(configPortName);
+            if (maxQueueNumber == 0)
+            {
+                SWSS_LOG_WARN("Port [%s] in BUFFER_QUEUE [%s] has no queue counters, skipping", configPortName.c_str(), portQueueKey.c_str());
+                continue;
+            }
             uint32_t maxQueueIndex = maxQueueNumber - 1;
             uint32_t minQueueIndex = 0;
 
@@ -646,6 +668,11 @@ map<string, FlexCounterPgStates> FlexCounterOrch::getPgConfigurations()
         for (const auto& configPortName : configPortNames)
         {
             uint32_t maxPgNumber = gPortsOrch->getNumberOfPortSupportedPgCounters(configPortName);
+            if (maxPgNumber == 0)
+            {
+                SWSS_LOG_WARN("Port [%s] in BUFFER_PG [%s] has no PG counters, skipping", configPortName.c_str(), portPgKey.c_str());
+                continue;
+            }
             uint32_t maxPgIndex = maxPgNumber - 1;
             uint32_t minPgIndex = 0;
 

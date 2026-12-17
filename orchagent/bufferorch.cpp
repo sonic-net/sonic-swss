@@ -53,7 +53,7 @@ std::map<string, std::map<size_t, string>> queue_port_flags;
 BufferOrch::BufferOrch(DBConnector *applDb, DBConnector *confDb, DBConnector *stateDb, vector<string> &tableNames) :
     Orch(applDb, tableNames),
     m_counterNameMapUpdater(new CounterNameMapUpdater("COUNTERS_DB", COUNTERS_BUFFER_POOL_NAME_MAP)),
-    m_countersDb(new DBConnector("COUNTERS_DB", 0)),
+    m_countersDb(new DBConnector("COUNTERS_DB", 0, false, "", true)),
     m_stateBufferMaximumValueTable(stateDb, STATE_BUFFER_MAXIMUM_VALUE_TABLE)
 {
     SWSS_LOG_ENTER();
@@ -1222,9 +1222,14 @@ task_process_status BufferOrch::processQueuePost(const QueueTask& task)
             }
             else
             {
-                if (gPortsOrch->isPortAdminUp(port_name))
+                /* In the Voq Switch, the admin status is set to True when the system port is added to the m_portList map
+                   and always True for remote System Port, so no need to check for remote system port*/
+                if (gMySwitchType != "voq")
                 {
-                    SWSS_LOG_WARN("Queue profile '%s' applied after port %s is up", key.c_str(), port_name.c_str());
+                    if (gPortsOrch->isPortAdminUp(port_name))
+                    {
+                        SWSS_LOG_WARN("Queue profile '%s' applied after port %s is up", key.c_str(), port_name.c_str());
+                    }
                 }
             }
         }
