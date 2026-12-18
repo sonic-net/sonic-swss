@@ -11,7 +11,9 @@
 #include "notifications.h"
 #include "schema.h"
 
+#include <algorithm>
 #include <ctime>
+#include <vector>
 
 using namespace std;
 using namespace swss;
@@ -25,8 +27,6 @@ using namespace swss;
 #define BFD_SRCPORTINIT 49152
 #define BFD_SRCPORTMAX 65536
 #define NUM_BFD_SRCPORT_RETRIES 3
-// SAI_BFD_SESSION_STAT_SESSION_UP2DOWN_TRANSITIONS is the id after DROP_PACKETS.
-#define BFD_SESSION_STAT_UP2DOWN (SAI_BFD_SESSION_STAT_DROP_PACKETS + 1)
 
 extern sai_bfd_api_t*       sai_bfd_api;
 extern sai_object_id_t      gSwitchId;
@@ -96,6 +96,8 @@ BfdOrch::BfdOrch(DBConnector *db, string tableName, TableConnector stateDbBfdSes
     }
     Orch::addExecutor(bfdStateNotificatier);
     register_state_change_notif = false;
+    m_up2down_stat_queried = false;
+    m_up2down_stat_supported = false;
 }
 
 BfdOrch::~BfdOrch(void)
@@ -233,6 +235,49 @@ void BfdOrch::doTask(Consumer &consumer)
     }
 }
 
+bool BfdOrch::up_to_down_stat_supported()
+{
+    if (m_up2down_stat_queried)
+    {
+        return m_up2down_stat_supported;
+    }
+
+    m_up2down_stat_queried = true;
+    m_up2down_stat_supported = false;
+
+    // Queried once. Later flaps skip get_bfd_session_stats when the stat is absent.
+    sai_stat_capability_list_t cap_list = { .count = 0, .list = nullptr };
+    sai_status_t status = sai_query_stats_capability(gSwitchId, SAI_OBJECT_TYPE_BFD_SESSION, &cap_list);
+    if (status != SAI_STATUS_SUCCESS && status != SAI_STATUS_BUFFER_OVERFLOW)
+    {
+        SWSS_LOG_NOTICE("sai_query_stats_capability(BFD_SESSION) returned %d; UP-to-DOWN stat unsupported",
+                        status);
+        return false;
+    }
+
+    std::vector<sai_stat_capability_t> caps(cap_list.count);
+    cap_list.list = caps.data();
+    status = sai_query_stats_capability(gSwitchId, SAI_OBJECT_TYPE_BFD_SESSION, &cap_list);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_NOTICE("sai_query_stats_capability(BFD_SESSION) second call returned %d; UP-to-DOWN stat unsupported",
+                        status);
+        return false;
+    }
+
+    m_up2down_stat_supported = std::any_of(caps.cbegin(), caps.cend(),
+        [](const sai_stat_capability_t &cap)
+        {
+            return cap.stat_enum == SAI_BFD_SESSION_STAT_SESSION_UP2DOWN_TRANSITIONS &&
+                   (cap.stat_modes & SAI_STATS_MODE_READ);
+        });
+    if (!m_up2down_stat_supported)
+    {
+        SWSS_LOG_NOTICE("BFD session UP-to-DOWN stat is not supported; using the local flap count");
+    }
+    return m_up2down_stat_supported;
+}
+
 static bool read_bfd_up_to_down_stat(sai_object_id_t id, uint64_t &count)
 {
     if (sai_bfd_api == nullptr || sai_bfd_api->get_bfd_session_stats == nullptr)
@@ -240,7 +285,7 @@ static bool read_bfd_up_to_down_stat(sai_object_id_t id, uint64_t &count)
         return false;
     }
 
-    sai_stat_id_t stat_id = static_cast<sai_stat_id_t>(BFD_SESSION_STAT_UP2DOWN);
+    sai_stat_id_t stat_id = static_cast<sai_stat_id_t>(SAI_BFD_SESSION_STAT_SESSION_UP2DOWN_TRANSITIONS);
     uint64_t counter = 0;
     sai_status_t status = sai_bfd_api->get_bfd_session_stats(id, 1, &stat_id, &counter);
     if (status != SAI_STATUS_SUCCESS)
@@ -277,7 +322,9 @@ void BfdOrch::record_up_to_down_flap(sai_object_id_t id, const std::string &stat
     count++;
 
     uint64_t hw_count = 0;
-    if (read_bfd_up_to_down_stat(id, hw_count) && hw_count >= count)
+    if (up_to_down_stat_supported() &&
+        read_bfd_up_to_down_stat(id, hw_count) &&
+        hw_count >= count)
     {
         count = hw_count;
     }
