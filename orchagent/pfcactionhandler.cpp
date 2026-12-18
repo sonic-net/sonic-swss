@@ -456,18 +456,9 @@ PfcWdLossyHandler::PfcWdLossyHandler(sai_object_id_t port, sai_object_id_t queue
 {
     SWSS_LOG_ENTER();
 
-    uint8_t pfcMask = 0;
-
-    if (!gPortsOrch->getPortPfc(port, &pfcMask))
+    if (!gPortsOrch->setPortPfcWatchdogMute(port, queueId, true))
     {
-        SWSS_LOG_ERROR("Failed to get PFC mask on port 0x%" PRIx64, port);
-    }
-
-    pfcMask = static_cast<uint8_t>(pfcMask & ~(1 << queueId));
-
-    if (!gPortsOrch->setPortPfc(port, pfcMask))
-    {
-        SWSS_LOG_ERROR("Failed to set PFC mask on port 0x%" PRIx64, port);
+        SWSS_LOG_ERROR("Failed to turn off PFC on port 0x%" PRIx64 " queue %u", port, queueId);
     }
 }
 
@@ -475,18 +466,9 @@ PfcWdLossyHandler::~PfcWdLossyHandler(void)
 {
     SWSS_LOG_ENTER();
 
-    uint8_t pfcMask = 0;
-
-    if (!gPortsOrch->getPortPfc(getPort(), &pfcMask))
+    if (!gPortsOrch->setPortPfcWatchdogMute(getPort(), getQueueId(), false))
     {
-        SWSS_LOG_ERROR("Failed to get PFC mask on port 0x%" PRIx64, getPort());
-    }
-
-    pfcMask = static_cast<uint8_t>(pfcMask | (1 << getQueueId()));
-
-    if (!gPortsOrch->setPortPfc(getPort(), pfcMask))
-    {
-        SWSS_LOG_ERROR("Failed to set PFC mask on port 0x%" PRIx64, getPort());
+        SWSS_LOG_ERROR("Failed to restore PFC on port 0x%" PRIx64 " queue %u", getPort(), getQueueId());
     }
 }
 
