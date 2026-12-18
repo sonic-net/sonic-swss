@@ -147,20 +147,21 @@ namespace routeorch_test
         bulk_nhgm_remove_count = 0;
         old_create_next_hop_group_member = sai_next_hop_group_api->create_next_hop_group_member;
         old_remove_next_hop_group_member = sai_next_hop_group_api->remove_next_hop_group_member;
-        old_create_next_hop_group_members = sai_next_hop_group_api->create_next_hop_group_members;
-        old_remove_next_hop_group_members = sai_next_hop_group_api->remove_next_hop_group_members;
+        // The member bulker copied the bulk API pointers at construction, so hook its copies
+        old_create_next_hop_group_members = gRouteOrch->gNextHopGroupMemberBulker.create_entries;
+        old_remove_next_hop_group_members = gRouteOrch->gNextHopGroupMemberBulker.remove_entries;
         sai_next_hop_group_api->create_next_hop_group_member = _ut_stub_create_next_hop_group_member;
         sai_next_hop_group_api->remove_next_hop_group_member = _ut_stub_remove_next_hop_group_member;
-        sai_next_hop_group_api->create_next_hop_group_members = _ut_stub_create_next_hop_group_members;
-        sai_next_hop_group_api->remove_next_hop_group_members = _ut_stub_remove_next_hop_group_members;
+        gRouteOrch->gNextHopGroupMemberBulker.create_entries = _ut_stub_create_next_hop_group_members;
+        gRouteOrch->gNextHopGroupMemberBulker.remove_entries = _ut_stub_remove_next_hop_group_members;
     }
 
     void unhookSingleNhgMemberApis()
     {
         sai_next_hop_group_api->create_next_hop_group_member = old_create_next_hop_group_member;
         sai_next_hop_group_api->remove_next_hop_group_member = old_remove_next_hop_group_member;
-        sai_next_hop_group_api->create_next_hop_group_members = old_create_next_hop_group_members;
-        sai_next_hop_group_api->remove_next_hop_group_members = old_remove_next_hop_group_members;
+        gRouteOrch->gNextHopGroupMemberBulker.create_entries = old_create_next_hop_group_members;
+        gRouteOrch->gNextHopGroupMemberBulker.remove_entries = old_remove_next_hop_group_members;
     }
 
     // FdbOrch observes port oper state changes and needs MlagOrch
@@ -3449,6 +3450,7 @@ namespace routeorch_test
         ASSERT_TRUE(gRouteOrch->invalidnexthopsinNextHopGroups({nh1, nh2}, count));
         EXPECT_EQ(count, 2u);
         EXPECT_EQ(single_nhgm_remove_count, 0);
+        EXPECT_EQ(bulk_nhgm_remove_count, 1);
         EXPECT_EQ(nhg->second.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
         EXPECT_EQ(nhg->second.nhopgroup_members[nh2].next_hop_id, SAI_NULL_OBJECT_ID);
         EXPECT_EQ(nhg->second.nh_member_install_count, 0u);
@@ -3457,11 +3459,13 @@ namespace routeorch_test
         ASSERT_TRUE(gRouteOrch->invalidnexthopsinNextHopGroups({nh1}, count));
         EXPECT_EQ(count, 0u);
         EXPECT_EQ(single_nhgm_remove_count, 0);
+        EXPECT_EQ(bulk_nhgm_remove_count, 1);
 
         // Both members are re-added through the bulker
         ASSERT_TRUE(gRouteOrch->validnexthopsinNextHopGroups({nh1, nh2}, count));
         EXPECT_EQ(count, 2u);
         EXPECT_EQ(single_nhgm_create_count, 0);
+        EXPECT_EQ(bulk_nhgm_create_count, 1);
         EXPECT_NE(nhg->second.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
         EXPECT_NE(nhg->second.nhopgroup_members[nh2].next_hop_id, SAI_NULL_OBJECT_ID);
         EXPECT_EQ(nhg->second.nh_member_install_count, 2u);
@@ -3501,6 +3505,7 @@ namespace routeorch_test
 
         auto &nhg_down = gRouteOrch->m_syncdNextHopGroups[nhg_key];
         EXPECT_EQ(single_nhgm_remove_count, 0);
+        EXPECT_EQ(bulk_nhgm_remove_count, 1);
         EXPECT_EQ(nhg_down.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
         EXPECT_EQ(nhg_down.nhopgroup_members[nh2].next_hop_id, SAI_NULL_OBJECT_ID);
         EXPECT_EQ(nhg_down.nh_member_install_count, 0u);
@@ -3515,6 +3520,7 @@ namespace routeorch_test
 
         auto &nhg_up = gRouteOrch->m_syncdNextHopGroups[nhg_key];
         EXPECT_EQ(single_nhgm_create_count, 0);
+        EXPECT_EQ(bulk_nhgm_create_count, 1);
         EXPECT_NE(nhg_up.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
         EXPECT_NE(nhg_up.nhopgroup_members[nh2].next_hop_id, SAI_NULL_OBJECT_ID);
         EXPECT_EQ(nhg_up.nh_member_install_count, 2u);
@@ -3549,6 +3555,7 @@ namespace routeorch_test
         EXPECT_EQ(single_nhgm_create_count, 0);
         EXPECT_EQ(bulk_nhgm_create_count, 0);
         EXPECT_EQ(single_nhgm_remove_count, 0);
+        EXPECT_EQ(bulk_nhgm_remove_count, 1);
         EXPECT_EQ(nhg_down.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
         EXPECT_NE(nhg_down.nhopgroup_members[nh2].next_hop_id, SAI_NULL_OBJECT_ID);
         EXPECT_EQ(nhg_down.nh_member_install_count, 1u);
@@ -3558,6 +3565,7 @@ namespace routeorch_test
 
         // UP -> DOWN -> UP within one batch: the member comes back once and is never removed
         bulk_nhgm_remove_count = 0;
+        bulk_nhgm_create_count = 0;
         sendPortStateNotification({{port0.m_port_id, SAI_PORT_OPER_STATUS_UP},
                                    {port0.m_port_id, SAI_PORT_OPER_STATUS_DOWN},
                                    {port0.m_port_id, SAI_PORT_OPER_STATUS_UP}});
@@ -3566,6 +3574,7 @@ namespace routeorch_test
         EXPECT_EQ(single_nhgm_remove_count, 0);
         EXPECT_EQ(bulk_nhgm_remove_count, 0);
         EXPECT_EQ(single_nhgm_create_count, 0);
+        EXPECT_EQ(bulk_nhgm_create_count, 1);
         EXPECT_NE(nhg_up.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
         EXPECT_EQ(nhg_up.nh_member_install_count, 2u);
         EXPECT_FALSE(gNeighOrch->isNextHopFlagSet(nh1, NHFLAGS_IFDOWN));
