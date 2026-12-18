@@ -197,6 +197,7 @@ swss_cc_binary(
         # do not sort
         "macsecmgrd.cpp",
         "macsecmgr.cpp",
+        "macsecmkastatus.cpp",
     ] + CFGMGR_COMMON_SRCS + ["//orchagent:macsecpost.cpp"],
     local_include_directories = CFGMGR_INCLUDE_DIRECTORIES,
     deps = CFGMGR_DAEMON_DEPS,
