@@ -327,11 +327,12 @@ void SwitchOrch::initAsicSdkHealthEventNotification()
         supported = querySwitchCapability(SAI_OBJECT_TYPE_SWITCH, get<0>(c));
         if (supported)
         {
+            m_supportedAsicSdkHealthEventAttributes.insert(get<0>(c));
+
             cfgSuppressASHETable.hget(get<2>(c), "categories", suppressedCategories);
             registerAsicSdkHealthEventCategories(get<0>(c), get<2>(c), suppressedCategories, true);
             suppressedCategories.clear();
 
-            m_supportedAsicSdkHealthEventAttributes.insert(get<0>(c));
             fvVector.emplace_back(get<1>(c), "true");
         }
         else
@@ -1573,12 +1574,97 @@ void SwitchOrch::doCfgSwitchTrimmingTableTask(Consumer &consumer)
     }
 }
 
+/*
+ * Get the categories the SAI supports for a severity, limited to the ones
+ * known to SONiC. Return false if the query fails.
+ */
+bool SwitchOrch::querySupportedAsicSdkHealthCategories(sai_switch_attr_t saiSeverity, const string &severityString, set<sai_switch_asic_sdk_health_category_t> &supportedCategories)
+{
+    SWSS_LOG_ENTER();
+
+    supportedCategories.clear();
+
+    // sairedis rejects a non-NULL list with a zero count, so always pass a non-empty buffer
+    vector<int32_t> values(switch_asic_sdk_health_event_category_universal_set.size());
+    sai_s32_list_t enumList;
+    enumList.count = static_cast<uint32_t>(values.size());
+    enumList.list = values.data();
+
+    sai_status_t status = sai_query_attribute_enum_values_capability(gSwitchId, SAI_OBJECT_TYPE_SWITCH, saiSeverity, &enumList);
+    if (status == SAI_STATUS_BUFFER_OVERFLOW && enumList.count > 0)
+    {
+        // Retry with the count reported by the SAI
+        values.resize(enumList.count);
+        enumList.count = static_cast<uint32_t>(values.size());
+        enumList.list = values.data();
+        status = sai_query_attribute_enum_values_capability(gSwitchId, SAI_OBJECT_TYPE_SWITCH, saiSeverity, &enumList);
+    }
+
+    if (status == SAI_STATUS_NOT_IMPLEMENTED || status == SAI_STATUS_NOT_SUPPORTED)
+    {
+        // The SAI cannot report the supported categories, keep registering all the ones known to SONiC
+        SWSS_LOG_NOTICE("The enum capability query is not available for severity %s, assume all the ASIC/SDK health event categories are supported",
+                        severityString.c_str());
+        supportedCategories = switch_asic_sdk_health_event_category_universal_set;
+        return true;
+    }
+
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_WARN("Failed to query the supported ASIC/SDK health event categories for severity %s, status: %s",
+                      severityString.c_str(), sai_serialize_status(status).c_str());
+        return false;
+    }
+
+    for (uint32_t i = 0; i < enumList.count; i++)
+    {
+        auto category = static_cast<sai_switch_asic_sdk_health_category_t>(enumList.list[i]);
+
+        if (switch_asic_sdk_health_event_category_universal_set.find(category) == switch_asic_sdk_health_event_category_universal_set.end())
+        {
+            SWSS_LOG_WARN("Unknown ASIC/SDK health event category %d is supported for severity %s, ignore it",
+                          enumList.list[i], severityString.c_str());
+            continue;
+        }
+
+        supportedCategories.insert(category);
+    }
+
+    return true;
+}
+
 void SwitchOrch::registerAsicSdkHealthEventCategories(sai_switch_attr_t saiSeverity, const string &severityString, const string &suppressed_category_list, bool isInitializing)
 {
     sai_status_t status;
-    set<sai_switch_asic_sdk_health_category_t> interested_categories_set = switch_asic_sdk_health_event_category_universal_set;
+
+    if (m_supportedAsicSdkHealthEventAttributes.find(saiSeverity) == m_supportedAsicSdkHealthEventAttributes.end())
+    {
+        SWSS_LOG_NOTICE("ASIC/SDK health event category registration is not supported for severity %s", severityString.c_str());
+        return;
+    }
 
     SWSS_LOG_INFO("Register ASIC/SDK health event for severity %s(%d) with categories [%s] suppressed", severityString.c_str(), saiSeverity, suppressed_category_list.c_str());
+
+    // Query the supported categories until the first success, then reuse them.
+    // Nothing is registered before that, so a failed query cannot leave a stale registration.
+    auto supportedIt = m_supportedAsicSdkHealthCategories.find(saiSeverity);
+    if (supportedIt == m_supportedAsicSdkHealthCategories.end())
+    {
+        set<sai_switch_asic_sdk_health_category_t> supportedCategories;
+        if (!querySupportedAsicSdkHealthCategories(saiSeverity, severityString, supportedCategories))
+        {
+            return;
+        }
+        supportedIt = m_supportedAsicSdkHealthCategories.emplace(saiSeverity, supportedCategories).first;
+    }
+
+    if (supportedIt->second.empty())
+    {
+        SWSS_LOG_NOTICE("No ASIC/SDK health event category can be registered for severity %s, skip registration", severityString.c_str());
+        return;
+    }
+
+    set<sai_switch_asic_sdk_health_category_t> interested_categories_set = supportedIt->second;
 
     if (!suppressed_category_list.empty())
     {
