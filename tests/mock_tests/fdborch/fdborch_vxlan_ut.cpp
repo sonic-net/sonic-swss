@@ -1157,6 +1157,66 @@ namespace fdborch_vxlan_ut
         ASSERT_EQ(after_third_pass, 4);
     }
 
+    TEST_F(VxlanFdbOrchTest, L2NhgVtepMoveTransfersTunnelIpReference)
+    {
+        setUpPortsForL2Nhg(m_portsOrch.get(), m_app_db.get());
+        const string sourceTunnel = "vtep1";
+        const string oldVtep = "192.0.2.2";
+        const string newVtep = "192.0.2.3";
+        const string nextHop = "10";
+        const string group = "100";
+
+        Table tunnelTable(m_app_db.get(), APP_VXLAN_TUNNEL_TABLE_NAME);
+        tunnelTable.set(sourceTunnel, {{ "src_ip", "192.0.2.1" }});
+        m_vxlanTunnelOrch->addExistingData(&tunnelTable);
+        static_cast<Orch *>(m_vxlanTunnelOrch)->doTask();
+
+        Table nvoTable(m_app_db.get(), APP_VXLAN_EVPN_NVO_TABLE_NAME);
+        nvoTable.set("nvo1", {{ "source_vtep", sourceTunnel }});
+        m_EvpnNvoOrch->addExistingData(&nvoTable);
+        static_cast<Orch *>(m_EvpnNvoOrch)->doTask();
+        auto *sourceVtep = m_EvpnNvoOrch->getEVPNVtep();
+        ASSERT_NE(sourceVtep, nullptr);
+
+        m_portsOrch->addTunnel(m_vxlanTunnelOrch->getTunnelPortName(oldVtep), 0x2a0000000001, false);
+        m_portsOrch->addTunnel(m_vxlanTunnelOrch->getTunnelPortName(newVtep), 0x2a0000000002, false);
+        // Keep the old tunnel alive for a separate IP user during the move.
+        sourceVtep->updateRemoteEndPointIpRef(oldVtep, true);
+
+        L2NhgSaiScope scope(_ut_count_nhg_create, VS_PLATFORM_SUBSTRING);
+        scope.api.create_next_hop_group_member = [](sai_object_id_t *member, sai_object_id_t,
+                                                   uint32_t, const sai_attribute_t *) -> sai_status_t {
+            static sai_object_id_t nextMember = 0x2d0000000001;
+            *member = nextMember++;
+            return SAI_STATUS_SUCCESS;
+        };
+        scope.api.remove_next_hop_group_member = [](sai_object_id_t) -> sai_status_t {
+            return SAI_STATUS_SUCCESS;
+        };
+
+        const sai_object_id_t groupOid = 0x2c0000000001;
+        gL2NhgOrch->m_nhg_nh[group].oid = groupOid;
+        m_portsOrch->addL2NexthopGroup(gL2NhgOrch->getNextHopGroupPortName(group), groupOid);
+
+        auto *consumer = dynamic_cast<Consumer *>(gL2NhgOrch->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync({{ nextHop, SET_COMMAND, {{ "remote_vtep", oldVtep }} },
+                             { group, SET_COMMAND, {{ "nexthop_group", nextHop }} }});
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        ASSERT_TRUE(gL2NhgOrch->hasActiveL2Nhg(group));
+        ASSERT_EQ(sourceVtep->getRemoteEndPointIPRefCnt(oldVtep), 2);
+        ASSERT_EQ(sourceVtep->getRemoteEndPointIPRefCnt(newVtep), -1);
+
+        consumer->addToSync({{ nextHop, SET_COMMAND, {{ "remote_vtep", newVtep }} }});
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        EXPECT_EQ(gL2NhgOrch->getNumL2NhgNextHops(group), 1);
+        EXPECT_EQ(sourceVtep->getRemoteEndPointIPRefCnt(oldVtep), 1);
+        EXPECT_EQ(sourceVtep->getRemoteEndPointIPRefCnt(newVtep), 1);
+    }
+
     /*
      * Neighbors on a VNI VLAN whose MAC is behind a single remote VTEP. The
      * neighbor is programmed and follows the FDB, unless its host has a host route
