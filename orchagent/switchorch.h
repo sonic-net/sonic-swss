@@ -210,8 +210,8 @@ private:
             std::string tableKey;
             uint8_t numTempSensors = 0;
             bool numTempSensorsInitialized = false;
-            bool maxTempSupported = true;
-            bool avgTempSupported = true;
+            bool maxTempSupported = false;
+            bool avgTempSupported = false;
         };
         std::vector<SwitchSensorsInfo> switches;
     };

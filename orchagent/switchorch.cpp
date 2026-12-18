@@ -2033,17 +2033,40 @@ void SwitchOrch::initSensorsPoller(SensorsPollerContext &ctx)
             }
         }
 
-        if (sw.maxTempSupported)
+        // Cache summary support at initialization; polling only updates readings.
+        memset(&attr, 0, sizeof(attr));
+        attr.id = SAI_SWITCH_ATTR_MAX_TEMP;
+        status = sai_switch_api->get_switch_attribute(sw.oid, 1, &attr);
+        sw.maxTempSupported = status == SAI_STATUS_SUCCESS;
+        if (isSensorAttributeUnsupported(status))
         {
-            values.emplace_back("maximum_temperature", std::to_string(0));
-            ctx.table->set(sw.tableKey, values);
+            SWSS_LOG_INFO("%s sensors : SAI_SWITCH_ATTR_MAX_TEMP not supported on %s",
+                          ctx.name.c_str(), sw.tableKey.empty() ? "ASIC" : sw.tableKey.c_str());
         }
+        else if (!sw.maxTempSupported)
+        {
+            SWSS_LOG_ERROR("%s sensors : failed to get SAI_SWITCH_ATTR_MAX_TEMP on %s: %d",
+                           ctx.name.c_str(), sw.tableKey.empty() ? "ASIC" : sw.tableKey.c_str(), status);
+        }
+        values.emplace_back("maximum_temperature", std::to_string(0));
+        ctx.table->set(sw.tableKey, values);
 
-        if (sw.avgTempSupported)
+        memset(&attr, 0, sizeof(attr));
+        attr.id = SAI_SWITCH_ATTR_AVERAGE_TEMP;
+        status = sai_switch_api->get_switch_attribute(sw.oid, 1, &attr);
+        sw.avgTempSupported = status == SAI_STATUS_SUCCESS;
+        if (isSensorAttributeUnsupported(status))
         {
-            values.emplace_back("average_temperature", std::to_string(0));
-            ctx.table->set(sw.tableKey, values);
+            SWSS_LOG_INFO("%s sensors : SAI_SWITCH_ATTR_AVERAGE_TEMP not supported on %s",
+                          ctx.name.c_str(), sw.tableKey.empty() ? "ASIC" : sw.tableKey.c_str());
         }
+        else if (!sw.avgTempSupported)
+        {
+            SWSS_LOG_ERROR("%s sensors : failed to get SAI_SWITCH_ATTR_AVERAGE_TEMP on %s: %d",
+                           ctx.name.c_str(), sw.tableKey.empty() ? "ASIC" : sw.tableKey.c_str(), status);
+        }
+        values.emplace_back("average_temperature", std::to_string(0));
+        ctx.table->set(sw.tableKey, values);
 
         SWSS_LOG_NOTICE("%s sensors : initialized %s with %u temp sensors",
                         ctx.name.c_str(), sw.tableKey.empty() ? "ASIC" : sw.tableKey.c_str(), sw.numTempSensors);
@@ -2150,15 +2173,8 @@ void SwitchOrch::pollSensors(SensorsPollerContext &ctx)
                 values.emplace_back("maximum_temperature", std::to_string(attr.value.s32));
                 ctx.table->set(sw.tableKey, values);
             }
-            else if (isSensorAttributeUnsupported(status))
-            {
-                sw.maxTempSupported = false;
-                SWSS_LOG_INFO("%s sensors : SAI_SWITCH_ATTR_MAX_TEMP not supported on %s",
-                              ctx.name.c_str(), sw.tableKey.empty() ? "ASIC" : sw.tableKey.c_str());
-            }
             else
             {
-                sw.maxTempSupported = false;
                 SWSS_LOG_ERROR("%s sensors : failed to get SAI_SWITCH_ATTR_MAX_TEMP on %s: %d",
                                ctx.name.c_str(), sw.tableKey.empty() ? "ASIC" : sw.tableKey.c_str(), status);
             }
@@ -2175,15 +2191,8 @@ void SwitchOrch::pollSensors(SensorsPollerContext &ctx)
                 values.emplace_back("average_temperature", std::to_string(attr.value.s32));
                 ctx.table->set(sw.tableKey, values);
             }
-            else if (isSensorAttributeUnsupported(status))
-            {
-                sw.avgTempSupported = false;
-                SWSS_LOG_INFO("%s sensors : SAI_SWITCH_ATTR_AVERAGE_TEMP not supported on %s",
-                              ctx.name.c_str(), sw.tableKey.empty() ? "ASIC" : sw.tableKey.c_str());
-            }
             else
             {
-                sw.avgTempSupported = false;
                 SWSS_LOG_ERROR("%s sensors : failed to get SAI_SWITCH_ATTR_AVERAGE_TEMP on %s: %d",
                                ctx.name.c_str(), sw.tableKey.empty() ? "ASIC" : sw.tableKey.c_str(), status);
             }
