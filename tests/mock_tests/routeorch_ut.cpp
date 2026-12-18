@@ -244,12 +244,16 @@ namespace routeorch_test
                                                   { "family", "IPv4" }});
         gIntfsOrch->addExistingData(&intfTable);
         static_cast<Orch *>(gIntfsOrch)->doTask();
+        // APPL_DB outlives the test; later fixtures reload whole tables with addExistingData()
+        intfTable.del("Ethernet12:12.0.0.1/24");
+        intfTable.del("Ethernet12");
 
         Table neighborTable = Table(m_app_db.get(), APP_NEIGH_TABLE_NAME);
         neighborTable.set("Ethernet12:12.0.0.2", { {"neigh", "00:00:0c:00:00:02"},
                                                    {"family", "IPv4" }});
         gNeighOrch->addExistingData(&neighborTable);
         static_cast<Orch *>(gNeighOrch)->doTask();
+        neighborTable.del("Ethernet12:12.0.0.2");
 
         auto *routeConsumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
         std::deque<KeyOpFieldsValuesTuple> entries;
