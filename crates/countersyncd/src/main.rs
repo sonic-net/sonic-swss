@@ -98,7 +98,7 @@ struct SupervisorExit {
 #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
 const LOCAL_STORAGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// SIGINT and SIGTERM, handled only to drain local storage before exiting.
+/// SIGINT and SIGTERM, handled when an enabled sink needs to drain.
 struct ShutdownSignals {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
@@ -239,6 +239,15 @@ fn clamp_batch_capacity(option: &str, capacity: usize) -> usize {
     command(after_help = "Local storage is not available in this build: it needs a 64-bit target and the local-storage feature.")
 )]
 struct Args {
+    /// Enable the remote ClickHouse sink using this YAML configuration.
+    #[cfg(feature = "clickhouse")]
+    #[arg(long)]
+    clickhouse_config: Option<std::path::PathBuf>,
+
+    #[cfg(all(feature = "clickhouse", feature = "benchmark"))]
+    #[command(flatten)]
+    benchmark: actor::clickhouse_actor::benchmark::BenchmarkArgs,
+
     /// Enable stats reporting to console
     #[arg(short, long, default_value = "false")]
     enable_stats: bool,
@@ -289,13 +298,20 @@ struct Args {
     )]
     comm_stats_interval: u64,
 
-    /// Netlink socket receive buffer size in bytes (0 = OS default). The default
-    /// 64 MiB request becomes a 128 MiB kernel buffer (Linux doubles it), which
-    /// absorbs ~100 ms CPU stalls at a 100 us HFT poll interval without ENOBUFS.
+    /// Socket limits are requests, not the size actually granted by Linux.
+    #[cfg_attr(
+        feature = "clickhouse",
+        arg(default_value_if(
+            "clickhouse_config",
+            clap::builder::ArgPredicate::IsPresent,
+            "939524096"
+        ))
+    )]
     #[arg(
         long,
         default_value = "67108864",
-        help = "Netlink receive buffer size in bytes (0 = OS default). Set with SO_RCVBUFFORCE (needs CAP_NET_ADMIN), falling back to SO_RCVBUF capped by net.core.rmem_max. Linux doubles the value. Increase if you see 'Netlink receive buffer full (ENOBUFS)'"
+        hide_default_value = true,
+        help = "Netlink receive buffer request in bytes (0 = OS default). Defaults to 896 MiB with the ClickHouse sink, 64 MiB otherwise. Linux doubles the request. SO_RCVBUFFORCE needs CAP_NET_ADMIN; SO_RCVBUF fallback is capped by net.core.rmem_max."
     )]
     netlink_rcvbuf: usize,
 
@@ -307,12 +323,21 @@ struct Args {
     )]
     socket_readiness_timeout_ms: Option<u64>,
 
-    /// Channel capacity for data_netlink to ipfix communication (IPFIX records)
+    /// Count channel messages, not bytes or individual counters.
+    #[cfg_attr(
+        feature = "clickhouse",
+        arg(default_value_if(
+            "clickhouse_config",
+            clap::builder::ArgPredicate::IsPresent,
+            "65536"
+        ))
+    )]
     #[arg(
         long,
         default_value = "1024",
+        hide_default_value = true,
         value_parser = parse_positive_capacity,
-        help = "Set the channel capacity for IPFIX records from data_netlink to ipfix actor"
+        help = "Netlink to IPFIX channel capacity in messages. Defaults to 65536 with the ClickHouse sink, 1024 otherwise."
     )]
     data_netlink_capacity: usize,
 
@@ -467,22 +492,34 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     set_comm_capacity(ChannelLabel::IpfixToCounterDb, args.counter_db_capacity);
     set_comm_capacity(ChannelLabel::IpfixToOtel, args.otel_capacity);
 
-    // Get netlink family and group configuration from SONiC constants
-    let (family, group) = get_genl_family_group();
-    info!("Using netlink family: '{}', group: '{}'", family, group);
-
-    // Initialize and configure actors
-    let mut data_netlink = DataNetlinkActor::new(
-        family.as_str(),
-        group.as_str(),
-        command_receiver,
-        args.netlink_rcvbuf,
-    );
+    let netlink = |rx, tx| {
+        let (family, group) = get_genl_family_group();
+        info!("Using netlink family: '{}', group: '{}'", family, group);
+        (
+            DataNetlinkActor::new(&family, &group, rx, args.netlink_rcvbuf),
+            Some(ControlNetlinkActor::new(&family, &group, tx)),
+        )
+    };
+    #[cfg(all(feature = "clickhouse", feature = "benchmark", not(test)))]
+    let (mut data_netlink, control_netlink) = match args.benchmark.open(args.netlink_rcvbuf)? {
+        // Keep command_sender alive, but skip nlctrl for the injected socket.
+        Some(socket) => (
+            DataNetlinkActor::new_benchmark(socket, command_receiver, 0x20),
+            None,
+        ),
+        None => netlink(command_receiver, command_sender),
+    };
+    #[cfg(not(all(feature = "clickhouse", feature = "benchmark", not(test))))]
+    let (mut data_netlink, control_netlink) = netlink(command_receiver, command_sender);
     data_netlink.add_recipient(ipfix_record_sender);
 
-    let control_netlink = ControlNetlinkActor::new(family.as_str(), group.as_str(), command_sender);
-
     let mut ipfix = IpfixActor::new(ipfix_template_receiver, ipfix_record_receiver);
+
+    #[cfg(feature = "clickhouse")]
+    let template_guard = args
+        .clickhouse_config
+        .as_ref()
+        .map(|_| ipfix_template_sender.clone());
 
     // Initialize SwssActor to monitor SONiC orchestrator messages
     let swss = match SwssActor::new(ipfix_template_sender) {
@@ -575,13 +612,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         storage
     });
 
-    // Handle SIGINT/SIGTERM only to drain local storage; otherwise keep the
+    // Handle SIGINT/SIGTERM only to drain configured sinks; otherwise keep the
     // default termination. Install after critical startup: synchronous
     // initialization (notably SwssActor's Redis connection) can block indefinitely.
     #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
     let drain_on_signal = local_storage.is_some();
     #[cfg(not(all(feature = "local-storage", target_pointer_width = "64")))]
     let drain_on_signal = false;
+    #[cfg(feature = "clickhouse")]
+    let mut clickhouse = if let Some(path) = &args.clickhouse_config {
+        let (sender, done) = actor::clickhouse_actor::start(path)?;
+        ipfix.add_recipient(sender);
+        Some(done)
+    } else {
+        None
+    };
+    #[cfg(feature = "clickhouse")]
+    let drain_on_signal = drain_on_signal || clickhouse.is_some();
     let mut signals = if drain_on_signal {
         Some(ShutdownSignals::install()?)
     } else {
@@ -598,6 +645,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
 
     let mut control_netlink_handle = spawn(async move {
+        let Some(control_netlink) = control_netlink else {
+            return std::future::pending().await;
+        };
         info!("Control netlink actor started");
         ControlNetlinkActor::run(control_netlink).await;
         info!("Control netlink actor terminated");
@@ -661,6 +711,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Local storage is optional and stays outside this set.
     let mut shutdown = None;
     let first_exit = tokio::select! {
+        exit = async {
+            #[cfg(feature = "clickhouse")]
+            if let Some(done) = &mut clickhouse {
+                let message = match done.await {
+                    Ok(Ok(_)) => "sink exited unexpectedly".to_owned(),
+                    Ok(Err(e)) => e,
+                    Err(e) => e.to_string(),
+                };
+                return SupervisorExit { actor_name: "ClickHouse", exit_code: EXIT_FAILURE, message };
+            }
+            std::future::pending::<SupervisorExit>().await
+        } => exit,
         res = &mut data_netlink_handle => {
             classify_join("Data netlink", res)
         }
@@ -703,8 +765,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     data_netlink_handle.abort();
     control_netlink_handle.abort();
-    ipfix_handle.abort();
     swss_handle.abort();
+
+    #[cfg(feature = "clickhouse")]
+    let drain_deadline = tokio::time::Instant::now() + Duration::from_secs(8);
+
+    #[cfg(feature = "clickhouse")]
+    if shutdown.is_some() && clickhouse.is_some() {
+        // Quiesce ingress, then let IPFIX consume records already admitted to
+        // its queue. Hold its template channel open so EOF there cannot race it.
+        if tokio::time::timeout(Duration::from_secs(3), &mut ipfix_handle)
+            .await
+            .is_err()
+        {
+            warn!("ClickHouse shutdown: timed out draining the IPFIX input queue");
+        }
+    }
+    ipfix_handle.abort();
+    #[cfg(feature = "clickhouse")]
+    drop(template_guard);
 
     if let Some(handle) = reporter_handle.as_mut() {
         handle.abort();
@@ -719,7 +798,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // IPFIX held the only storage sender, so its abort lets storage drain.
     #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
     if let Some(local_storage) = local_storage {
-        local_storage.shutdown(LOCAL_STORAGE_DRAIN_TIMEOUT).await;
+        #[cfg(feature = "clickhouse")]
+        let timeout = LOCAL_STORAGE_DRAIN_TIMEOUT
+            .min(drain_deadline.saturating_duration_since(tokio::time::Instant::now()));
+        #[cfg(not(feature = "clickhouse"))]
+        let timeout = LOCAL_STORAGE_DRAIN_TIMEOUT;
+        local_storage.shutdown(timeout).await;
+    }
+
+    #[cfg(feature = "clickhouse")]
+    if first_exit.actor_name != "ClickHouse" {
+        if let Some(done) = clickhouse {
+            match tokio::time::timeout_at(drain_deadline, done).await {
+                Ok(Ok(Ok(_))) => (),
+                other => error!("ClickHouse shutdown: incomplete drain: {other:?}"),
+            }
+        }
     }
 
     // A signal that arrives after another exit is handled without effect: the
@@ -938,6 +1032,51 @@ mod tests {
     fn test_netlink_rcvbuf_zero_accepted() {
         let args = parse(&["countersyncd", "--netlink-rcvbuf", "0"]).unwrap();
         assert_eq!(args.netlink_rcvbuf, 0);
+    }
+
+    #[cfg(feature = "clickhouse")]
+    #[test]
+    fn clickhouse_ingress_defaults_allow_explicit_limits_and_os_buffer() {
+        let mut args = parse(&["countersyncd", "--clickhouse-config", "sink.yaml"]).unwrap();
+        args.normalize_capacities();
+        assert_eq!(args.netlink_rcvbuf, 896 * 1024 * 1024);
+        assert_eq!(args.data_netlink_capacity, 65_536);
+
+        let args = parse(&[
+            "countersyncd",
+            "--netlink-rcvbuf",
+            "0",
+            "--clickhouse-config",
+            "sink.yaml",
+            "--data-netlink-capacity",
+            "512",
+        ])
+        .unwrap();
+        assert_eq!(args.netlink_rcvbuf, 0);
+        assert_eq!(args.data_netlink_capacity, 512);
+    }
+
+    #[cfg(all(feature = "clickhouse", feature = "benchmark"))]
+    #[test]
+    fn usersock_requires_a_non_kernel_peer_and_private_redis() {
+        assert!(parse(&["countersyncd", "--benchmark-usersock", "42"]).is_err());
+        assert!(parse(&[
+            "countersyncd",
+            "--benchmark-usersock",
+            "0",
+            "--benchmark-redis-socket",
+            "private.sock"
+        ])
+        .is_err());
+        assert!(parse(&["countersyncd", "--benchmark-redis-socket", "private.sock"]).is_err());
+        assert!(parse(&[
+            "countersyncd",
+            "--benchmark-usersock",
+            "42",
+            "--benchmark-redis-socket",
+            "private.sock"
+        ])
+        .is_ok());
     }
 
     #[test]
