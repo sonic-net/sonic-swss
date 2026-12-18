@@ -52,8 +52,8 @@ IcmpOrch::IcmpOrch(DBConnector *db, string tableName, TableConnector stateDbIcmp
         return;
     }
 
-    DBConnector *notificationsDb = new DBConnector("ASIC_DB", 0);
-    m_icmpStateNotificationConsumer = new swss::NotificationConsumer(notificationsDb, "NOTIFICATIONS");
+    m_notificationsDb = std::make_unique<DBConnector>("ASIC_DB", 0);
+    m_icmpStateNotificationConsumer = new swss::NotificationConsumer(m_notificationsDb.get(), "NOTIFICATIONS");
     m_icmpStateNotificationConsumer->setOpAllowList({"icmp_echo_session_state_change"});
     m_icmpStateNotificationConsumer->setStatsLabel("IcmpOrch:icmp_echo_session_state_change");
     if (gNotifConsumerStatsOrch)

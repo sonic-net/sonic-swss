@@ -67,6 +67,7 @@ namespace intfsorch_test
         shared_ptr<swss::DBConnector> m_config_db;
         shared_ptr<swss::DBConnector> m_state_db;
         shared_ptr<swss::DBConnector> m_chassis_app_db;
+        std::unique_ptr<TunnelDecapOrch> m_tunnelDecapOrch;
 
         //sai_router_interface_api_t *old_sai_rif_api_ptr;
 
@@ -207,7 +208,8 @@ namespace intfsorch_test
                 APP_TUNNEL_DECAP_TABLE_NAME,
                 APP_TUNNEL_DECAP_TERM_TABLE_NAME
             };
-            auto* tunnel_decap_orch = new TunnelDecapOrch(m_app_db.get(), m_state_db.get(), m_config_db.get(), tunnel_tables);
+            m_tunnelDecapOrch = std::make_unique<TunnelDecapOrch>(m_app_db.get(), m_state_db.get(), m_config_db.get(), tunnel_tables);
+            auto* tunnel_decap_orch = m_tunnelDecapOrch.get();
             vector<string> mux_tables = {
                 CFG_MUX_CABLE_TABLE_NAME,
                 CFG_PEER_SWITCH_TABLE_NAME
@@ -283,6 +285,17 @@ namespace intfsorch_test
 
         void TearDown() override
         {
+            auto* muxOrch = gDirectory.get<MuxOrch*>();
+            if (muxOrch)
+            {
+                muxOrch->detachObservers();
+                delete muxOrch;
+            }
+            delete gDirectory.get<VNetRouteOrch*>();
+            delete gDirectory.get<VNetCfgRouteOrch*>();
+            delete gDirectory.get<VNetOrch*>();
+            delete gDirectory.get<FlexCounterOrch*>();
+            m_tunnelDecapOrch.reset();
             gDirectory.m_values.clear();
 
             delete gCrmOrch;

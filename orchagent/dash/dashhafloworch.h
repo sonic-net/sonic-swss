@@ -158,6 +158,7 @@ protected:
     swss::ExecutableTimer* m_sync_executor;
     swss::ExecutableTimer* m_dump_executor;
 
+    std::unique_ptr<swss::DBConnector> m_notificationsDb;
     swss::NotificationConsumer* m_flowBulkGetSessionNotificationConsumer;
     std::shared_ptr<FlowDumpFilterManager> m_filter_manager;
 

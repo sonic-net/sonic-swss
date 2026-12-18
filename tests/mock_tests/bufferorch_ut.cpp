@@ -468,6 +468,9 @@ namespace bufferorch_test
             delete gQosOrch;
             gQosOrch = nullptr;
 
+            delete gHFTOrch;
+            gHFTOrch = nullptr;
+
             ut_helper::uninitSaiApi();
         }
     };

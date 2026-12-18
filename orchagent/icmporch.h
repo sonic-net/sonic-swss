@@ -193,6 +193,7 @@ private:
     swss::Table m_stateIcmpSessionTable;
 
     // ASIC_DB ICMP state notification consumer
+    std::unique_ptr<swss::DBConnector> m_notificationsDb;
     swss::NotificationConsumer* m_icmpStateNotificationConsumer;
     // indicates notification registration is done
     bool m_register_state_change_notif;

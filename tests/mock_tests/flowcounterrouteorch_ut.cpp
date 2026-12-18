@@ -307,6 +307,16 @@ namespace flowcounterrouteorch_test
 
         void TearDown() override
         {
+            auto* muxOrch = gDirectory.get<MuxOrch*>();
+            if (muxOrch)
+            {
+                muxOrch->detachObservers();
+                delete muxOrch;
+            }
+            delete gDirectory.get<VNetRouteOrch*>();
+            delete gDirectory.get<VNetCfgRouteOrch*>();
+            delete gDirectory.get<VNetOrch*>();
+            delete gDirectory.get<FlexCounterOrch*>();
             gDirectory.m_values.clear();
 
             delete gCrmOrch;
