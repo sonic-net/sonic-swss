@@ -1045,6 +1045,14 @@ namespace mux_rollback_test
             return sai_route_api->get_route_entry_attribute(&route_entry, 1, &attr) == SAI_STATUS_SUCCESS;
         }
 
+        uint32_t GetCrmIpv4RouteUsed()
+        {
+            const auto &counters =
+                Portal::CrmOrchInternal::getResourceMap(gCrmOrch).at(CrmResourceType::CRM_IPV4_ROUTE).countersMap;
+            auto it = counters.find("STATS");
+            return it == counters.end() ? 0u : it->second.usedCounter;
+        }
+
         void ProgramRoutes(const std::deque<KeyOpFieldsValuesTuple> &entries)
         {
             auto *consumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
@@ -1265,6 +1273,63 @@ namespace mux_rollback_test
         return g_real_create_route_entry(route_entry, attr_count, attr_list);
     }
 
+    template <typename T>
+    class ScopedValueOverride
+    {
+    public:
+        ScopedValueOverride(T &target, T value)
+            : m_target(target), m_orig(target)
+        {
+            m_target = value;
+        }
+
+        ~ScopedValueOverride()
+        {
+            m_target = m_orig;
+        }
+
+        ScopedValueOverride(const ScopedValueOverride &) = delete;
+        ScopedValueOverride &operator=(const ScopedValueOverride &) = delete;
+
+    private:
+        T &m_target;
+        T m_orig;
+    };
+
+    static sai_bulk_create_route_entry_fn g_real_bulk_create_route_entries = nullptr;
+    static int g_throw_on_bulk_create_call = 0;
+    static sai_status_t ThrowOnNthBulkCreateRouteEntries(
+        uint32_t object_count,
+        const sai_route_entry_t *route_entry,
+        const uint32_t *attr_count,
+        const sai_attribute_t **attr_list,
+        sai_bulk_op_error_mode_t mode,
+        sai_status_t *object_statuses)
+    {
+        if (g_throw_on_bulk_create_call > 0 && --g_throw_on_bulk_create_call == 0)
+        {
+            throw runtime_error("Simulated bulk create route chunk error");
+        }
+        return g_real_bulk_create_route_entries(
+            object_count, route_entry, attr_count, attr_list, mode, object_statuses);
+    }
+
+    static sai_bulk_remove_route_entry_fn g_real_bulk_remove_route_entries = nullptr;
+    static int g_throw_on_bulk_remove_call = 0;
+    static sai_status_t ThrowOnNthBulkRemoveRouteEntries(
+        uint32_t object_count,
+        const sai_route_entry_t *route_entry,
+        sai_bulk_op_error_mode_t mode,
+        sai_status_t *object_statuses)
+    {
+        if (g_throw_on_bulk_remove_call > 0 && --g_throw_on_bulk_remove_call == 0)
+        {
+            throw runtime_error("Simulated bulk remove route chunk error");
+        }
+        return g_real_bulk_remove_route_entries(
+            object_count, route_entry, mode, object_statuses);
+    }
+
     // If single-entry remove_route() fails transiently during RouteOrch handoff,
     // MuxNbrHandler must keep its tunnel_routes_ marker and RouteOrch must NOT
     // queue a duplicate create into gRouteBulker (which would abort sibling
@@ -1476,5 +1541,82 @@ namespace mux_rollback_test
         EXPECT_EQ(query_attr.value.s32, SAI_PACKET_ACTION_TRAP);
 
         EXPECT_EQ(sai_route_api->remove_route_entry(&ext_route), SAI_STATUS_SUCCESS);
+    }
+
+    // When EntityBulker::flush() splits mux tunnel route creates or removes
+    // across multiple max_bulk_size chunks and throws on a later chunk,
+    // completed earlier chunks must be reconciled into tunnel_routes_ and CRM
+    // counters before rethrowing so rollbackStateChange() cleans up or restores
+    // the partially flushed SAI routes cleanly.
+    TEST_F(MuxVipRouteCoexistenceTest, ReconcilePartialBulkFlushOnExceptionDuringRollback)
+    {
+        if (IsPrefixBasedMuxNeighbor())
+        {
+            GTEST_SKIP() << "Host-route mux neighbor test";
+        }
+
+        const string neigh1_ip = "10.100.0.21";
+        const string neigh1_prefix = "10.100.0.21/32";
+        const string neigh2_ip = "10.100.0.22";
+        const string neigh2_prefix = "10.100.0.22/32";
+        setSaiFailureStatus(false);
+
+        InjectMuxPortFdb(MacAddress(MAC4));
+        AddVlanNeighbor(neigh1_ip, MAC4);
+        AddVlanNeighbor(neigh2_ip, MAC4);
+        ASSERT_GE(m_MuxCable->nbr_handler_->neighbors_.size(), 2u);
+
+        // 1. Active -> Standby: chunk 1 bulk create succeeds, chunk 2 throws -> rollback to Active removes chunk 1 route.
+        SetAndAssertMuxState(ACTIVE_STATE);
+        ASSERT_TRUE(m_MuxCable->nbr_handler_->tunnel_routes_.empty());
+        ASSERT_FALSE(IsSaiRoutePresent(neigh1_prefix));
+        ASSERT_FALSE(IsSaiRoutePresent(neigh2_prefix));
+        const uint32_t crm_active_baseline = GetCrmIpv4RouteUsed();
+
+        {
+            ScopedValueOverride<size_t> bulk_size_guard(
+                m_MuxCable->nbr_handler_->gRouteBulker.max_bulk_size, 1);
+            ScopedSaiFnOverride<sai_bulk_create_route_entry_fn> create_guard(
+                m_MuxCable->nbr_handler_->gRouteBulker.create_entries,
+                g_real_bulk_create_route_entries,
+                ThrowOnNthBulkCreateRouteEntries,
+                g_throw_on_bulk_create_call,
+                2);
+            SetMuxStateFromAppDb(STANDBY_STATE);
+        }
+
+        EXPECT_EQ(ACTIVE_STATE, m_MuxCable->getState());
+        EXPECT_TRUE(m_MuxCable->nbr_handler_->tunnel_routes_.empty());
+        EXPECT_FALSE(IsSaiRoutePresent(neigh1_prefix));
+        EXPECT_FALSE(IsSaiRoutePresent(neigh2_prefix));
+        EXPECT_EQ(GetCrmIpv4RouteUsed(), crm_active_baseline);
+
+        // 2. Standby -> Active: chunk 1 bulk remove succeeds, chunk 2 throws -> rollback to Standby restores chunk 1 route.
+        SetAndAssertMuxState(STANDBY_STATE);
+        const size_t expected_standby_routes = m_MuxCable->nbr_handler_->tunnel_routes_.size();
+        ASSERT_GE(expected_standby_routes, 2u);
+        ASSERT_TRUE(IsSaiRoutePresent(neigh1_prefix));
+        ASSERT_TRUE(IsSaiRoutePresent(neigh2_prefix));
+        const uint32_t crm_standby_baseline = GetCrmIpv4RouteUsed();
+
+        {
+            ScopedValueOverride<size_t> bulk_size_guard(
+                m_MuxCable->nbr_handler_->gRouteBulker.max_bulk_size, 1);
+            ScopedSaiFnOverride<sai_bulk_remove_route_entry_fn> remove_guard(
+                m_MuxCable->nbr_handler_->gRouteBulker.remove_entries,
+                g_real_bulk_remove_route_entries,
+                ThrowOnNthBulkRemoveRouteEntries,
+                g_throw_on_bulk_remove_call,
+                2);
+            SetMuxStateFromAppDb(ACTIVE_STATE);
+        }
+
+        EXPECT_EQ(STANDBY_STATE, m_MuxCable->getState());
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.size(), expected_standby_routes);
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(neigh1_prefix)), 1u);
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(neigh2_prefix)), 1u);
+        EXPECT_TRUE(IsSaiRoutePresent(neigh1_prefix));
+        EXPECT_TRUE(IsSaiRoutePresent(neigh2_prefix));
+        EXPECT_EQ(GetCrmIpv4RouteUsed(), crm_standby_baseline);
     }
 }

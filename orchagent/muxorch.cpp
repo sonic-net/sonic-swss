@@ -1040,7 +1040,50 @@ bool MuxNbrHandler::addRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list)
                                       (uint32_t)attrs.size(), attrs.data());
         }
 
-        gRouteBulker.flush();
+        auto recordCreatedRoute = [&](const MuxRouteBulkContext *ctx)
+        {
+            if (ctx->pfx.getIp().isV4())
+            {
+                gCrmOrch->incCrmResUsedCounter(CrmResourceType::CRM_IPV4_ROUTE);
+            }
+            else
+            {
+                gCrmOrch->incCrmResUsedCounter(CrmResourceType::CRM_IPV6_ROUTE);
+            }
+
+            tunnel_routes_.insert(ctx->pfx);
+            SWSS_LOG_NOTICE("Created tunnel route to %s ", ctx->pfx.to_string().c_str());
+        };
+
+        try
+        {
+            gRouteBulker.flush();
+        }
+        catch (...)
+        {
+            for (auto *ctx : pending)
+            {
+                if (ctx->object_statuses.empty())
+                {
+                    continue;
+                }
+
+                sai_status_t entry_status = ctx->object_statuses.front();
+                if (entry_status == SAI_STATUS_SUCCESS)
+                {
+                    recordCreatedRoute(ctx);
+                }
+                else if (entry_status == SAI_STATUS_ITEM_ALREADY_EXISTS)
+                {
+                    SWSS_LOG_INFO("Tunnel route to %s already exists", ctx->pfx.to_string().c_str());
+                    if (WarmStart::isWarmStart())
+                    {
+                        tunnel_routes_.insert(ctx->pfx);
+                    }
+                }
+            }
+            throw;
+        }
 
         bool batch_aborted_on_existing = false;
         for (auto *ctx : pending)
@@ -1057,12 +1100,6 @@ bool MuxNbrHandler::addRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list)
         for (auto *ctx : pending)
         {
             sai_status_t status = ctx->object_statuses.front();
-
-            sai_route_entry_t route_entry;
-            route_entry.switch_id = gSwitchId;
-            route_entry.vr_id = gVirtualRouterId;
-            copy(route_entry.destination, ctx->pfx);
-            subnet(route_entry.destination, route_entry.destination);
 
             if (status != SAI_STATUS_SUCCESS)
             {
@@ -1086,17 +1123,7 @@ bool MuxNbrHandler::addRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list)
                 continue;
             }
 
-            if (route_entry.destination.addr_family == SAI_IP_ADDR_FAMILY_IPV4)
-            {
-                gCrmOrch->incCrmResUsedCounter(CrmResourceType::CRM_IPV4_ROUTE);
-            }
-            else
-            {
-                gCrmOrch->incCrmResUsedCounter(CrmResourceType::CRM_IPV6_ROUTE);
-            }
-
-            tunnel_routes_.insert(ctx->pfx);
-            SWSS_LOG_NOTICE("Created tunnel route to %s ", ctx->pfx.to_string().c_str());
+            recordCreatedRoute(ctx);
         }
 
         pending.swap(retry_pending);
@@ -1114,6 +1141,7 @@ bool MuxNbrHandler::removeRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list)
     for (auto ctx = bulk_ctx_list.begin(); ctx != bulk_ctx_list.end(); ctx++)
     {
         auto& object_statuses = ctx->object_statuses;
+        object_statuses.clear();
         sai_route_entry_t route_entry;
         route_entry.switch_id = gSwitchId;
         route_entry.vr_id = gVirtualRouterId;
@@ -1126,19 +1154,53 @@ bool MuxNbrHandler::removeRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list)
         status = gRouteBulker.remove_entry(&object_statuses.back(), &route_entry);
     }
 
-    gRouteBulker.flush();
+    auto recordRemovedRoute = [&](const MuxRouteBulkContext &ctx)
+    {
+        if (ctx.pfx.getIp().isV4())
+        {
+            gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_IPV4_ROUTE);
+        }
+        else
+        {
+            gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_IPV6_ROUTE);
+        }
+
+        tunnel_routes_.erase(ctx.pfx);
+        SWSS_LOG_NOTICE("Removed tunnel route to %s ", ctx.pfx.to_string().c_str());
+    };
+
+    try
+    {
+        gRouteBulker.flush();
+    }
+    catch (...)
+    {
+        for (const auto &ctx : bulk_ctx_list)
+        {
+            if (ctx.object_statuses.empty())
+            {
+                continue;
+            }
+
+            sai_status_t entry_status = ctx.object_statuses.front();
+            if (entry_status == SAI_STATUS_SUCCESS)
+            {
+                recordRemovedRoute(ctx);
+            }
+            else if (entry_status == SAI_STATUS_ITEM_NOT_FOUND)
+            {
+                SWSS_LOG_INFO("Tunnel route to %s already removed", ctx.pfx.to_string().c_str());
+                tunnel_routes_.erase(ctx.pfx);
+            }
+        }
+        throw;
+    }
 
     for (auto ctx = bulk_ctx_list.begin(); ctx != bulk_ctx_list.end(); ctx++)
     {
         auto& object_statuses = ctx->object_statuses;
         auto it_status = object_statuses.begin();
         status = *it_status++;
-
-        sai_route_entry_t route_entry;
-        route_entry.switch_id = gSwitchId;
-        route_entry.vr_id = gVirtualRouterId;
-        copy(route_entry.destination, ctx->pfx);
-        subnet(route_entry.destination, route_entry.destination);
 
         if (status != SAI_STATUS_SUCCESS)
         {
@@ -1153,17 +1215,7 @@ bool MuxNbrHandler::removeRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list)
             continue;
         }
 
-        if (route_entry.destination.addr_family == SAI_IP_ADDR_FAMILY_IPV4)
-        {
-            gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_IPV4_ROUTE);
-        }
-        else
-        {
-            gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_IPV6_ROUTE);
-        }
-
-        tunnel_routes_.erase(ctx->pfx);
-        SWSS_LOG_NOTICE("Removed tunnel route to %s ", ctx->pfx.to_string().c_str());
+        recordRemovedRoute(*ctx);
     }
 
     gRouteBulker.clear();
