@@ -24,7 +24,7 @@ map<acl_range_properties_t, AclRange*> AclRange::m_ranges;
 sai_uint32_t AclRule::m_minPriority = 0;
 sai_uint32_t AclRule::m_maxPriority = 0;
 
-swss::DBConnector AclOrch::m_countersDb("COUNTERS_DB", 0);
+swss::DBConnector AclOrch::m_countersDb("COUNTERS_DB", 0, false, "", true);
 swss::Table AclOrch::m_countersTable(&m_countersDb, "COUNTERS");
 
 extern sai_acl_api_t*    sai_acl_api;
@@ -1631,7 +1631,10 @@ bool AclRule::removeRule()
 
     decreaseNextHopRefCount();
 
-    return true;
+    auto res = removeRanges();
+    m_ranges.clear();
+
+    return res;
 }
 
 bool AclRule::remove()
@@ -6368,6 +6371,10 @@ bool AclOrch::processAclTableStage(string stage, acl_stage_type_t &acl_stage)
 const AclTableType* AclOrch::getAclTableType(const string& tableTypeName) const
 {
     auto it = m_AclTableTypes.find(to_upper(tableTypeName));
+    if (it == m_AclTableTypes.end())
+    {
+        it = m_AclTableTypes.find(tableTypeName);
+    }
     if (it == m_AclTableTypes.end())
     {
         SWSS_LOG_INFO("Failed to find ACL table type %s", tableTypeName.c_str());

@@ -15,9 +15,9 @@ using namespace swss;
 
 int main(int argc, char **argv)
 {
-    Logger::linkToDbNative("fdbsyncd");
+    Logger::linkToDbNative("fdbsyncd", "NOTICE", true);
 
-    DBConnector appDb("APPL_DB", 0);
+    DBConnector appDb("APPL_DB", 0, false, "", true);
     RedisPipeline pipelineAppDB(&appDb);
     DBConnector stateDb("STATE_DB", 0);
     DBConnector config_db("CONFIG_DB", 0);

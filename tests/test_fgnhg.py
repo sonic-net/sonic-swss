@@ -1405,6 +1405,12 @@ def fine_grained_ecmp_inactive_bank_link_down_test(dvs):
         create_entry(config_db, FG_NHG_MEMBER, nh_ip, fvs)
         ip_to_if_map[nh_ip] = vlan_name_key
 
+    # intfmgrd adds the VLAN IPs to the kernel asynchronously, and a static ARP
+    # entry for a next-hop whose subnet is not configured yet is rejected
+    for i in range(0, NUM_NHs):
+        ip_pref_key = "Vlan" + str((i+1)*4) + "|10.0.0." + str(i*2) + "/31"
+        state_db.wait_for_field_match("INTERFACE_TABLE", ip_pref_key, {"state": "ok"})
+
     asic_nh_count = len(asic_db.get_keys(ASIC_NH_TB))
     for i in range(0, NUM_NHs):
         dvs.runcmd("arp -s 10.0.0." + str(1 + i*2) + " 00:00:00:00:00:0" + str(1 + i))
