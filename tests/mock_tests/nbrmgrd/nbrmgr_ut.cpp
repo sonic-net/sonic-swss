@@ -67,6 +67,10 @@ int __wrap_nl_send_auto(struct nl_sock *sk, struct nl_msg *msg)
 
 /* Control whether nlmsg_alloc returns NULL to simulate setNeighbor failure */
 static bool mock_nlmsg_alloc_fail = false;
+/* If non-zero, nlmsg_alloc returns a message of this size, so that a later reserve fails */
+static size_t mock_nlmsg_alloc_size = 0;
+/* Control whether nlmsg_put returns NULL */
+static bool mock_nlmsg_put_fail = false;
 
 struct nl_msg *__real_nlmsg_alloc(void);
 
@@ -76,7 +80,24 @@ struct nl_msg *__wrap_nlmsg_alloc(void)
     {
         return nullptr;
     }
+    if (mock_nlmsg_alloc_size)
+    {
+        return nlmsg_alloc_size(mock_nlmsg_alloc_size);
+    }
     return __real_nlmsg_alloc();
+}
+
+struct nlmsghdr *__real_nlmsg_put(struct nl_msg *n, uint32_t pid, uint32_t seq,
+                                  int type, int payload, int flags);
+
+struct nlmsghdr *__wrap_nlmsg_put(struct nl_msg *n, uint32_t pid, uint32_t seq,
+                                  int type, int payload, int flags)
+{
+    if (mock_nlmsg_put_fail)
+    {
+        return nullptr;
+    }
+    return __real_nlmsg_put(n, pid, seq, type, payload, flags);
 }
 
 unsigned int __wrap_if_nametoindex(const char *ifname)
@@ -121,6 +142,8 @@ namespace nbrmgr_ut
             capturedNeighborRequests.clear();
             operationOrder.clear();
             mock_nlmsg_alloc_fail = false;
+            mock_nlmsg_alloc_size = 0;
+            mock_nlmsg_put_fail = false;
             mockNlSendResult = 0;
             mockExecResult = 0;
             callback = noop_cb;
@@ -149,6 +172,20 @@ namespace nbrmgr_ut
             auto consumer = dynamic_cast<Consumer *>(nbrmgr.getExecutor(APP_NEIGH_FAILED_TABLE_NAME));
             EXPECT_NE(consumer, nullptr);
             return consumer && !consumer->m_toSync.empty();
+        }
+
+        void deleteNeighborWithoutSend(const std::string& key)
+        {
+            std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+            TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+            auto consumer = dynamic_cast<Consumer *>(nbrmgr.getExecutor(CFG_NEIGH_TABLE_NAME));
+            ASSERT_NE(consumer, nullptr);
+            consumer->addToSync(std::deque<swss::KeyOpFieldsValuesTuple>{{key, DEL_COMMAND, {}}});
+            nbrmgr.doTask();
+
+            EXPECT_TRUE(capturedNeighborRequests.empty());
+            EXPECT_TRUE(consumer->m_toSync.empty());
         }
     };
 
@@ -413,6 +450,37 @@ namespace nbrmgr_ut
         ASSERT_EQ(capturedNeighborRequests.size(), 1u);
         EXPECT_EQ(capturedNeighborRequests[0].messageType, RTM_DELNEIGH);
         EXPECT_TRUE(consumer->m_toSync.empty());
+    }
+
+    /*
+     * When the delete request cannot be built, nothing is sent to the kernel
+     * and the task is dropped. Each test sets one netlink failure.
+     */
+    TEST_F(NbrMgrTest, DeleteStaticNeighborAllocFailureIsDropped)
+    {
+        mock_nlmsg_alloc_fail = true;
+        deleteNeighborWithoutSend("Ethernet0|10.10.1.5");
+    }
+
+    TEST_F(NbrMgrTest, DeleteStaticNeighborHeaderFailureIsDropped)
+    {
+        mock_nlmsg_put_fail = true;
+        deleteNeighborWithoutSend("Ethernet0|10.10.1.5");
+    }
+
+    TEST_F(NbrMgrTest, DeleteStaticNeighborNdmsgReserveFailureIsDropped)
+    {
+        /* Room for the netlink header only */
+        mock_nlmsg_alloc_size = NLMSG_HDRLEN;
+        deleteNeighborWithoutSend("Ethernet0|10.10.1.5");
+    }
+
+    TEST_F(NbrMgrTest, DeleteStaticNeighborAddressAttrFailureIsDropped)
+    {
+        /* Room for the netlink header and the ndmsg, but not for NDA_DST */
+        mock_nlmsg_alloc_size = NLMSG_HDRLEN + NLMSG_ALIGN(sizeof(struct ndmsg));
+        deleteNeighborWithoutSend("Ethernet0|10.10.1.5");
+        deleteNeighborWithoutSend("Ethernet0|FC00::5");
     }
 
     TEST_F(NbrMgrTest, DoesNotSubscribeToFailedNeighborTableOnNonDualTor)
