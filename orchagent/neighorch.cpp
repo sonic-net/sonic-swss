@@ -920,17 +920,15 @@ bool NeighOrch::ifChangeInformNextHop(const string &alias, bool if_up)
     return ifChangeInformNextHops({alias}, if_up);
 }
 
-bool NeighOrch::ifChangeInformNextHops(const vector<string> &aliases, bool if_up)
+vector<NextHopKey> NeighOrch::getNextHopsOnInterfaces(const vector<string> &aliases)
 {
-    SWSS_LOG_ENTER();
-
+    vector<NextHopKey> nexthops;
     if (aliases.empty())
     {
-        return true;
+        return nexthops;
     }
 
     std::unordered_set<string> alias_set(aliases.begin(), aliases.end());
-    vector<NextHopKey> nexthops;
     for (auto nhop = m_syncdNextHops.begin(); nhop != m_syncdNextHops.end(); ++nhop)
     {
         if (alias_set.count(nhop->first.alias))
@@ -939,6 +937,14 @@ bool NeighOrch::ifChangeInformNextHops(const vector<string> &aliases, bool if_up
         }
     }
 
+    return nexthops;
+}
+
+bool NeighOrch::ifChangeInformNextHops(const vector<string> &aliases, bool if_up)
+{
+    SWSS_LOG_ENTER();
+
+    vector<NextHopKey> nexthops = getNextHopsOnInterfaces(aliases);
     if (nexthops.empty())
     {
         return true;
@@ -950,6 +956,41 @@ bool NeighOrch::ifChangeInformNextHops(const vector<string> &aliases, bool if_up
     }
 
     return setNextHopsFlag(nexthops, NHFLAGS_IFDOWN);
+}
+
+bool NeighOrch::ifChangeInformNextHopsBatch(const vector<string> &down_aliases, const vector<string> &up_aliases)
+{
+    SWSS_LOG_ENTER();
+
+    vector<NextHopKey> down_nexthops = getNextHopsOnInterfaces(down_aliases);
+    vector<NextHopKey> up_nexthops = getNextHopsOnInterfaces(up_aliases);
+    if (down_nexthops.empty() && up_nexthops.empty())
+    {
+        return true;
+    }
+
+    bool rc = true;
+    gRouteOrch->beginNextHopBatch();
+    try
+    {
+        /* Down first so failed members leave hardware as early as possible */
+        if (!down_nexthops.empty())
+        {
+            rc = setNextHopsFlag(down_nexthops, NHFLAGS_IFDOWN) && rc;
+        }
+        if (!up_nexthops.empty())
+        {
+            rc = clearNextHopsFlag(up_nexthops, NHFLAGS_IFDOWN) && rc;
+        }
+    }
+    catch (...)
+    {
+        gRouteOrch->endNextHopBatch();
+        throw;
+    }
+    gRouteOrch->endNextHopBatch();
+
+    return rc;
 }
 
 void NeighOrch::updateNextHop(const BfdUpdate& update)

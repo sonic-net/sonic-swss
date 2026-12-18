@@ -470,6 +470,7 @@ bool RouteOrch::validnexthopsinNextHopGroups(const std::vector<NextHopKey> &next
     count = 0;
     bool rc = true;
     std::vector<PendingMember> pending;
+    const std::set<NextHopKey> unique_nexthops(nexthops.begin(), nexthops.end());
 
     /* Pointers, not iterators: references into m_syncdNextHopGroups stay valid on rehash */
     for (auto nhopgroup = m_syncdNextHopGroups.begin();
@@ -482,7 +483,7 @@ bool RouteOrch::validnexthopsinNextHopGroups(const std::vector<NextHopKey> &next
             continue;
         }
 
-        for (const auto &nexthop : nexthops)
+        for (const auto &nexthop : unique_nexthops)
         {
             if (!(nhopgroup->first.contains(nexthop)))
             {
@@ -556,7 +557,7 @@ bool RouteOrch::validnexthopsinNextHopGroups(const std::vector<NextHopKey> &next
         p.nhg->nh_member_install_count++;
     }
 
-    for (const auto &nexthop : nexthops)
+    for (const auto &nexthop : unique_nexthops)
     {
         if (!m_fgNhgOrch->validNextHopInNextHopGroup(nexthop))
         {
@@ -578,6 +579,7 @@ bool RouteOrch::invalidnexthopsinNextHopGroups(const std::vector<NextHopKey> &ne
 
     struct PendingMember
     {
+        const NextHopGroupKey *nhg_key;
         NextHopGroupEntry *nhg;
         NextHopKey nexthop;
         sai_object_id_t member_id;
@@ -587,6 +589,7 @@ bool RouteOrch::invalidnexthopsinNextHopGroups(const std::vector<NextHopKey> &ne
     count = 0;
     bool rc = true;
     std::vector<PendingMember> pending;
+    const std::set<NextHopKey> unique_nexthops(nexthops.begin(), nexthops.end());
 
     /* Pointers, not iterators: references into m_syncdNextHopGroups stay valid on rehash */
     for (auto nhopgroup = m_syncdNextHopGroups.begin();
@@ -598,7 +601,7 @@ bool RouteOrch::invalidnexthopsinNextHopGroups(const std::vector<NextHopKey> &ne
             continue;
         }
 
-        for (const auto &nexthop : nexthops)
+        for (const auto &nexthop : unique_nexthops)
         {
             if (!(nhopgroup->first.contains(nexthop)))
             {
@@ -612,7 +615,7 @@ bool RouteOrch::invalidnexthopsinNextHopGroups(const std::vector<NextHopKey> &ne
                               nexthop.to_string().c_str(), nhopgroup->second.next_hop_group_id);
                 continue;
             }
-            pending.push_back({&nhopgroup->second, nexthop, member_id, SAI_STATUS_NOT_EXECUTED});
+            pending.push_back({&nhopgroup->first, &nhopgroup->second, nexthop, member_id, SAI_STATUS_NOT_EXECUTED});
         }
     }
 
@@ -655,20 +658,23 @@ bool RouteOrch::invalidnexthopsinNextHopGroups(const std::vector<NextHopKey> &ne
         // nexthop's if this route is eligible for such a swap
         if (p.nhg->nh_member_install_count == 0 && p.nhg->eligible_for_default_route_nh_swap && !p.nhg->is_default_route_nh_swap)
         {
-            if (p.nexthop.ip_address.isV4())
+            bool is_v4 = p.nexthop.ip_address.isV4();
+            if (m_nhBatchActive)
             {
-                addDefaultRouteNexthopsInNextHopGroup(*p.nhg, v4_active_default_route_nhops);
+                /* Members may be re-added later in the same batch; decide at endNextHopBatch() */
+                m_pendingDefaultRouteSwaps.emplace_back(*p.nhg_key, is_v4);
             }
             else
             {
-                addDefaultRouteNexthopsInNextHopGroup(*p.nhg, v6_active_default_route_nhops);
+                addDefaultRouteNexthopsInNextHopGroup(*p.nhg, is_v4 ? v4_active_default_route_nhops
+                                                                    : v6_active_default_route_nhops);
             }
         }
         ++count;
         gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_NEXTHOP_GROUP_MEMBER);
     }
 
-    for (const auto &nexthop : nexthops)
+    for (const auto &nexthop : unique_nexthops)
     {
         if (!m_fgNhgOrch->invalidNextHopInNextHopGroup(nexthop))
         {
@@ -677,6 +683,41 @@ bool RouteOrch::invalidnexthopsinNextHopGroups(const std::vector<NextHopKey> &ne
     }
 
     return rc;
+}
+
+void RouteOrch::beginNextHopBatch()
+{
+    m_nhBatchActive = true;
+    m_pendingDefaultRouteSwaps.clear();
+}
+
+void RouteOrch::endNextHopBatch()
+{
+    SWSS_LOG_ENTER();
+
+    m_nhBatchActive = false;
+    auto pending = std::move(m_pendingDefaultRouteSwaps);
+    m_pendingDefaultRouteSwaps.clear();
+
+    for (const auto &swap : pending)
+    {
+        auto nhg = m_syncdNextHopGroups.find(swap.first);
+        if (nhg == m_syncdNextHopGroups.end())
+        {
+            continue;
+        }
+
+        /* Swap only groups still empty after the whole batch */
+        NextHopGroupEntry &entry = nhg->second;
+        if (entry.nh_member_install_count != 0 || !entry.eligible_for_default_route_nh_swap ||
+            entry.is_default_route_nh_swap)
+        {
+            continue;
+        }
+
+        addDefaultRouteNexthopsInNextHopGroup(entry, swap.second ? v4_active_default_route_nhops
+                                                                 : v6_active_default_route_nhops);
+    }
 }
 
 void RouteOrch::doTask(ConsumerBase& consumer)

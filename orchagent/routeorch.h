@@ -305,6 +305,9 @@ public:
     bool invalidnexthopinNextHopGroup(const NextHopKey&, uint32_t&);
     bool validnexthopsinNextHopGroups(const std::vector<NextHopKey>&, uint32_t&);
     bool invalidnexthopsinNextHopGroups(const std::vector<NextHopKey>&, uint32_t&);
+    /* Between begin and end, default route fallback of emptied groups is deferred to end */
+    void beginNextHopBatch();
+    void endNextHopBatch();
 
     bool createRemoteVtep(sai_object_id_t, const NextHopKey&);
     bool deleteRemoteVtep(sai_object_id_t, const NextHopKey&);
@@ -348,6 +351,9 @@ private:
 
     std::set<NextHopKey> v4_active_default_route_nhops;
     std::set<NextHopKey> v6_active_default_route_nhops;
+    bool m_nhBatchActive = false;
+    /* Groups emptied during a next hop batch: group key, true for IPv4 */
+    std::vector<std::pair<NextHopGroupKey, bool>> m_pendingDefaultRouteSwaps;
     shared_ptr<DBConnector> m_stateDb;
     unique_ptr<swss::Table> m_stateDefaultRouteTb;
 

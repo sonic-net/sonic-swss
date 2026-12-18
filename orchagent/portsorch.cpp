@@ -10024,10 +10024,19 @@ void PortsOrch::doTask(NotificationConsumer &consumer)
         informNextHopsOfPortStateBatch(entries);
     }
 
-    for (auto& entry : entries)
+    try
     {
-        handleNotification(consumer, entry);
+        for (auto& entry : entries)
+        {
+            handleNotification(consumer, entry);
+        }
     }
+    catch (...)
+    {
+        m_nhBatchPorts.clear();
+        throw;
+    }
+    m_nhBatchPorts.clear();
 }
 
 /*
@@ -10035,9 +10044,10 @@ void PortsOrch::doTask(NotificationConsumer &consumer)
  * port_state_change notifications, before the per-port handling below.
  * Next hop group members of down ports are removed in one bulk operation
  * instead of one SAI call per member per port, and this happens before the
- * host interface and STATE_DB updates of the batch. The per-port
- * updatePortOperStatus() call then finds the next hops already in the final
- * state and does not change them again.
+ * host interface and STATE_DB updates of the batch. Every port seen in the
+ * batch is recorded in m_nhBatchPorts, so the per-port updatePortOperStatus()
+ * replay leaves its next hops at the final state applied here, even when the
+ * port flaps several times within the batch.
  */
 void PortsOrch::informNextHopsOfPortStateBatch(const std::deque<KeyOpFieldsValuesTuple> &entries)
 {
@@ -10045,6 +10055,7 @@ void PortsOrch::informNextHopsOfPortStateBatch(const std::deque<KeyOpFieldsValue
 
     /* alias -> (port as known before this batch, last status in this batch) */
     std::map<std::string, std::pair<Port, sai_port_oper_status_t>> last_status;
+    m_nhBatchPorts.clear();
 
     for (const auto &entry : entries)
     {
@@ -10085,6 +10096,11 @@ void PortsOrch::informNextHopsOfPortStateBatch(const std::deque<KeyOpFieldsValue
     {
         const Port &port = it.second.first;
         sai_port_oper_status_t status = it.second.second;
+
+        /* Next hops of every port in the batch end in the state applied here */
+        m_nhBatchPorts.insert(port.m_alias);
+        m_nhBatchPorts.insert(port.m_child_ports.begin(), port.m_child_ports.end());
+
         if (status == port.m_oper_status)
         {
             continue;
@@ -10095,22 +10111,16 @@ void PortsOrch::informNextHopsOfPortStateBatch(const std::deque<KeyOpFieldsValue
         aliases.insert(aliases.end(), port.m_child_ports.begin(), port.m_child_ports.end());
     }
 
-    if (!down_aliases.empty())
+    if (down_aliases.empty() && up_aliases.empty())
     {
-        SWSS_LOG_NOTICE("Updating next hops of %zu interfaces going down", down_aliases.size());
-        if (!gNeighOrch->ifChangeInformNextHops(down_aliases, false))
-        {
-            SWSS_LOG_WARN("Inform nexthop operation failed for some interfaces going down");
-        }
+        return;
     }
 
-    if (!up_aliases.empty())
+    SWSS_LOG_NOTICE("Updating next hops of %zu interfaces going down and %zu going up",
+                    down_aliases.size(), up_aliases.size());
+    if (!gNeighOrch->ifChangeInformNextHopsBatch(down_aliases, up_aliases))
     {
-        SWSS_LOG_NOTICE("Updating next hops of %zu interfaces going up", up_aliases.size());
-        if (!gNeighOrch->ifChangeInformNextHops(up_aliases, true))
-        {
-            SWSS_LOG_WARN("Inform nexthop operation failed for some interfaces going up");
-        }
+        SWSS_LOG_WARN("Inform nexthop operation failed for some interfaces in the batch");
     }
 }
 
@@ -10308,14 +10318,22 @@ void PortsOrch::updatePortOperStatus(Port &port, sai_port_oper_status_t status)
                     isUp ? "up" : "down");
         }
     }
-    SWSS_LOG_INFO("Updating the nexthop for port %s and operational status %s", port.m_alias.c_str(), isUp ? "up" : "down");
-
-    if (!gNeighOrch->ifChangeInformNextHop(port.m_alias, isUp))
+    /* Ports in the current notification batch already have their final next hop state */
+    if (!m_nhBatchPorts.count(port.m_alias))
     {
-        SWSS_LOG_WARN("Inform nexthop operation failed for interface %s", port.m_alias.c_str());
+        SWSS_LOG_INFO("Updating the nexthop for port %s and operational status %s", port.m_alias.c_str(), isUp ? "up" : "down");
+
+        if (!gNeighOrch->ifChangeInformNextHop(port.m_alias, isUp))
+        {
+            SWSS_LOG_WARN("Inform nexthop operation failed for interface %s", port.m_alias.c_str());
+        }
     }
     for (const auto &child_port : port.m_child_ports)
     {
+        if (m_nhBatchPorts.count(child_port))
+        {
+            continue;
+        }
         if (!gNeighOrch->ifChangeInformNextHop(child_port, isUp))
         {
             SWSS_LOG_WARN("Inform nexthop operation failed for sub interface %s", child_port.c_str());
