@@ -1,3 +1,4 @@
+#include <exception>
 #include <map>
 #include <set>
 #include <inttypes.h>
@@ -2073,7 +2074,23 @@ void SwitchOrch::initGearboxSensorsPoller()
         }
 
         SensorsPollerContext::SwitchSensorsInfo info;
-        sai_deserialize_object_id(oidStr, info.oid);
+        try
+        {
+            sai_deserialize_object_id(oidStr, info.oid);
+        }
+        catch (const std::exception &e)
+        {
+            SWSS_LOG_ERROR("Gearbox sensors : invalid phy_oid '%s' for %s: %s",
+                           oidStr.c_str(), k.c_str(), e.what());
+            continue;
+        }
+
+        if (info.oid == SAI_NULL_OBJECT_ID)
+        {
+            SWSS_LOG_ERROR("Gearbox sensors : null phy_oid for %s", k.c_str());
+            continue;
+        }
+
         info.tableKey = k;
 
         m_gearboxSensorsPoller.switches.push_back(info);

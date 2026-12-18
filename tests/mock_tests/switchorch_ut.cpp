@@ -495,6 +495,37 @@ namespace switchorch_test
         }
     }
 
+    struct SwitchOrchInvalidPhyOidTest : public SwitchOrchSensorsTest,
+                                         public ::testing::WithParamInterface<const char *>
+    {
+    };
+
+    TEST_P(SwitchOrchInvalidPhyOidTest, SkipsInvalidPhyAndPollsValidPhys)
+    {
+        Table gearbox(m_app_db.get(), "_GEARBOX_TABLE");
+        gearbox.set("phy:0", {{"phy_oid", GetParam()}});
+
+        ASSERT_NO_THROW(initSwitchOrch());
+        ASSERT_NE(gSwitchOrch, nullptr);
+
+        Table temperatures(m_state_db.get(), STATE_GEARBOX_TEMPERATURE_INFO_TABLE_NAME);
+        vector<string> keys;
+        temperatures.getKeys(keys);
+        sort(keys.begin(), keys.end());
+        EXPECT_EQ(keys, vector<string>({"phy:1", "phy:2"}));
+
+        enablePollers();
+        poll(gearboxSensorsTimer);
+        for (auto oid : {phy1SwitchId, phy2SwitchId})
+        {
+            EXPECT_EQ(_ut_temperature_sensors[oid].calls[SAI_SWITCH_ATTR_MAX_NUMBER_OF_TEMP_SENSORS], 1U);
+            EXPECT_EQ(_ut_temperature_sensors[oid].calls[SAI_SWITCH_ATTR_TEMP_LIST], 2U);
+        }
+    }
+
+    INSTANTIATE_TEST_SUITE_P(InvalidPhyOids, SwitchOrchInvalidPhyOidTest,
+                            ::testing::Values("not-an-oid", "oid:0xnot-hex", "oid:0x0"));
+
     TEST_F(SwitchOrchSensorsTest, PollerEnableDisableAndIntervalsAreIndependent)
     {
         initSwitchOrch();
