@@ -473,6 +473,7 @@ namespace nbrmgr_ut
         EXPECT_EQ(capturedNeighborRequests[0].dst, "10.0.0.8");
     }
 
+    // The return value covers building and sending the message only; the kernel's reply is not read.
     TEST_F(NbrMgrTest, ProbeNeighborReturnValue)
     {
         std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};

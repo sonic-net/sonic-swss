@@ -229,6 +229,8 @@ bool NbrMgr::setNeighbor(const string& alias, const IpAddress& ip, const MacAddr
  * age-out often leaves. NUD_PROBE makes the kernel solicit it now, with the MAC it holds.
  * No NLM_F_CREATE: the kernel refuses NUD_PROBE without a MAC, so an absent or unresolved
  * neighbor is left to setNeighbor().
+ * Returns true once the message is built and sent. The kernel's ACK or error is never read,
+ * so a refused probe (e.g. no MAC) is silent; true does not mean the kernel accepted it.
  */
 bool NbrMgr::probeNeighbor(const string& alias, const IpAddress& ip)
 {
@@ -483,6 +485,7 @@ void NbrMgr::doResolveNeighTask(Consumer &consumer)
         {
             SWSS_LOG_ERROR("Neigh entry resolve failed for '%s'", kfvKey(t).c_str());
         }
+        // Best effort: a probe the kernel refuses goes unreported, and the request is consumed either way.
         probeNeighbor(alias, ip);
         it = consumer.m_toSync.erase(it);
     }
