@@ -15,6 +15,7 @@
  */
 
 #include "gearboxutils.h"
+#include <stdexcept>
 
 namespace swss {
 
@@ -113,6 +114,15 @@ bool GearboxUtils::isGearboxEnabled(Table *gearboxTable)
     return gearboxDone;
 }
 
+std::string GearboxUtils::parsePortStatsSupportedSides(const std::string &sides)
+{
+    if (sides != "line" && sides != "system" && sides != "both")
+    {
+        throw std::invalid_argument("port_stats_supported_sides must be line, system, or both: " + sides);
+    }
+    return sides;
+}
+
 std::map<int, gearbox_phy_t> GearboxUtils::loadPhyMap(Table *gearboxTable)
 {
     std::vector<FieldValueTuple> ovalues;
@@ -199,6 +209,20 @@ std::map<int, gearbox_phy_t> GearboxUtils::loadPhyMap(Table *gearboxTable)
                 else if (val.first == "macsec_supported")
                 {
                     phy.macsec_supported = (val.second == "true");
+                }
+                else if (val.first == "port_stats_supported_sides")
+                {
+                    try
+                    {
+                        phy.port_stats_supported_sides = parsePortStatsSupportedSides(val.second);
+                    }
+                    catch (const std::invalid_argument &e)
+                    {
+                        // An invalid capability must not stop orchagent or enable
+                        // polling on a side the PHY may not support.
+                        phy.port_stats_supported_sides.clear();
+                        SWSS_LOG_ERROR("Disabling port statistics for gearbox %s: %s", k.c_str(), e.what());
+                    }
                 }
             }
             gearboxPhyMap[phy.phy_id] = phy;
