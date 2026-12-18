@@ -159,6 +159,50 @@ class TestPortchannel(object):
         self.dvs_lag.get_and_verify_port_channel(0)
 
 
+    def test_Portchannel_runner_dynamic_update(self, dvs, testlog):
+        po_id = "0003"
+        po_member = "Ethernet16"
+
+        # Create PortChannel with default LACP runner options
+        self.dvs_lag.create_port_channel(po_id)
+        lag_oid = self.dvs_lag.get_and_verify_port_channel(1)[0]
+        self.dvs_lag.create_port_channel_member(po_id, po_member)
+        lag_member_oid = self.dvs_lag.get_and_verify_port_channel_members(1)[0]
+        self.dvs_lag.wait_for_port_channel_runner(po_id, {"min_ports": 1, "fallback": False,
+                                                          "fast_rate": False, "active": True})
+        teamd_pid = self.dvs_lag.get_port_channel_teamd_pid(po_id)
+
+        # Change every runner option on the existing PortChannel
+        self.dvs_lag.update_port_channel(po_id, {"min_links": "2", "fallback": "true",
+                                                 "fallback_timeout": "30", "fast_rate": "true",
+                                                 "active": "false"})
+        self.dvs_lag.wait_for_port_channel_runner(po_id, {"min_ports": 2, "fallback": True,
+                                                          "fallback_timeout": 30, "fast_rate": True,
+                                                          "active": False})
+
+        # Change only the fallback timeout
+        self.dvs_lag.update_port_channel(po_id, {"fallback_timeout": "120"})
+        self.dvs_lag.wait_for_port_channel_runner(po_id, {"fallback": True, "fallback_timeout": 120})
+
+        # Removing the options restores the defaults
+        for field in ["fallback_timeout", "fallback", "min_links", "active"]:
+            self.dvs_lag.remove_port_channel_field(po_id, field)
+        self.dvs_lag.update_port_channel(po_id, {"fast_rate": "false"})
+        self.dvs_lag.wait_for_port_channel_runner(po_id, {"min_ports": 1, "fallback": False,
+                                                          "fallback_timeout": 0, "fast_rate": False,
+                                                          "active": True})
+
+        # The PortChannel was updated in place, not recreated
+        assert self.dvs_lag.get_port_channel_teamd_pid(po_id) == teamd_pid
+        assert self.dvs_lag.get_and_verify_port_channel(1)[0] == lag_oid
+        assert self.dvs_lag.get_and_verify_port_channel_members(1)[0] == lag_member_oid
+
+        # remove PortChannel
+        self.dvs_lag.remove_port_channel_member(po_id, po_member)
+        self.dvs_lag.remove_port_channel(po_id)
+        self.dvs_lag.get_and_verify_port_channel(0)
+
+
     def test_Portchannel_lacpkey(self, dvs, testlog):
         portchannelNamesAuto = [("PortChannel001", "Ethernet0", 1001),
                             ("PortChannel002", "Ethernet4", 1002),
