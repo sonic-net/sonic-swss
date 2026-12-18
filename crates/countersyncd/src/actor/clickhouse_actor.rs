@@ -389,11 +389,61 @@ fn words(buf: &mut Vec<u8>, v: &[u64]) {
     }
 }
 
+// Native UInt64 and a decoded row have the same representation on little-endian
+// hosts. Bytes keeps the immutable batch alive for exactly the lifetime of the
+// body fragment. Re-borrow by index rather than storing a self-reference.
+#[cfg(target_endian = "little")]
+struct SharedRow {
+    batch: SAIStatsBatchMessage,
+    index: usize,
+}
+
+#[cfg(target_endian = "little")]
+impl AsRef<[u8]> for SharedRow {
+    fn as_ref(&self) -> &[u8] {
+        let record = self.batch.iter().nth(self.index).expect("retained row");
+        match record.stats {
+            SAIStatsView::Shared { values, .. } => bytemuck::cast_slice(values),
+            SAIStatsView::Owned(_) => unreachable!("only shared rows are retained"),
+        }
+    }
+}
+
+#[cfg(target_endian = "little")]
+fn can_retain(batch: &SAIStatsBatchMessage) -> bool {
+    // Bound index walks, fragment count per MiB and the sibling rows a single
+    // slice may pin. Never pin a mixed batch for one eligible record.
+    batch.record_count() <= 8
+        && batch.counter_count() <= 8192
+        && batch.iter().all(
+            |row| matches!(row.stats, SAIStatsView::Shared { values, .. } if values.len() >= 1024),
+        )
+}
+
 struct Lane {
     metadata: Arc<[SAIStatMetadata]>,
     times: Vec<u64>,
+    // Completed runs, then the contiguous tail of copied values. Changing
+    // between owned and shared input must not reorder samples or split blocks.
+    fragments: Vec<Bytes>,
+    frozen_bytes: usize,
     values: Vec<u8>,
 }
+
+impl Lane {
+    fn value_bytes(&self) -> usize {
+        self.frozen_bytes + self.values.len()
+    }
+
+    fn retain(&mut self, row: Bytes) {
+        self.frozen_bytes += self.values.len() + row.len();
+        if !self.values.is_empty() {
+            self.fragments.push(std::mem::take(&mut self.values).into());
+        }
+        self.fragments.push(row);
+    }
+}
+
 #[derive(Default)]
 struct Batch {
     lanes: Vec<Lane>,
@@ -402,6 +452,10 @@ struct Batch {
 }
 impl Batch {
     fn add(&mut self, r: SAIStatsRef<'_>) -> Result<(), String> {
+        self.add_row(r, None)
+    }
+
+    fn add_row(&mut self, r: SAIStatsRef<'_>, fragment: Option<Bytes>) -> Result<(), String> {
         if r.stats.len() > MAX_LAYOUT_BYTES / 8 {
             return Err("ClickHouse record exceeds size limit".into());
         }
@@ -409,7 +463,7 @@ impl Batch {
             SAIStatsView::Shared { metadata, .. } => {
                 let key = Arc::as_ptr(metadata).cast::<SAIStatMetadata>() as usize;
                 match self.shared.get(&key) {
-                    Some(&i) if self.lanes[i].values.len() < MAX_MATRIX_BYTES => i,
+                    Some(&i) if self.lanes[i].value_bytes() < MAX_MATRIX_BYTES => i,
                     _ => {
                         let i = self.new_lane(Arc::clone(metadata))?;
                         self.shared.insert(key, i);
@@ -421,7 +475,7 @@ impl Batch {
                 // Manual records have no template generation. Reuse an identical
                 // last layout; retain distinct and duplicate fields in input order.
                 if self.lanes.last().is_some_and(|l| {
-                    l.values.len() < MAX_MATRIX_BYTES
+                    l.value_bytes() < MAX_MATRIX_BYTES
                         && l.metadata.len() == stats.len()
                         && l.metadata.iter().zip(stats).all(|(m, s)| {
                             m.object_name == s.object_name
@@ -449,7 +503,10 @@ impl Batch {
         let lane = &mut self.lanes[index];
         lane.times.push(r.observation_time);
         match r.stats {
-            SAIStatsView::Shared { values, .. } => words(&mut lane.values, values),
+            SAIStatsView::Shared { values, .. } => match fragment {
+                Some(bytes) => lane.retain(bytes),
+                None => words(&mut lane.values, values),
+            },
             SAIStatsView::Owned(stats) => {
                 for s in stats {
                     lane.values.extend_from_slice(&s.counter.to_le_bytes());
@@ -476,6 +533,8 @@ impl Batch {
         self.lanes.push(Lane {
             metadata,
             times: Vec::new(),
+            fragments: Vec::new(),
+            frozen_bytes: 0,
             values: Vec::new(),
         });
         Ok(self.lanes.len() - 1)
@@ -551,11 +610,15 @@ impl Batch {
             }
             p.counts.blocks += 1;
             p.counts.records += lane.times.len() as u64;
-            p.counts.points += (lane.values.len() / 8) as u64;
-            p.size += h.len() + lane.values.len();
+            p.counts.points += (lane.value_bytes() / 8) as u64;
+            p.size += h.len() + lane.value_bytes();
             p.pieces.push(h.into());
-            // Keep one header/matrix pair even for a zero-column manual record.
-            p.pieces.push(lane.values.into());
+            debug_assert!(!track_layout || lane.fragments.is_empty());
+            p.pieces.extend(lane.fragments);
+            if !lane.values.is_empty() || lane.frozen_bytes == 0 {
+                // FOR32 needs a header/matrix pair even for an empty record.
+                p.pieces.push(lane.values.into());
+            }
         }
         p
     }
@@ -927,7 +990,7 @@ impl Exporter {
         for lane in std::mem::take(&mut self.batch).lanes {
             self.totals
                 .delivery
-                .discard(lane.times.len(), lane.values.len() / 8);
+                .discard(lane.times.len(), lane.value_bytes() / 8);
         }
         self.discard_queued();
         let half = self.retry_cap_ms / 2;
@@ -1077,12 +1140,25 @@ impl Exporter {
         if !matches!(self.link, Link::Online) {
             return self.while_disconnected(&b);
         }
+        // FOR32 needs a contiguous matrix; raw and Zstd accept a sequence of
+        // fragments. All three use the same header, flush and delivery logic.
+        #[cfg(target_endian = "little")]
+        let retain = self.endpoint.offsets_url.is_none() && can_retain(&b);
         let mut remaining = b.counter_count();
         for (index, record) in b.iter().enumerate() {
             if self.batch.lanes.is_empty() {
                 self.deadline = Instant::now() + Duration::from_millis(self.cfg.flush_ms);
             }
-            self.batch.add(record)?;
+            #[cfg(target_endian = "little")]
+            let fragment = retain.then(|| {
+                Bytes::from_owner(SharedRow {
+                    batch: Arc::clone(&b),
+                    index,
+                })
+            });
+            #[cfg(target_endian = "big")]
+            let fragment = None;
+            self.batch.add_row(record, fragment)?;
             remaining -= record.stats.len();
             if self.batch.bytes >= self.cfg.batch_bytes {
                 self.flush().await?;
@@ -1496,6 +1572,80 @@ cpus: [0]";
             (p.counts.blocks, p.counts.records, p.counts.points),
             (1, 1, 0)
         );
+    }
+
+    #[cfg(target_endian = "little")]
+    #[tokio::test]
+    async fn shared_fragments_keep_native_order_across_copied_rows_and_release_the_owner() {
+        let (_, mut sink) = test_exporter(
+            Url::parse("http://localhost").unwrap(),
+            TransportErrorPolicy::Stop,
+        );
+        let schema: Arc<[SAIStatMetadata]> = vec![SAIStatMetadata::new("port", 1, 0); 1024].into();
+        let mut reference = Batch::default();
+        let mut owners = Vec::new();
+        let mut pointers = Vec::new();
+        for tick in 0..5 {
+            let mut input = SAIStatsBatch::default();
+            for row in 0..2 {
+                let n = tick * 2 + row;
+                input.push_shared_record(n, schema.clone(), (0..1024).map(|x| (n << 32) + x));
+            }
+            if tick % 2 == 0 {
+                // A mixed batch must not be pinned for just the wide rows.
+                input.push_record(tick, []);
+            }
+            for record in input.iter() {
+                reference.add(record).unwrap();
+                if tick % 2 == 1 {
+                    let SAIStatsView::Shared { values, .. } = record.stats else {
+                        unreachable!()
+                    };
+                    pointers.push(values.as_ptr() as usize);
+                }
+            }
+            let input = Arc::new(input);
+            owners.push(Arc::downgrade(&input));
+            sink.accept(input).await.unwrap();
+        }
+        let expected = reference.finish("device", "run", &mut 0);
+        let output = sink.batch.finish("device", "run", &mut 0);
+        assert_eq!(output.size, expected.size);
+        assert_eq!(output.counts.points, 10 * 1024);
+        assert_eq!(output.pieces.concat(), expected.pieces.concat());
+        for ptr in pointers {
+            assert!(output.pieces.iter().any(|v| v.as_ptr() as usize == ptr));
+        }
+        for (index, owner) in owners.iter().enumerate() {
+            assert_eq!(owner.upgrade().is_some(), index % 2 == 1);
+        }
+        drop(output);
+        assert!(owners.iter().all(|owner| owner.upgrade().is_none()));
+    }
+
+    #[tokio::test]
+    async fn wide_rows_are_accounted_on_backoff_and_for32_keeps_its_contiguous_input() {
+        for for32 in [true, false] {
+            let url = Url::parse("http://localhost").unwrap();
+            let (_, mut sink) = test_exporter(url.clone(), TransportErrorPolicy::DropAndReconnect);
+            if for32 {
+                Arc::make_mut(&mut sink.endpoint).offsets_url = Some(url);
+            }
+            let mut input = SAIStatsBatch::default();
+            let schema = vec![SAIStatMetadata::new("port", 1, 0); 4096].into();
+            input.push_shared_record(99, schema, 0..4096);
+            let input = Arc::new(input);
+            let upstream = Arc::downgrade(&input);
+            sink.accept(input).await.unwrap();
+            if for32 {
+                assert!(upstream.upgrade().is_none());
+                assert_eq!(sink.batch.lanes[0].values.len(), 4096 * 8);
+            }
+            sink.backoff("test");
+            assert!(upstream.upgrade().is_none());
+            assert_eq!(sink.totals.delivery.discarded_records, 1);
+            assert_eq!(sink.totals.delivery.discarded_points, 4096);
+        }
     }
 
     #[test]
