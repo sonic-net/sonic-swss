@@ -804,6 +804,7 @@ bool NeighOrch::setNextHopsFlag(const vector<NextHopKey> &nexthops, const uint32
     SWSS_LOG_ENTER();
 
     vector<NextHopKey> changed;
+    set<NextHopKey> seen;
     for (const auto &nexthop : nexthops)
     {
         auto nhop = m_syncdNextHops.find(nexthop);
@@ -812,12 +813,11 @@ bool NeighOrch::setNextHopsFlag(const vector<NextHopKey> &nexthops, const uint32
                         nexthop.ip_address.to_string().c_str(), nexthop.alias.c_str());
         assert(nhop != m_syncdNextHops.end());
 
-        if (nhop->second.nh_flags & nh_flag)
+        if ((nhop->second.nh_flags & nh_flag) || !seen.insert(nexthop).second)
         {
             continue;
         }
 
-        nhop->second.nh_flags |= nh_flag;
         changed.push_back(nexthop);
     }
 
@@ -831,13 +831,23 @@ bool NeighOrch::setNextHopsFlag(const vector<NextHopKey> &nexthops, const uint32
     switch (nh_flag)
     {
         case NHFLAGS_IFDOWN:
+            /* The ECMP member update does not read the flags, so it runs first, in bulk */
             rc = gRouteOrch->invalidnexthopsinNextHopGroups(changed, count);
+            /*
+             * Protection groups check whether a leg still has a live member, so
+             * flag and report one next hop at a time, as without batching
+             */
             for (const auto &nexthop : changed)
             {
+                m_syncdNextHops.at(nexthop).nh_flags |= nh_flag;
                 rc &= gNhgOrch->invalidateNextHop(nexthop);
             }
             break;
         default:
+            for (const auto &nexthop : changed)
+            {
+                m_syncdNextHops.at(nexthop).nh_flags |= nh_flag;
+            }
             assert(0);
             break;
     }
@@ -855,18 +865,18 @@ bool NeighOrch::clearNextHopsFlag(const vector<NextHopKey> &nexthops, const uint
     SWSS_LOG_ENTER();
 
     vector<NextHopKey> changed;
+    set<NextHopKey> seen;
     for (const auto &nexthop : nexthops)
     {
         auto nhop = m_syncdNextHops.find(nexthop);
 
         assert(nhop != m_syncdNextHops.end());
 
-        if (!(nhop->second.nh_flags & nh_flag))
+        if (!(nhop->second.nh_flags & nh_flag) || !seen.insert(nexthop).second)
         {
             continue;
         }
 
-        nhop->second.nh_flags &= ~nh_flag;
         SWSS_LOG_INFO("clearnexthop on %s seen on port %s ",
                             nexthop.ip_address.to_string().c_str(), nexthop.alias.c_str());
         changed.push_back(nexthop);
@@ -882,13 +892,20 @@ bool NeighOrch::clearNextHopsFlag(const vector<NextHopKey> &nexthops, const uint
     switch (nh_flag)
     {
         case NHFLAGS_IFDOWN:
+            /* The ECMP member update does not read the flags, so it runs first, in bulk */
             rc = gRouteOrch->validnexthopsinNextHopGroups(changed, count);
+            /* Clear and report one next hop at a time, as without batching */
             for (const auto &nexthop : changed)
             {
+                m_syncdNextHops.at(nexthop).nh_flags &= ~nh_flag;
                 rc &= gNhgOrch->validateNextHop(nexthop);
             }
             break;
         default:
+            for (const auto &nexthop : changed)
+            {
+                m_syncdNextHops.at(nexthop).nh_flags &= ~nh_flag;
+            }
             assert(0);
             break;
     }
