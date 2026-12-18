@@ -24,6 +24,8 @@ public:
 
 private:
     void reconcileNeighResolveTable(DBConnector *appDb);
+    void loadStaticNeighbors();
+    bool isStaticNeighbor(const std::string &alias, const IpAddress &ip) const;
     bool isIntfStateOk(const std::string &alias);
     bool setNeighbor(const std::string& alias, const IpAddress& ip, const MacAddress& mac);
     bool setFailedNeighborIncomplete(const std::string& alias, const IpAddress& ip);
@@ -46,6 +48,9 @@ private:
     unique_ptr<Table> m_cfgVoqInbandInterfaceTable;
 
     Table m_statePortTable, m_stateLagTable, m_stateVlanTable, m_stateIntfTable, m_stateNeighRestoreTable;
+    Table m_cfgNeighTable;
+    /* "<alias>|<ip>" of the CONFIG_DB NEIGH entries with a MAC, installed as NUD_PERMANENT */
+    std::set<std::string> m_staticNeighbors;
     struct nl_sock *m_nl_sock;
 };
 
