@@ -96,6 +96,7 @@ private:
         string peer; // Actual resource; desired fields above may already differ.
         unsigned retryAttempts = 0;
         uint64_t retryAt = 0;
+        string lastInstallFailureStage;
     };
     struct ProtectionPeer
     {
@@ -153,7 +154,8 @@ private:
     static uint64_t monotonicMs();
     std::function<uint64_t()> m_protectionNow = monotonicMs;
     swss::SelectableTimer *m_protectionRetryTimer = nullptr; // Owned by Orch's timer executor.
-    sai_object_id_t createSaiBridgeNextHop(sai_object_id_t tunnel, const string &ip, bool skipStatusHandling = false);
+    sai_object_id_t createSaiBridgeNextHop(sai_object_id_t tunnel, const string &ip,
+                                           bool skipStatusHandling = false, sai_status_t *createStatus = nullptr);
 
     vector<Table*> m_appTables;
 

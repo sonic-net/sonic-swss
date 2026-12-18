@@ -46,7 +46,8 @@ bool protectionId(const string &text, uint32_t &id)
 }
 } // namespace
 
-sai_object_id_t L2NhgOrch::createSaiBridgeNextHop(sai_object_id_t tunnel, const string &ip, bool skipStatusHandling)
+sai_object_id_t L2NhgOrch::createSaiBridgeNextHop(sai_object_id_t tunnel, const string &ip,
+                                                  bool skipStatusHandling, sai_status_t *createStatus)
 {
     sai_attribute_t attrs[3]{};
     attrs[0].id = SAI_NEXT_HOP_ATTR_TYPE;
@@ -57,14 +58,13 @@ sai_object_id_t L2NhgOrch::createSaiBridgeNextHop(sai_object_id_t tunnel, const 
     attrs[2].value.oid = tunnel;
     sai_object_id_t oid = SAI_NULL_OBJECT_ID;
     const auto status = sai_next_hop_api->create_next_hop(&oid, gSwitchId, 3, attrs);
+    if (createStatus)
+    {
+        *createStatus = status;
+    }
     if (status != SAI_STATUS_SUCCESS)
     {
-        if (skipStatusHandling)
-        {
-            SWSS_LOG_ERROR("event=protection_next_hop_create_failed peer=%s tunnel_oid=0x%" PRIx64
-                           " status=%d action=retain_and_retry", ip.c_str(), tunnel, status);
-        }
-        else
+        if (!skipStatusHandling)
         {
             parseHandleSaiStatusFailure(handleSaiCreateStatus(SAI_API_NEXT_HOP, status));
         }
@@ -122,6 +122,7 @@ bool L2NhgOrch::updateProtectionRow(const KeyOpFieldsValuesTuple &row)
             {
                 member.retryAttempts = 0;
                 member.retryAt = 0;
+                member.lastInstallFailureStage.clear();
             }
             member.owner = id;
             member.ip = ip.to_string();
@@ -372,8 +373,10 @@ bool L2NhgOrch::installProtectionMember(ProtectionMember &member)
     {
         return false;
     }
-    auto retry = [&](const char *stage)
+    auto retry = [&](const char *stage, const string &status)
     {
+        const bool newFailureStage = member.lastInstallFailureStage != stage;
+        member.lastInstallFailureStage = stage;
         if (member.retryAttempts < std::numeric_limits<unsigned>::max())
         {
             ++member.retryAttempts;
@@ -381,9 +384,18 @@ bool L2NhgOrch::installProtectionMember(ProtectionMember &member)
         const auto delay = std::min<uint64_t>(100ULL << std::min(member.retryAttempts - 1, 6u), 5000);
         member.retryAt = delay > std::numeric_limits<uint64_t>::max() - now ?
                          std::numeric_limits<uint64_t>::max() : now + delay;
-        SWSS_LOG_ERROR("event=protection_member_install_failed member_id=%u peer=%s stage=%s "
-                       "attempt=%u action=retain_and_retry",
-                       member.owner, member.ip.c_str(), stage, member.retryAttempts);
+        if (newFailureStage)
+        {
+            SWSS_LOG_ERROR("event=protection_member_install_failed member_id=%u peer=%s stage=%s "
+                           "status=%s attempt=%u action=retain_and_retry",
+                           member.owner, member.ip.c_str(), stage, status.c_str(), member.retryAttempts);
+        }
+        else
+        {
+            SWSS_LOG_DEBUG("event=protection_member_install_failed member_id=%u peer=%s stage=%s "
+                           "status=%s attempt=%u action=retain_and_retry",
+                           member.owner, member.ip.c_str(), stage, status.c_str(), member.retryAttempts);
+        }
         return false;
     };
     auto existing = m_protectionPeers.find(member.ip);
@@ -413,18 +425,20 @@ bool L2NhgOrch::installProtectionMember(ProtectionMember &member)
     auto tunnel = tunnels->getVxlanTunnel(peer.tunnel);
     if (!tunnel->setProtectionRmac(member.owner, member.mac))
     {
-        return retry("rmac_set");
+        return retry("rmac_set", "unavailable");
     }
     if (peer.nh == SAI_NULL_OBJECT_ID)
     {
-        peer.nh = createSaiBridgeNextHop(tunnel->getTunnelId(), member.ip, true);
+        sai_status_t createStatus = SAI_STATUS_SUCCESS;
+        peer.nh = createSaiBridgeNextHop(tunnel->getTunnelId(), member.ip, true, &createStatus);
         if (peer.nh == SAI_NULL_OBJECT_ID)
         {
-            return retry("next_hop_create");
+            return retry("next_hop_create", to_string(createStatus));
         }
     }
     member.retryAttempts = 0;
     member.retryAt = 0;
+    member.lastInstallFailureStage.clear();
     return true;
 }
 

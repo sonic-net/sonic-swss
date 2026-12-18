@@ -66,7 +66,10 @@ private:
         bool dirty = true; // Current attachment needs a policy/binding/port evaluation.
         bool blocked = false; // Terminal path-programming failure; validated CONFIG SET re-arms.
         bool partialFailure = false; // An initial/replacement write may be partly installed.
-        bool cleanupBlocked = false; // Terminal clear/read failure; keep pins until explicit reapplication.
+        // An unsupported clear stops automatic retries. Keep both possible
+        // group pins until an explicit config event re-arms cleanup and SAI
+        // confirms the clear, or PortsOrch confirms removal of this incarnation.
+        bool cleanupBlocked = false;
         // cleanupPending holds all possibly written group pins until SAI
         // confirms that the bridge port no longer refers to them.
         bool cleanupPending = false;
@@ -89,8 +92,11 @@ private:
         bool wtrCompleted = false; // One window per continuous eligible UP period.
         uint64_t wtrDeadline = 0;
         bool pathPending = false; // Selected path has not passed SAI readback yet.
+        // Track the target and first attach write sequence across retries.
+        // These do not certify the selected path: a successful SET can precede
+        // the SAI state transition, so committedPrimary requires matching GET.
         sai_object_id_t verificationGroup = SAI_NULL_OBJECT_ID;
-        unsigned pendingAttachWrite = 3; // First initial SET not confirmed; 3 means none.
+        unsigned pendingAttachWrite = 3; // Next unwritten attribute; 3 means none.
         bool resetBackoffOnEvent = false; // A new config/port/binding event may retry immediately.
         unsigned retryAttempts = 0;
         uint64_t retryAt = 0;

@@ -497,6 +497,60 @@ TEST_F(L2ProtectionTest, MemberProgrammingRetryBackoffCapsAtFiveSeconds)
     EXPECT_TRUE(builder->hasActiveL2Nhg("2147483649"));
 }
 
+TEST_F(L2ProtectionTest, RepeatedMemberInstallFailureDoesNotRepeatErrorLog)
+{
+    auto &logger = swss::Logger::getInstance();
+    const auto priority = logger.getMinPrio();
+    logger.setMinPrio(swss::Logger::SWSS_ERROR);
+    logger.swssOutputNotify("orchagent", "STDOUT");
+    fault = "nh-create";
+    faultStatus = SAI_STATUS_INSUFFICIENT_RESOURCES;
+    member("1073741825"); group("2147483649", "1073741825");
+
+    testing::internal::CaptureStdout();
+    step();
+    const auto first = testing::internal::GetCapturedStdout();
+    const auto retryAt = builder->m_protectionMembers.at("1073741825").retryAt;
+    testing::internal::CaptureStdout();
+    protectionNow = retryAt;
+    builder->reconcileProtection();
+    const auto repeated = testing::internal::GetCapturedStdout();
+    logger.swssOutputNotify("orchagent", "SYSLOG");
+    logger.setMinPrio(priority);
+
+    EXPECT_NE(first.find("event=protection_member_install_failed"), string::npos);
+    EXPECT_NE(first.find("status=" + to_string(SAI_STATUS_INSUFFICIENT_RESOURCES)), string::npos);
+    EXPECT_EQ(first.find("event=protection_next_hop_create_failed"), string::npos);
+    EXPECT_EQ(repeated.find("event=protection_member_install_failed"), string::npos);
+    EXPECT_EQ(repeated.find("event=protection_next_hop_create_failed"), string::npos);
+}
+
+TEST_F(L2ProtectionTest, ChangedMemberInstallFailureStageReportsError)
+{
+    auto &logger = swss::Logger::getInstance();
+    const auto priority = logger.getMinPrio();
+    logger.setMinPrio(swss::Logger::SWSS_ERROR);
+    logger.swssOutputNotify("orchagent", "STDOUT");
+    fault = "rmac-set";
+    member("1073741825"); group("2147483649", "1073741825");
+
+    testing::internal::CaptureStdout();
+    step();
+    const auto rmacFailure = testing::internal::GetCapturedStdout();
+    fault = "nh-create";
+    protectionNow = builder->m_protectionMembers.at("1073741825").retryAt;
+    testing::internal::CaptureStdout();
+    builder->reconcileProtection();
+    const auto nextHopFailure = testing::internal::GetCapturedStdout();
+    logger.swssOutputNotify("orchagent", "SYSLOG");
+    logger.setMinPrio(priority);
+
+    EXPECT_NE(rmacFailure.find("event=protection_member_install_failed"), string::npos);
+    EXPECT_NE(rmacFailure.find("stage=rmac_set"), string::npos);
+    EXPECT_NE(nextHopFailure.find("event=protection_member_install_failed"), string::npos);
+    EXPECT_NE(nextHopFailure.find("stage=next_hop_create"), string::npos);
+}
+
 TEST_F(L2ProtectionTest, RemovalFailuresRetainResourcesForRetry)
 {
     for (const string stage : {"member-remove","nh-remove","default-get","rmac-set","tunnel-remove","group-remove"})
@@ -2280,6 +2334,32 @@ TEST_F(BpProtectionObserverTest, ProtectedTerminalRetirementFailureReportsSaiHea
     setSaiFailureStatus(false);
 }
 
+TEST_F(BpProtectionObserverTest, MissingAdminDownOnProtectedBridgeCompletesRemoval)
+{
+    attached();
+    Port value = port();
+    bridgeFault = "disable";
+    bridgeStatus = SAI_STATUS_ITEM_NOT_FOUND;
+
+    ASSERT_TRUE(gPortsOrch->removeBridgePort(value));
+    EXPECT_EQ(bridgeRemoves, 1u);
+    EXPECT_EQ(port().m_bridge_port_id, SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(refs(), 0u);
+}
+
+TEST_F(BpProtectionObserverTest, MissingAdminDownAddressOnProtectedBridgeCompletesRemoval)
+{
+    attached();
+    Port value = port();
+    bridgeFault = "disable";
+    bridgeStatus = SAI_STATUS_ADDR_NOT_FOUND;
+
+    ASSERT_TRUE(gPortsOrch->removeBridgePort(value));
+    EXPECT_EQ(bridgeRemoves, 1u);
+    EXPECT_EQ(port().m_bridge_port_id, SAI_NULL_OBJECT_ID);
+    EXPECT_EQ(refs(), 0u);
+}
+
 TEST_F(BpProtectionObserverTest, BestEffortClearFailureKeepsPinUntilRemoval)
 {
     attached();
@@ -3113,6 +3193,8 @@ TEST_F(BpProtectionFsmTest, TerminalCleanupStopsAutomaticCallsAndPreservesRefere
     apply(APP_BP_PROTECTION_BINDING_TABLE_NAME, DEL_COMMAND);
     EXPECT_TRUE(runtime().blocked); EXPECT_TRUE(runtime().cleanupBlocked); EXPECT_TRUE(runtime().cleanupPending);
     EXPECT_EQ(refs(), 1u); EXPECT_EQ(state().at("protection_state"), "PRIMARY");
+    EXPECT_EQ(state().at("reconciliation_state"), "INCONSISTENT");
+    EXPECT_EQ(state().at("reconciliation_reason"), "sai_unsupported");
     const auto writes = bridgeWrites.size(); const auto reads = bridgeReads;
     bridgeFault.clear(); bind(); link(false); addEvent(port()); tick(100000);
     EXPECT_EQ(bridgeWrites.size(), writes); EXPECT_EQ(bridgeReads, reads); EXPECT_EQ(refs(), 1u);

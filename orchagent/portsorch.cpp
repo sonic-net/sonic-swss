@@ -7582,7 +7582,8 @@ bool PortsOrch::removeBridgePort(Port &port)
         SWSS_LOG_ERROR("Failed to set bridge port %s admin status to DOWN, rv:%d",
             port.m_alias.c_str(), status);
         task_process_status handle_status = handleSaiSetStatus(SAI_API_BRIDGE, status);
-        if (protectedRemoval || handle_status != task_success)
+        const bool absent = status == SAI_STATUS_ITEM_NOT_FOUND || status == SAI_STATUS_ADDR_NOT_FOUND;
+        if ((protectedRemoval && !absent) || handle_status != task_success)
         {
             restoreProtection();
             return protectedRemoval ? false : parseHandleSaiStatusFailure(handle_status);

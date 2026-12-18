@@ -30,6 +30,9 @@ const string protectionTypeField = "type";
 
 bool hasProtectionObjectTag(const string &key)
 {
+    // FRR enum nhg_type reserves 4/8 for FPM BPP Member/Group IDs; the
+    // shared fpmsyncd/fpm/fpm.h mirrors that allocation. See SONiC BPP HLD
+    // section 8.6 for the four-bit tag and channel-ownership contract.
     try
     {
         size_t length = 0;
