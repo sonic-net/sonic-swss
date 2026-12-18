@@ -1950,6 +1950,12 @@ void SwitchOrch::doTask(SelectableTimer &timer)
     }
 }
 
+static bool isSensorAttributeUnsupported(sai_status_t status)
+{
+    return status == SAI_STATUS_NOT_SUPPORTED || status == SAI_STATUS_NOT_IMPLEMENTED ||
+           SAI_STATUS_IS_ATTR_NOT_SUPPORTED(status) || SAI_STATUS_IS_ATTR_NOT_IMPLEMENTED(status);
+}
+
 void SwitchOrch::initAsicSensorsPoller()
 {
     SWSS_LOG_ENTER();
@@ -1989,8 +1995,7 @@ void SwitchOrch::initSensorsPoller(SensorsPollerContext &ctx)
                 sw.numTempSensors = attr.value.u8;
                 sw.numTempSensorsInitialized = true;
             }
-            else if (SAI_STATUS_IS_ATTR_NOT_SUPPORTED(status) || SAI_STATUS_IS_ATTR_NOT_IMPLEMENTED(status)
-                     || status == SAI_STATUS_NOT_SUPPORTED || status == SAI_STATUS_NOT_IMPLEMENTED)
+            else if (isSensorAttributeUnsupported(status))
             {
                 sw.numTempSensorsInitialized = true;
                 SWSS_LOG_INFO("%s sensors : SAI_SWITCH_ATTR_MAX_NUMBER_OF_TEMP_SENSORS not supported on %s",
@@ -2145,7 +2150,7 @@ void SwitchOrch::pollSensors(SensorsPollerContext &ctx)
                 values.emplace_back("maximum_temperature", std::to_string(attr.value.s32));
                 ctx.table->set(sw.tableKey, values);
             }
-            else if (status == SAI_STATUS_NOT_SUPPORTED || status == SAI_STATUS_NOT_IMPLEMENTED)
+            else if (isSensorAttributeUnsupported(status))
             {
                 sw.maxTempSupported = false;
                 SWSS_LOG_INFO("%s sensors : SAI_SWITCH_ATTR_MAX_TEMP not supported on %s",
@@ -2170,7 +2175,7 @@ void SwitchOrch::pollSensors(SensorsPollerContext &ctx)
                 values.emplace_back("average_temperature", std::to_string(attr.value.s32));
                 ctx.table->set(sw.tableKey, values);
             }
-            else if (status == SAI_STATUS_NOT_SUPPORTED || status == SAI_STATUS_NOT_IMPLEMENTED)
+            else if (isSensorAttributeUnsupported(status))
             {
                 sw.avgTempSupported = false;
                 SWSS_LOG_INFO("%s sensors : SAI_SWITCH_ATTR_AVERAGE_TEMP not supported on %s",
