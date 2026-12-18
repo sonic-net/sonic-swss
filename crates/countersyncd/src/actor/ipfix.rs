@@ -1130,7 +1130,11 @@ fn get_ipfix_message_length(data: &[u8]) -> Result<u16, &'static str> {
         return Err("Data too short for IPFIX header");
     }
     // IPFIX message length is at byte positions 2-3 (0-indexed)
-    Ok(NetworkEndian::read_u16(&data[2..4]))
+    let len = NetworkEndian::read_u16(&data[2..4]);
+    if len < 16 {
+        return Err("IPFIX message length is shorter than the 16-byte header");
+    }
+    Ok(len)
 }
 
 #[cfg(test)]
@@ -1140,6 +1144,18 @@ mod test {
     use std::io::Write;
     use std::sync::{Arc, Mutex, Once, OnceLock};
     use tokio::sync::mpsc::channel;
+
+    #[test]
+    fn test_ipfix_message_length_rejects_invalid_lengths() {
+        let mut header = [0u8; 16];
+        header[0..2].copy_from_slice(&10u16.to_be_bytes());
+        for length in 0u16..16 {
+            header[2..4].copy_from_slice(&length.to_be_bytes());
+            assert!(get_ipfix_message_length(&header).is_err());
+        }
+        header[2..4].copy_from_slice(&16u16.to_be_bytes());
+        assert_eq!(get_ipfix_message_length(&header), Ok(16));
+    }
 
     static INIT_ENV_LOGGER: Once = Once::new();
     static LOG_BUFFER: OnceLock<Arc<Mutex<Vec<u8>>>> = OnceLock::new();
