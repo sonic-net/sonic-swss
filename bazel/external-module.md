@@ -122,13 +122,9 @@ bazel build --config=release @sonic_swss//orchagent:orchagent
 
 ## Rust callers
 
-SWSS consumes Common's public Rust library target
-`@sonic_swss_common//crates/swss-common:swss_common`. Common owns its bindings
-and native-library linkage. Bazel resolves shared third-party targets from
-[`sonic-rust-deps@0.0.5-4064a814e8530300a7acbad4a9aff0621e2fb98e`](https://github.com/sonic-net/sonic-bazel-registry/tree/main/modules/sonic-rust-deps/0.0.5-4064a814e8530300a7acbad4a9aff0621e2fb98e).
-That shared module resolves its tracked Cargo inputs with `rules_rs`. Common
-and SWSS select the same `serde` and `serde_core` targets, so their public Rust
-types use compatible Serde traits without caller repository mappings.
+SWSS compiles Common's Rust crate from the rev in its own `Cargo.lock`, with
+the bindings from `@sonic_swss_common//crates/swss-common:bindings.rs`. A root
+that depends on SWSS must select the `sonic-swss-common` commit that rev names.
 
 Building `countersyncd` also needs Rust and bindgen toolchains registered by the
 consuming root. Use the `rules_rs` 0.1.0 extensions and Rust 1.90.0 settings in
@@ -182,7 +178,7 @@ The C++ module uses these public interfaces for programs and tests:
 | Input | Public label |
 | --- | --- |
 | Common shared library | `@sonic_swss_common//:libswsscommon_shared` |
-| Common Rust library | `@sonic_swss_common//crates/swss-common:swss_common` |
+| Common Rust bindings | `@sonic_swss_common//crates/swss-common:bindings.rs` |
 | SAI metadata libraries | `@sonic_sairedis//meta:saimetadata_shared`, `@sonic_sairedis//meta:saimeta_shared` |
 | sairedis shared library | `@sonic_sairedis//lib:sairedis_shared` |
 | DASH generated headers and shared library | `@sonic_dash_api//:dashapi` |

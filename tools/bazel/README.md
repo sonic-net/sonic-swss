@@ -126,24 +126,16 @@ normal-release CI contract does not validate DEBUG, ASAN or GCOV settings.
 
 ## Rust builds
 
-`//crates/countersyncd:countersyncd` uses `rules_rs` 0.1.0 and Common's public
-Rust library, `@sonic_swss_common//crates/swss-common:swss_common`. Common owns
-the Rust sources, generated bindings and native-library linkage. Bazel and Cargo
-select the same landed Common source revision from its maintained `master`.
-
-SWSS and Common both depend on the registry-published `sonic-rust-deps`
-module, which resolves third-party crates from its tracked Cargo inputs using
-`rules_rs`. Their `serde` and `serde_core` dependencies select the same public
-targets from that module. SWSS's JSON serializer therefore recognizes the
-Serde implementations on Common's string type because both use the same
-compiled Serde library. The native CI jobs build `countersyncd`, run its version
+`//crates/countersyncd:countersyncd` uses `rules_rs` 0.1.0 and reads SWSS's
+`Cargo.toml` and `Cargo.lock` (`@sonic_rust_deps` is that hub). Common's Rust
+crate is compiled in the same graph from the rev in `Cargo.lock`, which must be
+the `sonic-swss-common` module's commit; the module supplies the bindings and
+native library. SWSS and Common therefore share one Serde library. The native CI jobs build `countersyncd`, run its version
 command, test that JSON roundtrip and inspect the resolved dependency graph.
 
 To add a third-party crate, update the Cargo manifest and lock and the direct
 `RUST_DEPS` list in
 [crates/countersyncd/BUILD.bazel](../../crates/countersyncd/BUILD.bazel).
-If the shared module does not yet expose the required crate or features,
-update `sonic-rust-deps` in `sonic-build-infra` and publish its registry version.
 No preparation script or `Cargo.Bazel.lock` is needed. CI retains the Cargo
 inputs, generated `MODULE.bazel.lock` and resolved Serde labels. External
 callers must apply the same [Rust toolchain settings](../../bazel/external-module.md#rust-callers).

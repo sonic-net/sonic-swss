@@ -17,7 +17,7 @@ CARGO_PACKAGE_ENV = {
 }
 
 # Keep these direct dependencies aligned with countersyncd/Cargo.toml.
-# The shared module resolves their transitive crates, including Serde, once.
+# @sonic_rust_deps is this repository's Cargo.lock hub.
 RUST_DEPS = [
     "@sonic_rust_deps//:ahash",
     "@sonic_rust_deps//:byteorder",
@@ -47,13 +47,13 @@ RUST_DEPS = [
     "@sonic_rust_deps//:reqwest-tracing",
     "@sonic_rust_deps//:serde",
     "@sonic_rust_deps//:serde_yaml",
+    "@sonic_rust_deps//:swss-common",
     "@sonic_rust_deps//:tokio",
     "@sonic_rust_deps//:tonic",
     "@sonic_rust_deps//:tonic-health",
     "@sonic_rust_deps//:tracing",
     "@sonic_rust_deps//:tracing-opentelemetry",
     "@sonic_rust_deps//:tracing-subscriber",
-    "@sonic_swss_common//crates/swss-common:swss_common",
 ]
 
 rust_library(
@@ -109,7 +109,7 @@ rust_test(
     visibility = ["//visibility:private"],
     deps = [
         "@sonic_rust_deps//:serde_json",
-        "@sonic_swss_common//crates/swss-common:swss_common",
+        "@sonic_rust_deps//:swss-common",
     ],
 )
 
