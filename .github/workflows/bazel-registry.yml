@@ -1,0 +1,116 @@
+name: Publish Bazel registry candidate
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/bazel-registry.yml
+      - .github/scripts/**
+  workflow_run:
+    workflows: ["Bazel"]
+    types: [completed]
+    branches: [master]
+  schedule:
+    - cron: '52 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      dry-run:
+        description: Prepare and validate without pushing or opening a PR
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+  actions: read
+
+jobs:
+  unit:
+    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion == 'success'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover -s .github/scripts -p 'registry_test.py'
+
+  plan:
+    needs: unit
+    if: >-
+      github.repository == 'sonic-net/sonic-swss' &&
+      (
+        (github.event_name == 'workflow_run' &&
+         github.event.workflow_run.event == 'push' &&
+         github.event.workflow_run.head_branch == 'master' &&
+         github.event.workflow_run.conclusion == 'success') ||
+        (github.event_name != 'pull_request' && github.ref == 'refs/heads/master' &&
+         (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'))
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    outputs:
+      ready: ${{ steps.proposal.outputs.ready }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Prepare and validate with read-only credentials
+        id: proposal
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_REPOSITORY: ${{ github.repository }}
+          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$SOURCE_COMMIT" ]]; then
+            args+=(--commit "$SOURCE_COMMIT" --source-run-id "$SOURCE_RUN_ID")
+          fi
+          python3 -B .github/scripts/publish_registry.py \
+            --module sonic-swss --repository "$SOURCE_REPOSITORY" \
+            --plan-dir "$RUNNER_TEMP/registry-candidate" "${args[@]}"
+          if [[ -f "$RUNNER_TEMP/registry-candidate/proposal.json" ]]; then
+            echo 'ready=true' >> "$GITHUB_OUTPUT"
+          fi
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: steps.proposal.outputs.ready == 'true'
+        with:
+          name: registry-candidate
+          path: ${{ runner.temp }}/registry-candidate/
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    needs: plan
+    if: >-
+      needs.plan.outputs.ready == 'true' &&
+      !(github.event_name == 'workflow_dispatch' && inputs['dry-run'])
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: bazel-registry-sonic-swss
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: registry-candidate
+          path: ${{ runner.temp }}/registry-candidate/
+      - name: Publish the validated candidate without running registry code
+        env:
+          GH_TOKEN: ${{ secrets.GH_TOKEN }}
+          SOURCE_REPOSITORY: ${{ github.repository }}
+          SOURCE_COMMIT: ${{ github.event.workflow_run.head_sha }}
+          SOURCE_RUN_ID: ${{ github.event.workflow_run.id }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          args=()
+          if [[ -n "$SOURCE_COMMIT" ]]; then
+            args+=(--commit "$SOURCE_COMMIT" --source-run-id "$SOURCE_RUN_ID")
+          fi
+          python3 -B .github/scripts/publish_registry.py \
+            --module sonic-swss --repository "$SOURCE_REPOSITORY" \
+            --publish-plan "$RUNNER_TEMP/registry-candidate" "${args[@]}"
