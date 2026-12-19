@@ -221,11 +221,14 @@ private:
     std::shared_ptr<swss::DBConnector> m_stateDbForNotification = nullptr;
     std::shared_ptr<swss::Table> m_asicSdkHealthEventTable = nullptr;
     std::set<sai_switch_attr_t> m_supportedAsicSdkHealthEventAttributes;
+    // Categories supported by the SAI for each severity, cached by the first successful query
+    std::map<sai_switch_attr_t, std::set<sai_switch_asic_sdk_health_category_t>> m_supportedAsicSdkHealthCategories;
     std::string m_eliminateEventsSha;
     swss::SelectableTimer* m_eliminateEventsTimer = nullptr;
     uint32_t m_fatalEventCount = 0;
 
     void initAsicSdkHealthEventNotification();
+    bool querySupportedAsicSdkHealthCategories(sai_switch_attr_t saiSeverity, const std::string &severityString, std::set<sai_switch_asic_sdk_health_category_t> &supportedCategories);
     void registerAsicSdkHealthEventCategories(sai_switch_attr_t saiSeverity, const std::string &severityString, const std::string &suppressed_category_list="", bool isInitializing=false);
 
     // Switch hash SAI defaults
