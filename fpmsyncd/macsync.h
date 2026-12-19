@@ -102,13 +102,13 @@ public:
     void onWarmStartEnd();
 
     /* After a cold start's connect the EVPN_DF_TABLE keys still waiting for
-     * zebra go by onStaleSweepTimer()'s settle rule, with a DF entry from zebra
-     * in place of a remote MAC. startDfKeyExpiry() returns the seconds to the
-     * first onDfKeyExpiryTimer(), 0 when no key waits; onDfKeyExpiryTimer()
-     * returns the seconds to wait before asking again, 0 when done. */
+     * zebra go STALE_SWEEP_MAX after it. startDfKeyExpiry() returns the
+     * seconds to the first onDfKeyExpiryTimer(), 0 when no key waits;
+     * onDfKeyExpiryTimer() returns the seconds to wait before asking again,
+     * 0 when done, and adds the keys taken as gone to gone. */
     time_t startDfKeyExpiry(
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
-    time_t onDfKeyExpiryTimer(
+    time_t onDfKeyExpiryTimer(std::vector<std::string>& gone,
         std::chrono::steady_clock::time_point now = std::chrono::steady_clock::now());
 
     /* Sends the local MACs whose re-add onEsPortVlan() delayed. */
@@ -250,8 +250,6 @@ private:
     /* The keys found in APPL_DB at start that zebra has not sent since. */
     std::set<std::string> m_esDfUnconfirmed;
     std::chrono::steady_clock::time_point m_dfExpirySince;
-    /* zebra has sent a DF entry since startDfKeyExpiry(). */
-    bool m_dfKeySinceStart {false};
 
     /* Local MACs withdrawn from zebra by onEsPortVlan(), and when to add them back. */
     std::map<std::string, std::chrono::steady_clock::time_point> m_esReAddPending;
