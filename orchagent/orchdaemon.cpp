@@ -1,6 +1,7 @@
 #include <unistd.h>
 #include <unordered_map>
 #include <chrono>
+#include <cstdlib>
 #include <limits.h>
 #include <errno.h>
 #include <signal.h>
@@ -925,7 +926,15 @@ bool OrchDaemon::init()
     m_orchList.push_back(&CounterCheckOrch::getInstance(m_configDb));
 
     vector<string> p4rt_tables = {APP_P4RT_TABLE_NAME};
-    m_p4OrchZmqServer = new swss::ZmqServer(m_p4OrchZmqServerEp, "", false, true);
+    const auto *disableP4RtZmq = std::getenv("SWSS_DISABLE_P4RT_ZMQ");
+    if (disableP4RtZmq && std::string(disableP4RtZmq) == "1")
+    {
+        SWSS_LOG_NOTICE("P4Runtime ZMQ listener disabled by image startup policy");
+    }
+    else
+    {
+        m_p4OrchZmqServer = new swss::ZmqServer(m_p4OrchZmqServerEp, "", false, true);
+    }
     gP4Orch = new P4Orch(m_applDb, p4rt_tables, m_p4OrchZmqServer, vrf_orch);
     m_orchList.push_back(gP4Orch);
 
