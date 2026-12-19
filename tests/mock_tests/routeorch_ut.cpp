@@ -17,9 +17,12 @@
 #include "mock_response_publisher.h"
 #include "mock_sai_api.h"
 #include "bulker.h"
+#include "json.h"
+#include "notifier.h"
 #include "swssnet.h"
 
 extern string gMySwitchType;
+extern redisReply *mockReply;
 extern bool gEnableFibSuppress;
 
 extern std::unique_ptr<MockResponsePublisher> gMockResponsePublisher;
@@ -84,6 +87,214 @@ namespace routeorch_test
     int remove_route_count = 0;
     int sai_fail_count = 0;
     int drop_set_count = 0;
+
+    // Count single and bulk next hop group member calls
+    int single_nhgm_create_count = 0;
+    int single_nhgm_remove_count = 0;
+    int bulk_nhgm_create_count = 0;
+    int bulk_nhgm_remove_count = 0;
+    sai_create_next_hop_group_member_fn old_create_next_hop_group_member = nullptr;
+    sai_remove_next_hop_group_member_fn old_remove_next_hop_group_member = nullptr;
+    sai_bulk_object_create_fn old_create_next_hop_group_members = nullptr;
+    sai_bulk_object_remove_fn old_remove_next_hop_group_members = nullptr;
+
+    // Partial bulk failure: entry 0 runs, entry 1 returns this status, the rest are not executed
+    sai_status_t bulk_nhgm_fail_status = SAI_STATUS_SUCCESS;
+    // Returned by single member creates retrying the entry that failed in the last bulk create
+    sai_status_t single_nhgm_create_fail_status = SAI_STATUS_SUCCESS;
+    // Next hop of each entry in the last bulk create, and members of the last bulk remove
+    std::vector<sai_object_id_t> bulk_nhgm_create_nh_ids;
+    std::vector<sai_object_id_t> bulk_nhgm_remove_ids;
+
+    sai_status_t _ut_stub_create_next_hop_group_members(
+        _In_ sai_object_id_t switch_id,
+        _In_ uint32_t object_count,
+        _In_ const uint32_t *attr_count,
+        _In_ const sai_attribute_t **attr_list,
+        _In_ sai_bulk_op_error_mode_t mode,
+        _Out_ sai_object_id_t *object_id,
+        _Out_ sai_status_t *object_statuses)
+    {
+        bulk_nhgm_create_count++;
+        bulk_nhgm_create_nh_ids.clear();
+        for (uint32_t i = 0; i < object_count; i++)
+        {
+            for (uint32_t j = 0; j < attr_count[i]; j++)
+            {
+                if (attr_list[i][j].id == SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID)
+                {
+                    bulk_nhgm_create_nh_ids.push_back(attr_list[i][j].value.oid);
+                }
+            }
+        }
+        if (bulk_nhgm_fail_status == SAI_STATUS_SUCCESS || object_count < 2)
+        {
+            return old_create_next_hop_group_members(switch_id, object_count, attr_count, attr_list, mode,
+                                                     object_id, object_statuses);
+        }
+        old_create_next_hop_group_members(switch_id, 1, attr_count, attr_list, mode, object_id, object_statuses);
+        for (uint32_t i = 1; i < object_count; i++)
+        {
+            object_id[i] = SAI_NULL_OBJECT_ID;
+            object_statuses[i] = (i == 1) ? bulk_nhgm_fail_status : SAI_STATUS_NOT_EXECUTED;
+        }
+        return bulk_nhgm_fail_status;
+    }
+
+    sai_status_t _ut_stub_remove_next_hop_group_members(
+        _In_ uint32_t object_count,
+        _In_ const sai_object_id_t *object_id,
+        _In_ sai_bulk_op_error_mode_t mode,
+        _Out_ sai_status_t *object_statuses)
+    {
+        bulk_nhgm_remove_count++;
+        bulk_nhgm_remove_ids.assign(object_id, object_id + object_count);
+        if (bulk_nhgm_fail_status == SAI_STATUS_SUCCESS || object_count < 2)
+        {
+            return old_remove_next_hop_group_members(object_count, object_id, mode, object_statuses);
+        }
+        old_remove_next_hop_group_members(1, object_id, mode, object_statuses);
+        for (uint32_t i = 1; i < object_count; i++)
+        {
+            object_statuses[i] = (i == 1) ? bulk_nhgm_fail_status : SAI_STATUS_NOT_EXECUTED;
+        }
+        return bulk_nhgm_fail_status;
+    }
+
+    sai_status_t _ut_stub_create_next_hop_group_member(
+        _Out_ sai_object_id_t *next_hop_group_member_id,
+        _In_ sai_object_id_t switch_id,
+        _In_ uint32_t attr_count,
+        _In_ const sai_attribute_t *attr_list)
+    {
+        single_nhgm_create_count++;
+        if (single_nhgm_create_fail_status != SAI_STATUS_SUCCESS)
+        {
+            for (uint32_t i = 0; i < attr_count; i++)
+            {
+                if (attr_list[i].id == SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID &&
+                    bulk_nhgm_create_nh_ids.size() > 1 &&
+                    attr_list[i].value.oid == bulk_nhgm_create_nh_ids[1])
+                {
+                    return single_nhgm_create_fail_status;
+                }
+            }
+        }
+        return old_create_next_hop_group_member(next_hop_group_member_id, switch_id, attr_count, attr_list);
+    }
+
+    sai_status_t _ut_stub_remove_next_hop_group_member(
+        _In_ sai_object_id_t next_hop_group_member_id)
+    {
+        single_nhgm_remove_count++;
+        return old_remove_next_hop_group_member(next_hop_group_member_id);
+    }
+
+    void hookSingleNhgMemberApis()
+    {
+        single_nhgm_create_count = 0;
+        single_nhgm_remove_count = 0;
+        bulk_nhgm_create_count = 0;
+        bulk_nhgm_remove_count = 0;
+        bulk_nhgm_fail_status = SAI_STATUS_SUCCESS;
+        single_nhgm_create_fail_status = SAI_STATUS_SUCCESS;
+        old_create_next_hop_group_member = sai_next_hop_group_api->create_next_hop_group_member;
+        old_remove_next_hop_group_member = sai_next_hop_group_api->remove_next_hop_group_member;
+        // The member bulker copied the bulk API pointers at construction, so hook its copies
+        old_create_next_hop_group_members = gRouteOrch->gNextHopGroupMemberBulker.create_entries;
+        old_remove_next_hop_group_members = gRouteOrch->gNextHopGroupMemberBulker.remove_entries;
+        sai_next_hop_group_api->create_next_hop_group_member = _ut_stub_create_next_hop_group_member;
+        sai_next_hop_group_api->remove_next_hop_group_member = _ut_stub_remove_next_hop_group_member;
+        gRouteOrch->gNextHopGroupMemberBulker.create_entries = _ut_stub_create_next_hop_group_members;
+        gRouteOrch->gNextHopGroupMemberBulker.remove_entries = _ut_stub_remove_next_hop_group_members;
+    }
+
+    void unhookSingleNhgMemberApis()
+    {
+        sai_next_hop_group_api->create_next_hop_group_member = old_create_next_hop_group_member;
+        sai_next_hop_group_api->remove_next_hop_group_member = old_remove_next_hop_group_member;
+        gRouteOrch->gNextHopGroupMemberBulker.create_entries = old_create_next_hop_group_members;
+        gRouteOrch->gNextHopGroupMemberBulker.remove_entries = old_remove_next_hop_group_members;
+        bulk_nhgm_fail_status = SAI_STATUS_SUCCESS;
+        single_nhgm_create_fail_status = SAI_STATUS_SUCCESS;
+    }
+
+    // FdbOrch observes port oper state changes and needs MlagOrch
+    struct MlagOrchScope
+    {
+        MlagOrchScope()
+        {
+            vector<string> mlag_tables = { CFG_MCLAG_TABLE_NAME, CFG_MCLAG_INTF_TABLE_NAME };
+            gMlagOrch = new MlagOrch(m_config_db.get(), mlag_tables);
+        }
+        ~MlagOrchScope()
+        {
+            delete gMlagOrch;
+            gMlagOrch = nullptr;
+        }
+    };
+
+    // Route 9.9.9.0/24 over 10.0.0.3@Ethernet0 and 12.0.0.2@Ethernet12 (one next hop per port)
+    NextHopGroupKey addTwoPortEcmpRoute()
+    {
+        Table intfTable = Table(m_app_db.get(), APP_INTF_TABLE_NAME);
+        intfTable.set("Ethernet12", { {"NULL", "NULL" },
+                                      {"mac_addr", "00:00:00:00:00:00" }});
+        intfTable.set("Ethernet12:12.0.0.1/24", { { "scope", "global" },
+                                                  { "family", "IPv4" }});
+        gIntfsOrch->addExistingData(&intfTable);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        // APPL_DB outlives the test; later fixtures reload whole tables with addExistingData()
+        intfTable.del("Ethernet12:12.0.0.1/24");
+        intfTable.del("Ethernet12");
+
+        Table neighborTable = Table(m_app_db.get(), APP_NEIGH_TABLE_NAME);
+        neighborTable.set("Ethernet12:12.0.0.2", { {"neigh", "00:00:0c:00:00:02"},
+                                                   {"family", "IPv4" }});
+        gNeighOrch->addExistingData(&neighborTable);
+        static_cast<Orch *>(gNeighOrch)->doTask();
+        neighborTable.del("Ethernet12:12.0.0.2");
+
+        auto *routeConsumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"9.9.9.0/24", "SET",
+                           {{"ifname", "Ethernet0,Ethernet12"},
+                            {"nexthop", "10.0.0.3,12.0.0.2"}}});
+        routeConsumer->addToSync(entries);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+
+        return NextHopGroupKey("10.0.0.3@Ethernet0,12.0.0.2@Ethernet12");
+    }
+
+    // Deliver one port_state_change notification carrying all given ports to PortsOrch
+    void sendPortStateNotification(const vector<pair<sai_object_id_t, sai_port_oper_status_t>> &states)
+    {
+        vector<sai_port_oper_status_notification_t> ntf(states.size());
+        for (size_t i = 0; i < states.size(); i++)
+        {
+            memset(&ntf[i], 0, sizeof(ntf[i]));
+            ntf[i].port_id = states[i].first;
+            ntf[i].port_state = states[i].second;
+        }
+        std::string data = sai_serialize_port_oper_status_ntf((uint32_t)ntf.size(), ntf.data());
+        std::vector<FieldValueTuple> notifyValues = { FieldValueTuple("port_state_change", data) };
+        std::string msg = swss::JSon::buildJson(notifyValues);
+
+        mockReply = (redisReply *)calloc(1, sizeof(redisReply));
+        mockReply->type = REDIS_REPLY_ARRAY;
+        mockReply->elements = 3; // REDIS_PUBLISH_MESSAGE_ELEMNTS
+        mockReply->element = (redisReply **)calloc(mockReply->elements, sizeof(redisReply *));
+        mockReply->element[2] = (redisReply *)calloc(1, sizeof(redisReply));
+        mockReply->element[2]->type = REDIS_REPLY_STRING;
+        mockReply->element[2]->str = (char *)calloc(1, msg.length() + 1);
+        memcpy(mockReply->element[2]->str, msg.c_str(), msg.length());
+
+        auto exec = static_cast<Notifier *>(gPortsOrch->getExecutor("PORT_STATUS_NOTIFICATIONS"));
+        auto consumer = exec->getNotificationConsumer();
+        consumer->readData();
+        gPortsOrch->doTask(*consumer);
+        mockReply = nullptr;
+    }
     sai_status_t set_route_fail_status = SAI_STATUS_SUCCESS;
     // When set, route creates for this prefix fail with create_route_fail_status.
     std::string create_route_fail_prefix;
@@ -3268,5 +3479,310 @@ namespace routeorch_test
         EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
         EXPECT_TRUE(gNeighOrch->m_tunnelHostRoutes.empty());
         gNeighOrch->m_syncdNextHops.erase(tunnel_nh);
+    }
+
+    TEST_F(RouteOrchTest, BulkInvalidateValidateNexthopsInNextHopGroup)
+    {
+        auto *routeConsumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        ASSERT_NE(routeConsumer, nullptr);
+
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"9.9.9.0/24", "SET",
+                           {{"ifname", "Ethernet0,Ethernet0"},
+                            {"nexthop", "10.0.0.2,10.0.0.3"}}});
+        routeConsumer->addToSync(entries);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+
+        NextHopGroupKey nhg_key("10.0.0.2@Ethernet0,10.0.0.3@Ethernet0");
+        auto nhg = gRouteOrch->m_syncdNextHopGroups.find(nhg_key);
+        ASSERT_NE(nhg, gRouteOrch->m_syncdNextHopGroups.end());
+        ASSERT_EQ(nhg->second.nh_member_install_count, 2u);
+
+        NextHopKey nh1(IpAddress("10.0.0.2"), "Ethernet0");
+        NextHopKey nh2(IpAddress("10.0.0.3"), "Ethernet0");
+        auto fail_before = sai_fail_count;
+        uint32_t count = 0;
+
+        hookSingleNhgMemberApis();
+
+        // Both members are removed through the bulker, not one SAI call each
+        ASSERT_TRUE(gRouteOrch->invalidnexthopsinNextHopGroups({nh1, nh2}, count));
+        EXPECT_EQ(count, 2u);
+        EXPECT_EQ(single_nhgm_remove_count, 0);
+        EXPECT_EQ(bulk_nhgm_remove_count, 1);
+        EXPECT_EQ(nhg->second.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(nhg->second.nhopgroup_members[nh2].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(nhg->second.nh_member_install_count, 0u);
+
+        // A member that is already removed from SAI is skipped
+        ASSERT_TRUE(gRouteOrch->invalidnexthopsinNextHopGroups({nh1}, count));
+        EXPECT_EQ(count, 0u);
+        EXPECT_EQ(single_nhgm_remove_count, 0);
+        EXPECT_EQ(bulk_nhgm_remove_count, 1);
+
+        // Both members are re-added through the bulker
+        ASSERT_TRUE(gRouteOrch->validnexthopsinNextHopGroups({nh1, nh2}, count));
+        EXPECT_EQ(count, 2u);
+        EXPECT_EQ(single_nhgm_create_count, 0);
+        EXPECT_EQ(bulk_nhgm_create_count, 1);
+        EXPECT_NE(nhg->second.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_NE(nhg->second.nhopgroup_members[nh2].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(nhg->second.nh_member_install_count, 2u);
+
+        unhookSingleNhgMemberApis();
+
+        entries.clear();
+        entries.push_back({"9.9.9.0/24", "DEL", {}});
+        routeConsumer->addToSync(entries);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+
+        EXPECT_EQ(sai_fail_count, fail_before);
+        EXPECT_EQ(gRouteOrch->m_syncdNextHopGroups.find(nhg_key), gRouteOrch->m_syncdNextHopGroups.end());
+    }
+
+    TEST_F(RouteOrchTest, BulkNhgMemberPartialFailureRetriesOnlyUnfinishedMembers)
+    {
+        Table neighborTable(m_app_db.get(), APP_NEIGH_TABLE_NAME);
+        neighborTable.set("Ethernet0:10.0.0.4", {{"neigh", "00:00:0a:00:00:04"}, {"family", "IPv4"}});
+        gNeighOrch->addExistingData(&neighborTable);
+        static_cast<Orch *>(gNeighOrch)->doTask();
+
+        auto *routeConsumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        ASSERT_NE(routeConsumer, nullptr);
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"9.9.9.0/24", "SET",
+                           {{"ifname", "Ethernet0,Ethernet0,Ethernet0"},
+                            {"nexthop", "10.0.0.2,10.0.0.3,10.0.0.4"}}});
+        routeConsumer->addToSync(entries);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+
+        NextHopGroupKey nhg_key("10.0.0.2@Ethernet0,10.0.0.3@Ethernet0,10.0.0.4@Ethernet0");
+        auto nhg = gRouteOrch->m_syncdNextHopGroups.find(nhg_key);
+        ASSERT_NE(nhg, gRouteOrch->m_syncdNextHopGroups.end());
+        ASSERT_EQ(nhg->second.nh_member_install_count, 3u);
+        auto &members = nhg->second.nhopgroup_members;
+
+        const std::vector<NextHopKey> nhs = {NextHopKey(IpAddress("10.0.0.2"), "Ethernet0"),
+                                             NextHopKey(IpAddress("10.0.0.3"), "Ethernet0"),
+                                             NextHopKey(IpAddress("10.0.0.4"), "Ethernet0")};
+        auto crmUsed = []() {
+            return gCrmOrch->m_resourcesMap.at(CrmResourceType::CRM_NEXTHOP_GROUP_MEMBER).countersMap["STATS"].usedCounter;
+        };
+        const uint32_t crm_before = crmUsed();
+        auto fail_before = sai_fail_count;
+        uint32_t count = 0;
+
+        std::map<sai_object_id_t, NextHopKey> nh_of_member;
+        for (const auto &m : members)
+        {
+            nh_of_member[m.second.next_hop_id] = m.first;
+        }
+
+        hookSingleNhgMemberApis();
+
+        // Bulk remove: entry 0 is removed, entry 1 is in use, entry 2 is not executed
+        bulk_nhgm_fail_status = SAI_STATUS_OBJECT_IN_USE;
+        EXPECT_FALSE(gRouteOrch->invalidnexthopsinNextHopGroups(nhs, count));
+        ASSERT_EQ(bulk_nhgm_remove_ids.size(), 3u);
+        const NextHopKey removed = nh_of_member.at(bulk_nhgm_remove_ids[0]);
+        const NextHopKey in_use = nh_of_member.at(bulk_nhgm_remove_ids[1]);
+        const NextHopKey not_executed = nh_of_member.at(bulk_nhgm_remove_ids[2]);
+
+        // Only the not executed member is retried on its own
+        EXPECT_EQ(bulk_nhgm_remove_count, 1);
+        EXPECT_EQ(single_nhgm_remove_count, 1);
+        EXPECT_EQ(count, 2u);
+        EXPECT_EQ(members[removed].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(members[not_executed].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(members[in_use].next_hop_id, bulk_nhgm_remove_ids[1]);
+        EXPECT_EQ(nhg->second.nh_member_install_count, 1u);
+        EXPECT_EQ(crmUsed(), crm_before - 2);
+
+        // The member left installed can still be removed later
+        bulk_nhgm_fail_status = SAI_STATUS_SUCCESS;
+        EXPECT_TRUE(gRouteOrch->invalidnexthopsinNextHopGroups({in_use}, count));
+        EXPECT_EQ(count, 1u);
+        EXPECT_EQ(members[in_use].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(nhg->second.nh_member_install_count, 0u);
+        EXPECT_EQ(crmUsed(), crm_before - 3);
+
+        // Bulk create: entry 0 is added, entry 1 fails, entry 2 is not executed.
+        // Entry 1 fails again on its own retry; entry 2 succeeds on its retry.
+        bulk_nhgm_fail_status = SAI_STATUS_FAILURE;
+        single_nhgm_create_fail_status = SAI_STATUS_TABLE_FULL;
+        EXPECT_FALSE(gRouteOrch->validnexthopsinNextHopGroups(nhs, count));
+        ASSERT_EQ(bulk_nhgm_create_nh_ids.size(), 3u);
+        std::map<sai_object_id_t, NextHopKey> nh_of_nh_id;
+        for (const auto &nh : nhs)
+        {
+            nh_of_nh_id[gNeighOrch->getNextHopId(nh)] = nh;
+        }
+        const NextHopKey added = nh_of_nh_id.at(bulk_nhgm_create_nh_ids[0]);
+        const NextHopKey failed = nh_of_nh_id.at(bulk_nhgm_create_nh_ids[1]);
+        const NextHopKey retried = nh_of_nh_id.at(bulk_nhgm_create_nh_ids[2]);
+
+        // The member added by the bulk call is not created again
+        EXPECT_EQ(bulk_nhgm_create_count, 1);
+        EXPECT_EQ(single_nhgm_create_count, 2);
+        EXPECT_EQ(count, 2u);
+        EXPECT_NE(members[added].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_NE(members[retried].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(members[failed].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(nhg->second.nh_member_install_count, 2u);
+        EXPECT_EQ(crmUsed(), crm_before - 1);
+
+        unhookSingleNhgMemberApis();
+
+        // Removing the route frees only the installed members
+        entries.clear();
+        entries.push_back({"9.9.9.0/24", "DEL", {}});
+        routeConsumer->addToSync(entries);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+
+        EXPECT_EQ(sai_fail_count, fail_before);
+        EXPECT_EQ(gRouteOrch->m_syncdNextHopGroups.find(nhg_key), gRouteOrch->m_syncdNextHopGroups.end());
+        EXPECT_EQ(crmUsed(), crm_before - 3);
+    }
+
+    TEST_F(RouteOrchTest, PortStateBatchUpdatesNhgMembersInBulk)
+    {
+        MlagOrchScope mlag_orch_scope;
+        NextHopGroupKey nhg_key = addTwoPortEcmpRoute();
+        ASSERT_NE(gRouteOrch->m_syncdNextHopGroups.find(nhg_key), gRouteOrch->m_syncdNextHopGroups.end());
+        ASSERT_EQ(gRouteOrch->m_syncdNextHopGroups[nhg_key].nh_member_install_count, 2u);
+
+        NextHopKey nh1(IpAddress("10.0.0.3"), "Ethernet0");
+        NextHopKey nh2(IpAddress("12.0.0.2"), "Ethernet12");
+
+        Port port0, port12;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port0));
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet12", port12));
+        gPortsOrch->m_portList["Ethernet0"].m_oper_status = SAI_PORT_OPER_STATUS_UP;
+        gPortsOrch->m_portList["Ethernet12"].m_oper_status = SAI_PORT_OPER_STATUS_UP;
+
+        hookSingleNhgMemberApis();
+
+        // Both ports go down in one notification batch
+        sendPortStateNotification({{port0.m_port_id, SAI_PORT_OPER_STATUS_DOWN},
+                                   {port12.m_port_id, SAI_PORT_OPER_STATUS_DOWN}});
+
+        auto &nhg_down = gRouteOrch->m_syncdNextHopGroups[nhg_key];
+        EXPECT_EQ(single_nhgm_remove_count, 0);
+        EXPECT_EQ(bulk_nhgm_remove_count, 1);
+        EXPECT_EQ(nhg_down.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(nhg_down.nhopgroup_members[nh2].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(nhg_down.nh_member_install_count, 0u);
+        EXPECT_TRUE(gNeighOrch->isNextHopFlagSet(nh1, NHFLAGS_IFDOWN));
+        EXPECT_TRUE(gNeighOrch->isNextHopFlagSet(nh2, NHFLAGS_IFDOWN));
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port0));
+        EXPECT_EQ(port0.m_oper_status, SAI_PORT_OPER_STATUS_DOWN);
+
+        // Both ports come back up in one notification batch
+        sendPortStateNotification({{port0.m_port_id, SAI_PORT_OPER_STATUS_UP},
+                                   {port12.m_port_id, SAI_PORT_OPER_STATUS_UP}});
+
+        auto &nhg_up = gRouteOrch->m_syncdNextHopGroups[nhg_key];
+        EXPECT_EQ(single_nhgm_create_count, 0);
+        EXPECT_EQ(bulk_nhgm_create_count, 1);
+        EXPECT_NE(nhg_up.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_NE(nhg_up.nhopgroup_members[nh2].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(nhg_up.nh_member_install_count, 2u);
+        EXPECT_FALSE(gNeighOrch->isNextHopFlagSet(nh1, NHFLAGS_IFDOWN));
+        EXPECT_FALSE(gNeighOrch->isNextHopFlagSet(nh2, NHFLAGS_IFDOWN));
+
+        unhookSingleNhgMemberApis();
+    }
+
+    TEST_F(RouteOrchTest, PortStateRepeatedTransitionsInOneBatchDoNotReaddDownMember)
+    {
+        MlagOrchScope mlag_orch_scope;
+        NextHopGroupKey nhg_key = addTwoPortEcmpRoute();
+        ASSERT_NE(gRouteOrch->m_syncdNextHopGroups.find(nhg_key), gRouteOrch->m_syncdNextHopGroups.end());
+
+        NextHopKey nh1(IpAddress("10.0.0.3"), "Ethernet0");
+        NextHopKey nh2(IpAddress("12.0.0.2"), "Ethernet12");
+
+        Port port0;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port0));
+        gPortsOrch->m_portList["Ethernet0"].m_oper_status = SAI_PORT_OPER_STATUS_UP;
+        gPortsOrch->m_portList["Ethernet12"].m_oper_status = SAI_PORT_OPER_STATUS_UP;
+
+        hookSingleNhgMemberApis();
+
+        // Ethernet0 flaps DOWN -> UP -> DOWN within one batch: its member must never come back
+        sendPortStateNotification({{port0.m_port_id, SAI_PORT_OPER_STATUS_DOWN},
+                                   {port0.m_port_id, SAI_PORT_OPER_STATUS_UP},
+                                   {port0.m_port_id, SAI_PORT_OPER_STATUS_DOWN}});
+
+        auto &nhg_down = gRouteOrch->m_syncdNextHopGroups[nhg_key];
+        EXPECT_EQ(single_nhgm_create_count, 0);
+        EXPECT_EQ(bulk_nhgm_create_count, 0);
+        EXPECT_EQ(single_nhgm_remove_count, 0);
+        EXPECT_EQ(bulk_nhgm_remove_count, 1);
+        EXPECT_EQ(nhg_down.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_NE(nhg_down.nhopgroup_members[nh2].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(nhg_down.nh_member_install_count, 1u);
+        EXPECT_TRUE(gNeighOrch->isNextHopFlagSet(nh1, NHFLAGS_IFDOWN));
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port0));
+        EXPECT_EQ(port0.m_oper_status, SAI_PORT_OPER_STATUS_DOWN);
+
+        // UP -> DOWN -> UP within one batch: the member comes back once and is never removed
+        bulk_nhgm_remove_count = 0;
+        bulk_nhgm_create_count = 0;
+        sendPortStateNotification({{port0.m_port_id, SAI_PORT_OPER_STATUS_UP},
+                                   {port0.m_port_id, SAI_PORT_OPER_STATUS_DOWN},
+                                   {port0.m_port_id, SAI_PORT_OPER_STATUS_UP}});
+
+        auto &nhg_up = gRouteOrch->m_syncdNextHopGroups[nhg_key];
+        EXPECT_EQ(single_nhgm_remove_count, 0);
+        EXPECT_EQ(bulk_nhgm_remove_count, 0);
+        EXPECT_EQ(single_nhgm_create_count, 0);
+        EXPECT_EQ(bulk_nhgm_create_count, 1);
+        EXPECT_NE(nhg_up.nhopgroup_members[nh1].next_hop_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(nhg_up.nh_member_install_count, 2u);
+        EXPECT_FALSE(gNeighOrch->isNextHopFlagSet(nh1, NHFLAGS_IFDOWN));
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port0));
+        EXPECT_EQ(port0.m_oper_status, SAI_PORT_OPER_STATUS_UP);
+
+        unhookSingleNhgMemberApis();
+    }
+
+    TEST_F(RouteOrchTest, NextHopBatchDefersDefaultRouteFallbackToBatchEnd)
+    {
+        NextHopGroupKey nhg_key = addTwoPortEcmpRoute();
+        ASSERT_NE(gRouteOrch->m_syncdNextHopGroups.find(nhg_key), gRouteOrch->m_syncdNextHopGroups.end());
+        ASSERT_FALSE(gRouteOrch->v4_active_default_route_nhops.empty());
+
+        auto &nhg = gRouteOrch->m_syncdNextHopGroups[nhg_key];
+        nhg.eligible_for_default_route_nh_swap = true;
+
+        NextHopKey nh_a(IpAddress("10.0.0.3"), "Ethernet0");
+        NextHopKey nh_b(IpAddress("12.0.0.2"), "Ethernet12");
+        uint32_t count = 0;
+
+        // Only A is installed
+        ASSERT_TRUE(gRouteOrch->invalidnexthopsinNextHopGroups({nh_b}, count));
+        ASSERT_EQ(nhg.nh_member_install_count, 1u);
+        ASSERT_FALSE(nhg.is_default_route_nh_swap);
+
+        // One batch: A goes down, B comes up. The group must not fall back to the default route
+        gRouteOrch->beginNextHopBatch();
+        ASSERT_TRUE(gRouteOrch->invalidnexthopsinNextHopGroups({nh_a}, count));
+        EXPECT_EQ(nhg.nh_member_install_count, 0u);
+        EXPECT_FALSE(nhg.is_default_route_nh_swap);
+        ASSERT_TRUE(gRouteOrch->validnexthopsinNextHopGroups({nh_b}, count));
+        gRouteOrch->endNextHopBatch();
+
+        EXPECT_FALSE(nhg.is_default_route_nh_swap);
+        EXPECT_EQ(nhg.nh_member_install_count, 1u);
+        EXPECT_NE(nhg.nhopgroup_members[nh_b].next_hop_id, SAI_NULL_OBJECT_ID);
+
+        // One batch where the group stays empty: fallback is applied at the end of the batch
+        gRouteOrch->beginNextHopBatch();
+        ASSERT_TRUE(gRouteOrch->invalidnexthopsinNextHopGroups({nh_b}, count));
+        EXPECT_FALSE(nhg.is_default_route_nh_swap);
+        gRouteOrch->endNextHopBatch();
+
+        EXPECT_TRUE(nhg.is_default_route_nh_swap);
     }
 }

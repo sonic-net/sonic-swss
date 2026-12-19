@@ -130,6 +130,8 @@ public:
     TunnelNhOpStatus removeIpinipTunnelNextHop(const NextHopKey& nh);
 
     bool ifChangeInformNextHop(const string &, bool);
+    bool ifChangeInformNextHops(const vector<string> &, bool);
+    bool ifChangeInformNextHopsBatch(const vector<string> &down_aliases, const vector<string> &up_aliases);
     
     bool isNextHopFlagSet(const NextHopKey &, const uint32_t);
     bool removeOverlayNextHop(const NextHopKey &);
@@ -195,6 +197,9 @@ private:
 
     bool setNextHopFlag(const NextHopKey &, const uint32_t);
     bool clearNextHopFlag(const NextHopKey &, const uint32_t);
+    bool setNextHopsFlag(const vector<NextHopKey> &, const uint32_t);
+    bool clearNextHopsFlag(const vector<NextHopKey> &, const uint32_t);
+    vector<NextHopKey> getNextHopsOnInterfaces(const vector<string> &aliases);
 
     bool addPrefixRouteForNeighbor(const IpAddress& ip_address, string& alias,
                                     sai_object_id_t next_hop_id, bool is_active);
