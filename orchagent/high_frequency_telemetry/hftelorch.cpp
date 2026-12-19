@@ -1,5 +1,6 @@
 #include "hftelorch.h"
 #include "hftelutils.h"
+#include "switchorch.h"
 
 #include "notifications.h"
 
@@ -59,8 +60,10 @@ namespace swss
 HFTelOrch::HFTelOrch(
     DBConnector *cfg_db,
     DBConnector *state_db,
-    const vector<string> &tables)
+    const vector<string> &tables,
+    SwitchOrch *switch_orch)
     : Orch(cfg_db, tables),
+      m_switch_orch(switch_orch),
       m_state_telemetry_session(state_db, STATE_HIGH_FREQUENCY_TELEMETRY_SESSION_TABLE_NAME),
       m_asic_db("ASIC_DB", 0),
       m_sai_hostif_obj(SAI_NULL_OBJECT_ID),
@@ -1252,20 +1255,11 @@ void HFTelOrch::createTAM()
             static_cast<uint32_t>(attrs.size()),
             attrs.data()));
 
-    // Bind the TAM object to switch
-    // FIX: There is a bug for config reload
-    // WARNING #syncd: :- logViewObjectCount: object count for SAI_OBJECT_TYPE_TAM on current view 1 is different than on temporary view: 2
-    // WARNING #syncd: :- performObjectSetTransition: Present current attr SAI_TAM_ATTR_TAM_BIND_POINT_TYPE_LIST:1:SAI_TAM_BIND_POINT_TYPE_SWITCH has default that CAN'T be set to 0:null since it's CREATE_ONLY
-    attr.id = SAI_SWITCH_ATTR_TAM_OBJECT_ID;
-    vector<sai_object_id_t> obj_list = {m_sai_tam_obj};
-    attr.value.objlist.count = static_cast<uint32_t>(obj_list.size());
-    attr.value.objlist.list = obj_list.data();
-    sai_status_t status = sai_switch_api->set_switch_attribute(gSwitchId, &attr);
-    if (status != SAI_STATUS_SUCCESS)
+    if (!m_switch_orch->registerTamObject("HFTelOrch", m_sai_tam_obj))
     {
-        SWSS_LOG_ERROR("Failed to set SAI_SWITCH_ATTR_TAM_OBJECT_ID, status: %s",
-                       sai_serialize_status(status).c_str());
-        throw runtime_error("HFTelOrch initialization failure (failed to set tam object id)");
+        sai_tam_api->remove_tam(m_sai_tam_obj);
+        m_sai_tam_obj = SAI_NULL_OBJECT_ID;
+        throw runtime_error("HFTelOrch initialization failure (failed to register TAM object)");
     }
 }
 
@@ -1275,17 +1269,17 @@ void HFTelOrch::deleteTAM()
 
     if (m_sai_tam_obj != SAI_NULL_OBJECT_ID)
     {
-        // Unbind the TAM object from switch
-        HFTELUTILS_DEL_SAI_OBJECT_LIST(
-            gSwitchId,
-            SAI_SWITCH_ATTR_TAM_OBJECT_ID,
-            m_sai_tam_obj,
-            SAI_API_SWITCH,
-            switch,
-            switch);
-        handleSaiRemoveStatus(
-            SAI_API_TAM,
-            sai_tam_api->remove_tam(m_sai_tam_obj));
+        if (!m_switch_orch->unregisterTamObject("HFTelOrch"))
+        {
+            SWSS_LOG_ERROR("Failed to unregister HFTel TAM object");
+            return;
+        }
+        const auto status = sai_tam_api->remove_tam(m_sai_tam_obj);
+        if (handleSaiRemoveStatus(SAI_API_TAM, status) != task_success)
+        {
+            m_switch_orch->registerTamObject("HFTelOrch", m_sai_tam_obj);
+            return;
+        }
         m_sai_tam_obj = SAI_NULL_OBJECT_ID;
     }
     if (m_sai_tam_collector_obj != SAI_NULL_OBJECT_ID)
