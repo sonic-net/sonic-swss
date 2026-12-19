@@ -1062,8 +1062,8 @@ int main(int argc, char **argv)
      * reference, corrupting the heap.
      *
      * Instead, drain the async swss recorder so pending records flush, then
-     * _exit() to let the kernel reclaim the rest of the process without the
-     * destructor chain.
+     * re-raise the original signal so the kernel reclaims the rest of the
+     * process without the destructor chain (see terminate_process_on_signal()).
      */
     exit_if_graceful_shutdown_requested();
 
