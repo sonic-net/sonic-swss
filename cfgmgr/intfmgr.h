@@ -31,6 +31,7 @@ public:
 private:
     ProducerStateTable m_appIntfTableProducer, m_appSagTableProducer;
     Table m_cfgIntfTable, m_cfgVlanIntfTable, m_cfgLagIntfTable, m_cfgLoopbackIntfTable, m_cfgSagTable;
+    Table m_cfgVlanSubIntfTable;
     Table m_statePortTable, m_stateLagTable, m_stateVlanTable, m_stateVrfTable, m_stateIntfTable, m_appLagTable;
 
     Table m_neighTable;
@@ -43,7 +44,7 @@ private:
     std::map<std::string, std::set<std::string>> m_intfLLAddresses;
     std::string mySwitchType;
 
-    void setIntfIp(const std::string &alias, const std::string &opCmd, const IpPrefix &ipPrefix);
+    bool setIntfIp(const std::string &alias, const std::string &opCmd, const IpPrefix &ipPrefix);
     void setIntfVrf(const std::string &alias, const std::string &vrfName);
     void setIntfMac(const std::string &alias, const std::string &macAddr);
     bool setIntfMpls(const std::string &alias, const std::string &mpls);
@@ -51,10 +52,12 @@ private:
     void setSagFdbEntry(const std::string &op, const std::string &alias, const std::string &mac_str);
 
     bool doIntfGeneralTask(const std::vector<std::string>& keys, std::vector<FieldValueTuple> data, const std::string& op);
-    bool doIntfAddrTask(const std::vector<std::string>& keys, const std::vector<FieldValueTuple>& data, const std::string& op);
+    bool doIntfAddrTask(const std::vector<std::string>& keys, const std::vector<FieldValueTuple>& data,
+                       const std::string& op, bool mtuRecovery = false);
     void doSagTask(const std::vector<std::string>& keys, const std::vector<FieldValueTuple>& data, const std::string& op);
     void doTask(Consumer &consumer);
-    void doPortTableTask(const std::string& key, std::vector<FieldValueTuple> data, std::string op);
+    bool doPortTableTask(const std::string& key, const std::vector<FieldValueTuple>& data, const std::string& op);
+    bool replayIpv6AddressesForHostIntf(const std::string &hostAlias);
 
     bool isIntfStateOk(const std::string &alias);
     bool isIntfCreated(const std::string &alias);

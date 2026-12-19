@@ -1,4 +1,5 @@
 #include "gtest/gtest.h"
+#include <algorithm>
 #include <iostream>
 #include <fstream>
 #include <unistd.h>
@@ -17,12 +18,29 @@ extern swss::MacAddress gSagMacAddress;
 
 bool Ethernet0IPv6Set = false;
 bool FailBridgeFdbCommand = false;
+static bool FailIpv6Recovery = false;
+static bool FailSubIntfMtu = false;
+static bool SubIntfIpv6Enabled = false;
 
 int cb(const std::string &cmd, std::string &stdout){
     mockCallArgs.push_back(cmd);
     if (cmd == "sysctl -w net.ipv6.conf.\"Ethernet0\".disable_ipv6=0") Ethernet0IPv6Set = true;
     else if (cmd.find("/sbin/ip -6 address \"add\"") == 0) {
         return Ethernet0IPv6Set ? 0 : 2;
+    }
+    else if (cmd.find("/sbin/ip -6 address \"replace\"") == 0) {
+        if (FailIpv6Recovery ||
+            (cmd.find("dev \"Po1.10\"") != std::string::npos && !SubIntfIpv6Enabled))
+        {
+            return 2;
+        }
+        return 0;
+    }
+    else if (cmd == "/sbin/ip link set \"Po1.10\" mtu \"9100\""){
+        return FailSubIntfMtu ? 2 : 0;
+    }
+    else if (cmd == "sysctl -w net/ipv6/conf/\"Po1.10\"/disable_ipv6=0"){
+        SubIntfIpv6Enabled = true;
     }
     else if (cmd == "/sbin/ip link set \"Ethernet64.10\" \"up\""){
         return 1;
@@ -71,6 +89,22 @@ namespace intfmgr_ut
             mockCallArgs.clear();
             callback = cb;
             FailBridgeFdbCommand = false;
+            FailIpv6Recovery = false;
+            FailSubIntfMtu = false;
+            SubIntfIpv6Enabled = false;
+        }
+
+        static ::Consumer *findConsumer(swss::IntfMgr &intfmgr, const std::string &table)
+        {
+            for (auto *selectable : intfmgr.getSelectables())
+            {
+                auto *consumer = dynamic_cast<::Consumer *>(selectable);
+                if (consumer && consumer->getTableName() == table)
+                {
+                    return consumer;
+                }
+            }
+            return nullptr;
         }
     };
 
@@ -298,6 +332,91 @@ namespace intfmgr_ut
             }
         }
         ASSERT_EQ(ipv6_add_called, 0);
+    }
+
+    TEST_F(IntfMgrTest, RestoreIpv6AfterCoalescedPortMtuUpdates)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        auto *consumer = findConsumer(intfmgr, STATE_PORT_TABLE_NAME);
+        ASSERT_NE(consumer, nullptr);
+        intfmgr.m_cfgIntfTable.set("Ethernet0|2001:db8::1/64", {{"NULL", "NULL"}});
+        intfmgr.m_cfgIntfTable.set("Ethernet0|192.0.2.1/24", {{"NULL", "NULL"}});
+        intfmgr.m_cfgIntfTable.set("Ethernet4|2001:db8::2/64", {{"NULL", "NULL"}});
+        intfmgr.m_statePortTable.set("Ethernet0", {{"state", "ok"}});
+        intfmgr.m_stateIntfTable.set("Ethernet0", {{"vrf", ""}});
+        mockCallArgs.clear();
+
+        consumer->addToSync({"Ethernet0", SET_COMMAND, {{"mtu", "1279"}}});
+        intfmgr.doTask(*consumer);
+        EXPECT_TRUE(mockCallArgs.empty());
+
+        // The consumer delivers only the final MTU after merging both SETs.
+        consumer->addToSync({"Ethernet0", SET_COMMAND, {{"mtu", "1279"}}});
+        consumer->addToSync({"Ethernet0", SET_COMMAND, {{"mtu", "1280"}}});
+        ASSERT_EQ(consumer->m_toSync.size(), 1u);
+        intfmgr.doTask(*consumer);
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        ASSERT_EQ(mockCallArgs.size(), 1u);
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address \"replace\" \"2001:db8::1/64\""));
+        EXPECT_TRUE(commandWasIssued("dev \"Ethernet0\""));
+    }
+
+    TEST_F(IntfMgrTest, RetryMtuEventAfterIpv6RecoveryFails)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        auto *consumer = findConsumer(intfmgr, STATE_PORT_TABLE_NAME);
+        ASSERT_NE(consumer, nullptr);
+        intfmgr.m_cfgIntfTable.set("Ethernet0|2001:db8::1/64", {{"NULL", "NULL"}});
+        intfmgr.m_statePortTable.set("Ethernet0", {{"state", "ok"}});
+        intfmgr.m_stateIntfTable.set("Ethernet0", {{"vrf", ""}});
+
+        FailIpv6Recovery = true;
+        consumer->addToSync({"Ethernet0", SET_COMMAND, {{"mtu", "9100"}}});
+        intfmgr.doTask(*consumer);
+        EXPECT_EQ(consumer->m_toSync.size(), 1u);
+        std::vector<swss::FieldValueTuple> row;
+        EXPECT_FALSE(intfmgr.m_stateIntfTable.get("Ethernet0|2001:db8::1/64", row));
+
+        FailIpv6Recovery = false;
+        mockCallArgs.clear();
+        intfmgr.doTask(*consumer);
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        EXPECT_TRUE(intfmgr.m_stateIntfTable.get("Ethernet0|2001:db8::1/64", row));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address \"replace\" \"2001:db8::1/64\""));
+    }
+
+    TEST_F(IntfMgrTest, RestoreLagAndSubinterfaceIpv6AfterMtuUpdateRetries)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        auto *consumer = findConsumer(intfmgr, STATE_LAG_TABLE_NAME);
+        ASSERT_NE(consumer, nullptr);
+        intfmgr.m_cfgLagIntfTable.set("PortChannel1|2001:db8::1/64", {{"NULL", "NULL"}});
+        intfmgr.m_cfgVlanSubIntfTable.set("Po1.10|2001:db8:10::1/64", {{"NULL", "NULL"}});
+        intfmgr.m_cfgVlanSubIntfTable.set("Po1.20|2001:db8:20::1/64", {{"NULL", "NULL"}});
+        intfmgr.m_subIntfList["Po1.10"].mtu = "0";
+        intfmgr.m_subIntfList["Po1.20"].mtu = "1200";
+        for (const auto &alias : {"PortChannel1", "Po1.10", "Po1.20"})
+        {
+            intfmgr.m_stateLagTable.set(alias, {{"state", "ok"}});
+            intfmgr.m_stateIntfTable.set(alias, {{"vrf", ""}});
+        }
+        mockCallArgs.clear();
+
+        FailSubIntfMtu = true;
+        consumer->addToSync({"PortChannel1", SET_COMMAND, {{"mtu", "9100"}}});
+        intfmgr.doTask(*consumer);
+        EXPECT_EQ(consumer->m_toSync.size(), 1u);
+        EXPECT_FALSE(commandWasIssued("/sbin/ip -6 address \"replace\""));
+
+        FailSubIntfMtu = false;
+        intfmgr.doTask(*consumer);
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        EXPECT_EQ(std::count(mockCallArgs.begin(), mockCallArgs.end(),
+                             "/sbin/ip link set \"Po1.10\" mtu \"9100\""), 2);
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address \"replace\" \"2001:db8::1/64\""));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address \"replace\" \"2001:db8:10::1/64\""));
+        EXPECT_TRUE(SubIntfIpv6Enabled);
+        EXPECT_FALSE(commandWasIssued("2001:db8:20::1/64"));
     }
 
     TEST_F(IntfMgrTest, testSetSagFdbEntryValidationAndBridgeCommand){
