@@ -231,7 +231,7 @@ namespace stporch_test
 
         EXPECT_CALL(mock_sai_stp_,
             remove_stp(_)).WillOnce(::testing::Return(SAI_STATUS_SUCCESS));
-        result = gStpOrch->removeVlanFromStpInstance(VLAN_1000, stp_instance);
+        result = gStpOrch->removeVlanFromStpInstance(VLAN_1000);
         ASSERT_TRUE(result);
 
         std::deque<KeyOpFieldsValuesTuple> entries;
@@ -286,5 +286,53 @@ namespace stporch_test
         _unhook_sai_stp_api();
         _unhook_sai_vlan_api();
         _unhook_sai_fdb_api();
+    }
+
+    TEST_F(StpOrchTest, TestSharedStpInstanceRemovedOnlyOnLastVlan) {
+        _hook_sai_stp_api();
+        _hook_sai_vlan_api();
+
+        StrictMock<MockSaiStp> mock_sai_stp_;
+        mock_sai_stp = &mock_sai_stp_;
+        sai_stp_api->create_stp = mock_create_stp;
+        sai_stp_api->remove_stp = mock_remove_stp;
+        sai_stp_api->create_stp_port = mock_create_stp_port;
+        sai_stp_api->remove_stp_port = mock_remove_stp_port;
+        sai_stp_api->set_stp_port_attribute = mock_set_stp_port_attribute;
+
+        Table vlan_table = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+        vlan_table.set(VLAN_2000, { { "admin_status", "up" },
+                                    { "mtu", "9100" },
+                                    { "mac", "00:aa:bb:cc:dd:ef" } });
+        gPortsOrch->addExistingData(&vlan_table);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        sai_uint16_t stp_instance = 1;
+        sai_object_id_t stp_oid = 0x700;
+
+        EXPECT_CALL(mock_sai_stp_,
+            create_stp(_, _, _, _)).WillOnce(::testing::DoAll(::testing::SetArgPointee<0>(stp_oid),
+                                        ::testing::Return(SAI_STATUS_SUCCESS)));
+        ASSERT_TRUE(gStpOrch->addVlanToStpInstance(VLAN_1000, stp_instance));
+        ASSERT_TRUE(gStpOrch->addVlanToStpInstance(VLAN_2000, stp_instance));
+        ASSERT_EQ(gStpOrch->getStpInstanceOid(stp_instance), stp_oid);
+
+        auto consumer = dynamic_cast<Consumer *>(gStpOrch->getExecutor("STP_VLAN_INSTANCE_TABLE"));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({VLAN_1000, "DEL", { {} }});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+        ASSERT_EQ(gStpOrch->getStpInstanceOid(stp_instance), stp_oid);
+
+        entries.clear();
+        entries.push_back({VLAN_2000, "DEL", { {} }});
+        EXPECT_CALL(mock_sai_stp_,
+            remove_stp(_)).WillOnce(::testing::Return(SAI_STATUS_SUCCESS));
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gStpOrch)->doTask();
+        ASSERT_EQ(gStpOrch->getStpInstanceOid(stp_instance), SAI_NULL_OBJECT_ID);
+
+        _unhook_sai_stp_api();
+        _unhook_sai_vlan_api();
     }
 }
