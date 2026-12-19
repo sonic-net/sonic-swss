@@ -26,6 +26,7 @@ private:
     void reconcileNeighResolveTable(DBConnector *appDb);
     bool isIntfStateOk(const std::string &alias);
     bool setNeighbor(const std::string& alias, const IpAddress& ip, const MacAddress& mac);
+    bool probeNeighbor(const std::string& alias, const IpAddress& ip);
     bool setFailedNeighborIncomplete(const std::string& alias, const IpAddress& ip);
     bool sendNeighborSolicitation(const std::string& alias, const IpAddress& ip);
     void processKernelFailedNeighbor(const std::string& key, const std::string& tableSeparator);

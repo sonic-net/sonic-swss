@@ -4,9 +4,12 @@
 #include <netlink/msg.h>
 #include <linux/neighbour.h>
 #include <net/if.h>
+#include <arpa/inet.h>
 #include "../mock_table.h"
 #include "warm_restart.h"
+#define private public
 #include "nbrmgr.h"
+#undef private
 
 extern int (*callback)(const std::string &cmd, std::string &stdout);
 extern std::vector<std::string> mockCallArgs;
@@ -17,6 +20,8 @@ struct CapturedNeighborRequest
     unsigned int neighborFlags;
     int family;
     int messageFlags;
+    int ifindex;
+    std::string dst;
 };
 
 static std::vector<CapturedNeighborRequest> capturedNeighborRequests;
@@ -48,20 +53,30 @@ int __wrap_nl_send_auto(struct nl_sock *sk, struct nl_msg *msg)
 {
     struct nlmsghdr *hdr = nlmsg_hdr(msg);
     struct ndmsg *nd = static_cast<struct ndmsg *>(NLMSG_DATA(hdr));
+    char dst[INET6_ADDRSTRLEN] = "";
+    struct nlattr *dstAttr = nlmsg_find_attr(hdr, sizeof(struct ndmsg), NDA_DST);
+    if (dstAttr)
+    {
+        inet_ntop(nd->ndm_family, nla_data(dstAttr), dst, sizeof(dst));
+    }
     capturedNeighborRequests.push_back(
-        {nd->ndm_state, nd->ndm_flags, nd->ndm_family, hdr->nlmsg_flags});
+        {nd->ndm_state, nd->ndm_flags, nd->ndm_family, hdr->nlmsg_flags, nd->ndm_ifindex, dst});
     operationOrder.push_back("netlink");
     return mockNlSendResult;
 }
 
 /* Control whether nlmsg_alloc returns NULL to simulate setNeighbor failure */
 static bool mock_nlmsg_alloc_fail = false;
+/* When positive, only the allocation with this 1-based index fails */
+static int mockNlmsgAllocFailAt = 0;
+static int mockNlmsgAllocCount = 0;
 
 struct nl_msg *__real_nlmsg_alloc(void);
 
 struct nl_msg *__wrap_nlmsg_alloc(void)
 {
-    if (mock_nlmsg_alloc_fail)
+    ++mockNlmsgAllocCount;
+    if (mock_nlmsg_alloc_fail || mockNlmsgAllocCount == mockNlmsgAllocFailAt)
     {
         return nullptr;
     }
@@ -110,6 +125,8 @@ namespace nbrmgr_ut
             capturedNeighborRequests.clear();
             operationOrder.clear();
             mock_nlmsg_alloc_fail = false;
+            mockNlmsgAllocFailAt = 0;
+            mockNlmsgAllocCount = 0;
             mockNlSendResult = 0;
             mockExecResult = 0;
             callback = noop_cb;
@@ -352,5 +369,129 @@ namespace nbrmgr_ut
         TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
 
         EXPECT_EQ(nbrmgr.getExecutor(APP_NEIGH_FAILED_TABLE_NAME), nullptr);
+    }
+}
+
+namespace nbrmgr_ut
+{
+    static void resolveRequest(TestableNbrMgr& nbrmgr, const std::string& key, const std::string& op)
+    {
+        auto consumer = dynamic_cast<Consumer *>(nbrmgr.getExecutor(APP_NEIGH_RESOLVE_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync(std::deque<swss::KeyOpFieldsValuesTuple>{{key, op, {{"mac", "00:11:22:33:44:55"}}}});
+        consumer->drain();
+        EXPECT_TRUE(consumer->m_toSync.empty());
+    }
+
+    /*
+     * A resolve request also probes the neighbor: NTF_USE alone solicits nothing for a
+     * REACHABLE neighbor, so the second message is NUD_PROBE without NTF_USE, and without
+     * NLM_F_CREATE so it cannot create an entry.
+     */
+    TEST_F(NbrMgrTest, ResolveRequestProbesNeighbor)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+        capturedNeighborRequests.clear();
+
+        resolveRequest(nbrmgr, "Vlan1000:10.0.0.5", SET_COMMAND);
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 2u);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_DELAY);
+        EXPECT_EQ(capturedNeighborRequests[0].neighborFlags, static_cast<unsigned int>(NTF_USE));
+        EXPECT_NE(capturedNeighborRequests[0].messageFlags & NLM_F_CREATE, 0);
+
+        EXPECT_EQ(capturedNeighborRequests[1].state, NUD_PROBE);
+        EXPECT_EQ(capturedNeighborRequests[1].neighborFlags, 0u);
+        EXPECT_EQ(capturedNeighborRequests[1].family, AF_INET);
+        EXPECT_EQ(capturedNeighborRequests[1].messageFlags & NLM_F_CREATE, 0);
+        EXPECT_NE(capturedNeighborRequests[1].messageFlags & NLM_F_REPLACE, 0);
+        EXPECT_NE(capturedNeighborRequests[1].messageFlags & NLM_F_ACK, 0);
+        EXPECT_EQ(capturedNeighborRequests[1].ifindex, 1);
+        EXPECT_EQ(capturedNeighborRequests[1].dst, "10.0.0.5");
+    }
+
+    TEST_F(NbrMgrTest, ResolveRequestProbesIpv6Neighbor)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+        capturedNeighborRequests.clear();
+
+        resolveRequest(nbrmgr, "Vlan1000:2001:db8::5", SET_COMMAND);
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 2u);
+        EXPECT_EQ(capturedNeighborRequests[1].state, NUD_PROBE);
+        EXPECT_EQ(capturedNeighborRequests[1].neighborFlags, 0u);
+        EXPECT_EQ(capturedNeighborRequests[1].family, AF_INET6);
+        EXPECT_EQ(capturedNeighborRequests[1].messageFlags & NLM_F_CREATE, 0);
+        EXPECT_EQ(capturedNeighborRequests[1].dst, "2001:db8::5");
+    }
+
+    TEST_F(NbrMgrTest, ResolveRequestDeleteSendsNothing)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+        capturedNeighborRequests.clear();
+
+        resolveRequest(nbrmgr, "Vlan1000:10.0.0.6", DEL_COMMAND);
+
+        EXPECT_TRUE(capturedNeighborRequests.empty());
+    }
+
+    /* The probe is independent of the resolve message: it is still sent when that one fails. */
+    TEST_F(NbrMgrTest, ResolveSendFailureStillProbes)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+        capturedNeighborRequests.clear();
+        mockNlSendResult = -NLE_FAILURE;
+
+        resolveRequest(nbrmgr, "Vlan1000:10.0.0.7", SET_COMMAND);
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 2u);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_DELAY);
+        EXPECT_EQ(capturedNeighborRequests[1].state, NUD_PROBE);
+        EXPECT_EQ(capturedNeighborRequests[1].dst, "10.0.0.7");
+    }
+
+    /* A probe that cannot be built sends nothing more; the resolve message still goes out. */
+    TEST_F(NbrMgrTest, ProbeAllocFailureStillResolves)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+        capturedNeighborRequests.clear();
+        int allocsBefore = mockNlmsgAllocCount;
+        mockNlmsgAllocFailAt = allocsBefore + 2;
+
+        resolveRequest(nbrmgr, "Vlan1000:10.0.0.8", SET_COMMAND);
+
+        EXPECT_EQ(mockNlmsgAllocCount, allocsBefore + 2);
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_DELAY);
+        EXPECT_EQ(capturedNeighborRequests[0].neighborFlags, static_cast<unsigned int>(NTF_USE));
+        EXPECT_EQ(capturedNeighborRequests[0].dst, "10.0.0.8");
+    }
+
+    // The return value covers building and sending the message only; the kernel's reply is not read.
+    TEST_F(NbrMgrTest, ProbeNeighborReturnValue)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+        capturedNeighborRequests.clear();
+
+        EXPECT_TRUE(nbrmgr.probeNeighbor("Vlan1000", swss::IpAddress("2001:db8::9")));
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_PROBE);
+        EXPECT_EQ(capturedNeighborRequests[0].dst, "2001:db8::9");
+
+        mockNlSendResult = -NLE_FAILURE;
+        EXPECT_FALSE(nbrmgr.probeNeighbor("Vlan1000", swss::IpAddress("2001:db8::9")));
+        EXPECT_EQ(capturedNeighborRequests.size(), 2u);
+
+        mockNlSendResult = 0;
+        mock_nlmsg_alloc_fail = true;
+        EXPECT_FALSE(nbrmgr.probeNeighbor("Vlan1000", swss::IpAddress("2001:db8::9")));
+        EXPECT_EQ(capturedNeighborRequests.size(), 2u);
     }
 }
