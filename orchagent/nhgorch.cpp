@@ -17,6 +17,7 @@ extern IntfsOrch *gIntfsOrch;
 extern NeighOrch *gNeighOrch;
 extern RouteOrch *gRouteOrch;
 extern NhgOrch *gNhgOrch;
+extern CbfNhgOrch *gCbfNhgOrch;
 extern Srv6Orch *gSrv6Orch;
 extern SwitchOrch *gSwitchOrch;
 
@@ -265,7 +266,7 @@ void NhgOrch::doTask(Consumer& consumer)
                 * to be kept in the sync list so we keep trying to create the
                 * actual group when there are enough resources.
                 */
-                if (gRouteOrch->getNhgCount() + NextHopGroup::getSyncedCount() >= gRouteOrch->getMaxNhgCount())
+                if (isNhgTableFull(nhg_key, is_recursive))
                 {
                     SWSS_LOG_DEBUG("Next hop group count reached its limit.");
 
@@ -338,8 +339,7 @@ void NhgOrch::doTask(Consumer& consumer)
                  * resources yet, we have to skip it until we have enough
                  * resources.
                  */
-                if (nhg_ptr->isTemp() &&
-                    (gRouteOrch->getNhgCount() + NextHopGroup::getSyncedCount() >= gRouteOrch->getMaxNhgCount()))
+                if (nhg_ptr->isTemp() && isNhgTableFull(nhg_key, is_recursive))
                 {
                     /*
                      * If the group was updated in such way that the previously
@@ -352,22 +352,14 @@ void NhgOrch::doTask(Consumer& consumer)
                     {
                         try
                         {
-                            /* Create the new temporary next hop group. */
-                            auto new_nhg = std::make_unique<NextHopGroup>(createTempNhg(nhg_key));
-
                             /*
-                            * If we successfully sync the new group, update
-                            * only the next hop group entry's pointer so we
-                            * don't mess up the reference counter, as other
-                            * objects may already reference it.
-                            */
-                            if (new_nhg->sync())
+                             * The temporary group takes another next hop, and
+                             * with it another SAI ID: what uses the index is
+                             * moved over before the old next hop is released.
+                             */
+                            if (!replaceNhg(index, std::make_unique<NextHopGroup>(createTempNhg(nhg_key))))
                             {
-                                nhg_it->second.nhg = std::move(new_nhg);
-                            }
-                            else
-                            {
-                                SWSS_LOG_INFO("Failed to sync updated temp NHG %s with %s",
+                                SWSS_LOG_INFO("Temp NHG %s not updated with %s yet",
                                   index.c_str(),
                                   nhg_key.to_string().c_str());
                             }
@@ -386,17 +378,12 @@ void NhgOrch::doTask(Consumer& consumer)
                  */
                 else if (nhg_ptr->isTemp())
                 {
-                    auto nhg = std::make_unique<NextHopGroup>(nhg_key, false);
-                    success = nhg->sync();
-
-                    if (success)
-                    {
-                        /*
-                         * Placing the new group in the map will replace the temporary group, causing
-                         * it to be removed and freed.
-                         */
-                        nhg_it->second.nhg = std::move(nhg);
-                    }
+                    /*
+                     * The new group replaces the temporary one under the
+                     * index. What uses the index is moved over before the
+                     * temporary group's next hop is released.
+                     */
+                    success = replaceNhg(index, nhg_key);
                 }
                 /* Common update, when all the requirements are met. */
                 else
@@ -910,15 +897,99 @@ size_t NhgOrch::getKeptSingleNextHopGroupCount() const
 
     for (const auto &it : m_syncdNextHopGroups)
     {
-        const auto &nhg = it.second.nhg;
-
-        if (nhg->isSynced() && !nhg->isRecursive() && nhg->getSize() == 1 && nhg->usesGroupObject())
+        if (it.second.nhg->keepsGroupObjectForOneNextHop())
         {
             count++;
         }
     }
 
     return count;
+}
+
+/*
+ * Purpose:     Tell whether a group for nhg_key has to wait for a group entry.
+ * Description: A group that shrank to one next hop keeps its SAI group object.
+ *              When the table is full and the new group needs a group object,
+ *              one such group is replaced by its next hop first, which frees
+ *              its entry. Groups no route uses go first: they need no route
+ *              move. A group of one next hop needs no group object; the table
+ *              being full is reported for it as before.
+ * Params:      IN  nhg_key      - The key of the group to create or promote.
+ *              IN  is_recursive - Whether that group is recursive.
+ * Returns:     true, if the table is full;
+ *              false, if there is room for one more group object.
+ */
+bool NhgOrch::isNhgTableFull(const NextHopGroupKey &nhg_key, bool is_recursive)
+{
+    SWSS_LOG_ENTER();
+
+    auto full = []() {
+        return gRouteOrch->getNhgCount() + NextHopGroup::getSyncedCount() >= gRouteOrch->getMaxNhgCount();
+    };
+
+    if (!full())
+    {
+        return false;
+    }
+
+    if (nhg_key.getSize() <= 1 && !is_recursive)
+    {
+        return true;
+    }
+
+    /* A group that could not be synced yet would not use the freed entry. */
+    bool installable = false;
+    for (const auto &nh : nhg_key.getNextHops())
+    {
+        NextHopKey ip_nh(nh.ip_address, nh.alias);
+        if (gNeighOrch->isNeighborResolved(ip_nh) && !gNeighOrch->isNextHopFlagSet(ip_nh, NHFLAGS_IFDOWN))
+        {
+            installable = true;
+            break;
+        }
+    }
+    if (!installable)
+    {
+        return true;
+    }
+
+    vector<string> kept;
+    size_t unused = 0;
+    for (const auto &it : m_syncdNextHopGroups)
+    {
+        if (!it.second.nhg->keepsGroupObjectForOneNextHop())
+        {
+            continue;
+        }
+
+        kept.push_back(it.first);
+        if (it.second.ref_count == 0)
+        {
+            std::swap(kept[unused++], kept.back());
+        }
+    }
+
+    for (const auto &index : kept)
+    {
+        const NextHopGroupKey kept_key = m_syncdNextHopGroups.at(index).nhg->getKey();
+
+        /* false can also mean replaced, but not complete. */
+        if (!replaceNhg(index, kept_key) && m_syncdNextHopGroups.at(index).nhg->usesGroupObject())
+        {
+            SWSS_LOG_INFO("Next hop group %s cannot give up its group object for %s yet",
+                          index.c_str(), kept_key.to_string().c_str());
+            continue;
+        }
+
+        SWSS_LOG_NOTICE("Next hop group table is full (%u): group %s of one next hop %s gave up its "
+                        "group object for %s",
+                        gRouteOrch->getMaxNhgCount(), index.c_str(), kept_key.to_string().c_str(),
+                        nhg_key.to_string().c_str());
+
+        return full();
+    }
+
+    return true;
 }
 
 /*
@@ -976,11 +1047,13 @@ NextHopGroup NhgOrch::createTempNhg(const NextHopGroupKey& nhg_key)
  * Description: Routes and label routes point at the group's SAI ID directly,
  *              and a group of one next hop shares its next hop's ID, holding a
  *              next hop reference in NeighOrch in its place. The new group is
- *              created and the routes moved to it before the old one is
- *              released, so no route is left on an object that orchagent no
- *              longer counts.
+ *              created, and the routes and the protection and class-based
+ *              group members that use the index are moved to it before the
+ *              old one is released, so nothing is left on an object that
+ *              orchagent no longer counts.
  * Params:      IN  index   - The CP index of the next hop group.
- *              IN  nhg_key - The new next hop group key.
+ *              IN  nhg_key - The new next hop group key (or nhg, the new
+ *                            group, not synced yet).
  * Returns:     true, if the group was replaced;
  *              false, otherwise (the old group stays in place).
  */
@@ -988,6 +1061,14 @@ bool NhgOrch::replaceNhg(const string &index, const NextHopGroupKey &nhg_key)
 {
     SWSS_LOG_ENTER();
 
+    return replaceNhg(index, std::make_unique<NextHopGroup>(nhg_key, false));
+}
+
+bool NhgOrch::replaceNhg(const string &index, unique_ptr<NextHopGroup> nhg)
+{
+    SWSS_LOG_ENTER();
+
+    const NextHopGroupKey nhg_key = nhg->getKey();
     auto &entry = m_syncdNextHopGroups.at(index);
     sai_object_id_t old_id = entry.nhg->getId();
 
@@ -998,7 +1079,6 @@ bool NhgOrch::replaceNhg(const string &index, const NextHopGroupKey &nhg_key)
      * object and some members exist still replaces the old one; the retried
      * SET adds the missing members through update().
      */
-    auto nhg = std::make_unique<NextHopGroup>(nhg_key, false);
     bool multi = nhg_key.getSize() > 1;
     if (multi && !nhg->hasInstallableMember())
     {
@@ -1035,6 +1115,29 @@ bool NhgOrch::replaceNhg(const string &index, const NextHopGroupKey &nhg_key)
                       std::chrono::steady_clock::now() - move_start).count();
     }
 
+    /*
+     * Protection and class-based group members program the group's SAI ID
+     * themselves: they follow it before the old group, which nhg holds from
+     * here, is released on return.
+     */
+    entry.nhg.swap(nhg);
+    if (new_id != old_id && !updateNhgFollowers(index))
+    {
+        entry.nhg.swap(nhg);
+        bool restored = updateNhgFollowers(index);
+        if (entry.ref_count > 0 && !gRouteOrch->moveNhgIndexRoutes(index, old_id))
+        {
+            restored = false;
+        }
+        if (!restored)
+        {
+            SWSS_LOG_ERROR("Next hop group %s: rollback to 0x%" PRIx64 " incomplete, routes or "
+                           "group members stay on 0x%" PRIx64 " until the retried update moves them",
+                           index.c_str(), old_id, new_id);
+        }
+        return false;
+    }
+
     if (new_id != old_id && entry.ref_count > 0)
     {
         SWSS_LOG_NOTICE("Next hop group %s replaced: 0x%" PRIx64 " -> 0x%" PRIx64 " for %s, "
@@ -1047,10 +1150,32 @@ bool NhgOrch::replaceNhg(const string &index, const NextHopGroupKey &nhg_key)
                       index.c_str(), old_id, new_id, nhg_key.to_string().c_str());
     }
 
-    /* The old group is released when nhg goes out of scope. */
-    entry.nhg.swap(nhg);
-
     return complete;
+}
+
+bool NhgOrch::updateNhgFollowers(const string &nhg_index)
+{
+    SWSS_LOG_ENTER();
+
+    bool success = true;
+
+    for (auto &it : m_protNhgs)
+    {
+        if (!it.second.nhg->updateSharedMember(nhg_index))
+        {
+            SWSS_LOG_ERROR("Failed to update protection NHG %s after NHG %s "
+                           "changed", it.first.c_str(), nhg_index.c_str());
+            success = false;
+        }
+    }
+
+    /* Not created in every unit test. */
+    if (gCbfNhgOrch && !gCbfNhgOrch->updateNhgMembers(nhg_index))
+    {
+        success = false;
+    }
+
+    return success;
 }
 
 /*
