@@ -93,8 +93,11 @@ public:
     ~NeighOrch();
     void detachObservers() override;
 
-    bool hasNextHop(const NextHopKey&);
+    bool hasSyncdNextHop(const NextHopKey&);
+    bool ensureNextHop(const NextHopKey&);
+    bool ensureLocalNextHop(const NextHopKey&);
     bool isNeighborResolved(const NextHopKey&);
+    bool isDelayedNextHopCreation() const;
     bool addNextHop(NeighborContext& ctx);
     bool removeMplsNextHop(const NextHopKey&);
 
@@ -166,6 +169,10 @@ private:
     /* Registrant count per IPinIP tunnel NextHopKey (e.g. MuxOrch, TunnelDecapOrch) */
     std::map<NextHopKey, uint32_t> m_ipinipTunnelNextHopRegRefs;
 
+    // Boot-time gate: defer a resolved neighbor's next-hop creation until a
+    // route or group references it. Default false, read once at construction.
+    bool m_delayedNextHopCreation = false;
+
     std::set<NextHopKey> m_neighborToResolve;
     /* Existing neighbors re-resolved by processFDBResolve(), awaiting a kernel update */
     std::set<NeighborEntry> m_neighborToRefresh;
@@ -184,6 +191,18 @@ private:
 
     EntityBulker<sai_neighbor_api_t> gNeighBulker;
     ObjectBulker<sai_next_hop_api_t> gNextHopBulker;
+
+    // Internal mux-aware read-only existence check (tunnel override OR own
+    // syncd next hop). External callers must instead pick one of the intent
+    // APIs: ensureNextHop/ensureLocalNextHop (check-before-use),
+    // hasSyncdNextHop (read-only teardown), or isNeighborResolved.
+    bool hasNextHop(const NextHopKey&);
+
+    // On-demand creation (gate on): create a resolved neighbor's own next hop
+    // the first time a route or group references it. Returns false (and does
+    // nothing) when the gate is off or the neighbor is not yet resolved in
+    // hardware.
+    bool createDelayedNextHop(const NextHopKey&);
 
     bool removeNextHop(const IpAddress&, const string&);
     bool processBulkAddNextHop(NeighborContext&);

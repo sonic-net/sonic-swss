@@ -916,4 +916,121 @@ namespace neighorch_test
         EXPECT_FALSE(gNeighOrch->isHwConfigured(VLAN3000_NEIGH));
         EXPECT_TRUE(gNeighOrch->isHwConfigured(VLAN2000_NEIGH));
     }
+
+    // On-demand next-hop gate (HLD section 6.1). isDelayedNextHopCreation() returns the
+    // boot-time flag stored at construction. The flag is read once from CONFIG_DB
+    // in orchagent main; here we set the stored copy directly to check the accessor.
+    TEST_F(NeighOrchTest, NexthopOnDemandGateAccessor)
+    {
+        gNeighOrch->m_delayedNextHopCreation = false;
+        ASSERT_FALSE(gNeighOrch->isDelayedNextHopCreation());
+
+        gNeighOrch->m_delayedNextHopCreation = true;
+        ASSERT_TRUE(gNeighOrch->isDelayedNextHopCreation());
+
+        // Leave the gate off for the other tests in this suite.
+        gNeighOrch->m_delayedNextHopCreation = false;
+    }
+
+    // The four read APIs that replaced hasNextHop() (HLD section 6.5). For a resolved
+    // neighbor whose own next hop exists, all four report it is present; for an
+    // unknown key, all four report it is absent.
+    TEST_F(NeighOrchTest, NextHopClassApisForResolvedNeighbor)
+    {
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.count(VLAN1000_NEIGH), 1);
+
+        NextHopKey nh = { TEST_IP, VLAN_1000 };
+        // Gate off: the neighbor's own next hop was created eagerly.
+        ASSERT_EQ(gNeighOrch->m_syncdNextHops.count(nh), 1);
+
+        EXPECT_TRUE(gNeighOrch->hasSyncdNextHop(nh));
+        EXPECT_TRUE(gNeighOrch->ensureNextHop(nh));
+        EXPECT_TRUE(gNeighOrch->ensureLocalNextHop(nh));
+        EXPECT_TRUE(gNeighOrch->isNeighborResolved(nh));
+
+        NextHopKey absent = { "10.10.10.99", VLAN_1000 };
+        EXPECT_FALSE(gNeighOrch->hasSyncdNextHop(absent));
+        EXPECT_FALSE(gNeighOrch->ensureNextHop(absent));
+        EXPECT_FALSE(gNeighOrch->ensureLocalNextHop(absent));
+        EXPECT_FALSE(gNeighOrch->isNeighborResolved(absent));
+    }
+
+    // Gate-off contract: ensureNextHop()/ensureLocalNextHop() are pure existence
+    // checks and must never create a next hop. This guards Stage 2 (which adds
+    // creation) from changing the legacy gate-off behavior.
+    TEST_F(NeighOrchTest, EnsureNextHopGateOffDoesNotCreate)
+    {
+        gNeighOrch->m_delayedNextHopCreation = false;
+
+        NextHopKey absent = { "10.10.10.98", VLAN_1000 };
+        ASSERT_EQ(gNeighOrch->m_syncdNextHops.count(absent), 0);
+
+        EXPECT_FALSE(gNeighOrch->ensureNextHop(absent));
+        EXPECT_FALSE(gNeighOrch->ensureLocalNextHop(absent));
+
+        ASSERT_EQ(gNeighOrch->m_syncdNextHops.count(absent), 0);
+    }
+
+    // Stage 2 core (HLD section 6.3). Gate on: a resolved non-prefix neighbor's own
+    // next hop is deferred at resolution time and created the first time a
+    // caller references it; a second reference does not create another.
+    TEST_F(NeighOrchTest, OnDemandNextHopDeferredThenCreatedOnFirstUse)
+    {
+        gNeighOrch->m_delayedNextHopCreation = true;
+
+        // The neighbor hardware entry is still created eagerly.
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.count(VLAN1000_NEIGH), 1);
+        ASSERT_TRUE(gNeighOrch->isHwConfigured(VLAN1000_NEIGH));
+
+        NextHopKey nh = { TEST_IP, VLAN_1000 };
+        // Deferred: no next hop at neighbor-resolution time.
+        ASSERT_EQ(gNeighOrch->m_syncdNextHops.count(nh), 0);
+
+        // First reference creates exactly one next hop.
+        EXPECT_TRUE(gNeighOrch->ensureNextHop(nh));
+        ASSERT_EQ(gNeighOrch->m_syncdNextHops.count(nh), 1);
+
+        // Second reference reuses it; no re-creation.
+        EXPECT_TRUE(gNeighOrch->ensureNextHop(nh));
+        ASSERT_EQ(gNeighOrch->m_syncdNextHops.count(nh), 1);
+
+        gNeighOrch->m_delayedNextHopCreation = false;
+    }
+
+    // Gate on: ensureLocalNextHop() also creates the deferred next hop on first
+    // use (the mux-unaware entry point used before getLocalNextHopId()).
+    TEST_F(NeighOrchTest, OnDemandEnsureLocalNextHopCreates)
+    {
+        gNeighOrch->m_delayedNextHopCreation = true;
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry);
+        LearnNeighbor(VLAN_1000, TEST_IP, MAC1);
+        NextHopKey nh = { TEST_IP, VLAN_1000 };
+        ASSERT_EQ(gNeighOrch->m_syncdNextHops.count(nh), 0);
+
+        EXPECT_TRUE(gNeighOrch->ensureLocalNextHop(nh));
+        ASSERT_EQ(gNeighOrch->m_syncdNextHops.count(nh), 1);
+
+        gNeighOrch->m_delayedNextHopCreation = false;
+    }
+
+    // Gate on: a key whose neighbor is not resolved in hardware gets no next
+    // hop; on-demand creation only applies to resolved neighbors.
+    TEST_F(NeighOrchTest, OnDemandCreateSkipsUnresolvedNeighbor)
+    {
+        gNeighOrch->m_delayedNextHopCreation = true;
+
+        NextHopKey unknown = { "10.10.10.77", VLAN_1000 };
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.count(NeighborEntry("10.10.10.77", VLAN_1000)), 0);
+
+        EXPECT_FALSE(gNeighOrch->ensureNextHop(unknown));
+        EXPECT_FALSE(gNeighOrch->ensureLocalNextHop(unknown));
+        ASSERT_EQ(gNeighOrch->m_syncdNextHops.count(unknown), 0);
+
+        gNeighOrch->m_delayedNextHopCreation = false;
+    }
 }
