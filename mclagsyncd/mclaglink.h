@@ -56,6 +56,7 @@
 #define CLX_PLATFORM_SUBSTRING  "clounix"
 #define MRVL_PRST_PLATFORM_SUBSTRING "marvell-prestera"
 #define MRVL_TL_PLATFORM_SUBSTRING   "marvell-teralynx"
+#define MLNX_PLATFORM_SUBSTRING      "mellanox"
 
 using namespace std;
 

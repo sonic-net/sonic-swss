@@ -194,7 +194,8 @@ void MclagLink::setPortIsolate(char *msg)
         CTC_PLATFORM_SUBSTRING,
         CLX_PLATFORM_SUBSTRING,
         MRVL_PRST_PLATFORM_SUBSTRING,
-        MRVL_TL_PLATFORM_SUBSTRING
+        MRVL_TL_PLATFORM_SUBSTRING,
+        MLNX_PLATFORM_SUBSTRING
     };
 
     const char *platform = getenv("platform");
