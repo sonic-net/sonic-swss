@@ -477,8 +477,25 @@ void NbrMgr::doSetNeighTask(Consumer &consumer)
         vector<string> keys = tokenize(kfvKey(t), config_db_key_delimiter);
         const vector<FieldValueTuple>& data = kfvFieldsValues(t);
 
+        if (keys.size() != 2)
+        {
+            SWSS_LOG_ERROR("Invalid neighbor key '%s'", kfvKey(t).c_str());
+            it = consumer.m_toSync.erase(it);
+            continue;
+        }
+
         string alias(keys[0]);
-        IpAddress ip(keys[1]);
+        IpAddress ip;
+        try
+        {
+            ip = IpAddress(keys[1]);
+        }
+        catch (const std::invalid_argument& e)
+        {
+            SWSS_LOG_ERROR("Invalid IP address '%s' for '%s'", keys[1].c_str(), kfvKey(t).c_str());
+            it = consumer.m_toSync.erase(it);
+            continue;
+        }
         string op = kfvOp(t);
         MacAddress mac;
         bool invalid_mac = false;
