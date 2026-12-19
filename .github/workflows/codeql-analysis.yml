@@ -76,7 +76,7 @@ jobs:
       name: Build sonic-swss-common
       run: |
         cd ..
-        git clone https://github.com/sonic-net/sonic-swss-common
+        git clone --branch 202605 --single-branch https://github.com/sonic-net/sonic-swss-common
         pushd sonic-swss-common
         ./autogen.sh
         dpkg-buildpackage -rfakeroot -us -uc -b -Pnoyangmod,nopython2 -j$(nproc)
@@ -90,7 +90,7 @@ jobs:
       name: Build sonic-sairedis
       run: |
         cd ..
-        git clone --recursive https://github.com/sonic-net/sonic-sairedis
+        git clone --branch 202605 --single-branch --recursive https://github.com/sonic-net/sonic-sairedis
         pushd sonic-sairedis
         ./autogen.sh
         DEB_BUILD_OPTIONS=nocheck \
@@ -113,7 +113,7 @@ jobs:
       name: Build libnl
       run: |
         cd ..
-        git clone https://github.com/sonic-net/sonic-buildimage
+        git clone --branch 202605 --single-branch https://github.com/sonic-net/sonic-buildimage
         pushd sonic-buildimage/src/libnl3
         dget -u https://deb.debian.org/debian/pool/main/libn/libnl3/libnl3_${LIBNL3_VER}-${LIBNL3_REV}.dsc
         pushd libnl3-${LIBNL3_VER}
