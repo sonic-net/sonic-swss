@@ -78,7 +78,10 @@ MODULE_BUILD_MAPPINGS = {
             "@trixie//libboost-dev:libboost",
             "@trixie//nlohmann-json3-dev:nlohmann-json3",
         ],
-        "programs": {"orchagent": ["@swss_debian//libyaml-cpp-dev:libyaml-cpp"]},
+        "programs": {
+            "orchagent": ["@swss_debian//libyaml-cpp-dev:libyaml-cpp"],
+            "fpmsyncd": ["@swss_debian//libyaml-cpp-dev:libyaml-cpp"],
+        },
     },
     "local_header_providers": [
         "//cfgmgr:production_headers",

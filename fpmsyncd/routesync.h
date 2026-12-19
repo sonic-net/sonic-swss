@@ -32,6 +32,8 @@ extern void netlink_parse_rtattr_nested(struct rtattr **tb, int max, const struc
 
 namespace swss {
 
+class FpmProtectionState;
+
 struct NextHopGroup {
     uint32_t id;
     vector<pair<uint32_t,uint8_t>> group;
@@ -268,17 +270,18 @@ public:
     /* Mark all routes from DB with offloaded flag */
     void markRoutesOffloaded(swss::DBConnector& db);
 
+    void beginFpmProtectionReplay();
+    void onL2ProtectionMsg(struct nlmsghdr *h);
+
     void onFpmConnected(FpmInterface& fpm)
     {
+        beginFpmProtectionReplay();
         if (!m_fpmInterface) {
             m_fpmInterface = &fpm;
         }
     }
 
-    void onFpmDisconnected()
-    {
-        m_fpmInterface = nullptr;
-    }
+    void onFpmDisconnected();
 
     WarmStartHelper& getWarmStartHelper()
     {
@@ -316,6 +319,10 @@ private:
     ProducerStateTable  m_evpn_dfTable;
     /* EVPN ES Backup NextHopGroup Table */
     ProducerStateTable  m_evpn_esBackupNhgTable;
+    std::unique_ptr<FpmProtectionState> m_fpmProtection;
+    // Session-local binding identity survives interface removal until reconnect.
+    unordered_map<int, string> m_evpnBackupNhgInterfaces;
+    unordered_map<string, int> m_evpnBackupNhgIndexes;
     /* srv6 mySid table */
     ProducerStateTable m_srv6MySidTable; 
     /* srv6 sid list table */

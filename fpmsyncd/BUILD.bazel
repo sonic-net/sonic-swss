@@ -31,6 +31,7 @@ swss_cc_binary(
         "fpmsyncd.cpp",
         "fpmlink.cpp",
         "routesync.cpp",
+        "protectionstate.cpp",
         "routesendcoalescer.cpp",
         "macsync.cpp",
         "//warmrestart:warmRestartHelper.cpp",

@@ -8,7 +8,7 @@ else
 DBGFLAGS = -g
 endif
 
-fpmsyncd_SOURCES = fpmsyncd.cpp fpmlink.cpp routesync.cpp routesendcoalescer.cpp macsync.cpp $(top_srcdir)/warmrestart/warmRestartHelper.cpp \
+fpmsyncd_SOURCES = fpmsyncd.cpp fpmlink.cpp routesync.cpp protectionstate.cpp protectionstate.h routesendcoalescer.cpp macsync.cpp $(top_srcdir)/warmrestart/warmRestartHelper.cpp \
                     $(top_srcdir)/lib/orch_zmq_config.cpp
 
 fpmsyncd_CFLAGS = $(DBGFLAGS) $(AM_CFLAGS) $(CFLAGS_COMMON) $(CFLAGS_ASAN)

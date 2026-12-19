@@ -25,6 +25,7 @@ extern "C" {
 #include <logger.h>
 
 #include "orchdaemon.h"
+#include "bpprotorch.h"
 #include "orch_zmq_config.h"
 #include "sai_serialize.h"
 #include "saihelper.h"

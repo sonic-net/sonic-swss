@@ -1,6 +1,7 @@
 #include <string.h>
 #include <errno.h>
 #include <system_error>
+#include <memory>
 #include "logger.h"
 #include "netmsg.h"
 #include "netdispatcher.h"
@@ -225,7 +226,10 @@ void FpmLink::accept()
     if (m_connection_socket < 0)
         throw system_error(errno, system_category());
 
-    SWSS_LOG_INFO("New connection accepted from: %s\n", inet_ntoa(client_addr.sin_addr));
+    // The destructor must close the accepted socket on connection teardown.
+    m_connected = true;
+
+    SWSS_LOG_NOTICE("New FPM connection accepted from: %s", inet_ntoa(client_addr.sin_addr));
 }
 
 int FpmLink::getFd()
@@ -281,13 +285,43 @@ uint64_t FpmLink::readData()
 
 void FpmLink::processFpmMessage(fpm_msg_hdr_t* hdr)
 {
-    size_t msg_len = fpm_msg_len(hdr);
+    if (!fpm_msg_hdr_ok(hdr))
+    {
+        SWSS_LOG_ERROR("Malformed FPM message header");
+        return;
+    }
+    // NLMSG_OK must be bounded by the payload, excluding the FPM header.
+    size_t msg_len = fpm_msg_data_len(hdr);
 
     if (hdr->msg_type != FPM_MSG_TYPE_NETLINK)
     {
         return;
     }
     nlmsghdr *nl_hdr = (nlmsghdr *)fpm_msg_data(hdr);
+
+    // Validate the whole envelope before dispatch: a replay marker (or DEL)
+    // must not take effect if a later message in this envelope is truncated.
+    const unsigned char *cursor = static_cast<const unsigned char *>(fpm_msg_data(hdr));
+    size_t remaining = msg_len;
+    while (remaining)
+    {
+        nlmsghdr header;
+        if (remaining < sizeof(header))
+        {
+            SWSS_LOG_ERROR("Incomplete netlink header in FPM message; reconnecting");
+            throw FpmConnectionClosedException();
+        }
+        memcpy(&header, cursor, sizeof(header));
+        if (header.nlmsg_len < NLMSG_HDRLEN || header.nlmsg_len > remaining ||
+            NLMSG_ALIGN(header.nlmsg_len) > remaining)
+        {
+            SWSS_LOG_ERROR("Invalid netlink length in FPM message; reconnecting");
+            throw FpmConnectionClosedException();
+        }
+        const size_t length = NLMSG_ALIGN(header.nlmsg_len);
+        cursor += length;
+        remaining -= length;
+    }
 
     /* Read all netlink messages inside FPM message */
     for (; NLMSG_OK (nl_hdr, msg_len); nl_hdr = NLMSG_NEXT(nl_hdr, msg_len))
@@ -300,13 +334,13 @@ void FpmLink::processFpmMessage(fpm_msg_hdr_t* hdr)
          */
         bool isRaw = isRawProcessing(nl_hdr);
 
-        nl_msg *msg = nlmsg_convert(nl_hdr);
+        unique_ptr<nl_msg, decltype(&nlmsg_free)> msg(nlmsg_convert(nl_hdr), nlmsg_free);
         if (msg == NULL)
         {
             throw system_error(make_error_code(errc::bad_message), "Unable to convert nlmsg");
         }
 
-        nlmsg_set_proto(msg, NETLINK_ROUTE);
+        nlmsg_set_proto(msg.get(), NETLINK_ROUTE);
 
         if (isRaw)
         {
@@ -330,9 +364,12 @@ void FpmLink::processFpmMessage(fpm_msg_hdr_t* hdr)
         }
         else
         {
-            NetDispatcher::getInstance().onNetlinkMessage(msg);
+            NetDispatcher::getInstance().onNetlinkMessage(msg.get());
         }
-        nlmsg_free(msg);
+    }
+    if (msg_len != 0)
+    {
+        SWSS_LOG_WARN("Truncated netlink payload in FPM message: %zu bytes remain", msg_len);
     }
 }
 

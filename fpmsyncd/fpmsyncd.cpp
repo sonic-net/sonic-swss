@@ -188,6 +188,9 @@ int main(int argc, char **argv)
              */
             pipeline.flush();
 
+            // FpmLink starts an isolated protection replay. Committed objects
+            // remain attached until its complete REPLAY_DONE snapshot arrives.
+
             cout << "Waiting for fpm-client connection..." << endl;
             fpm.accept();
             cout << "Connected!" << endl;
@@ -443,6 +446,7 @@ int main(int argc, char **argv)
         catch (FpmLink::FpmConnectionClosedException &e)
         {
             macsync.onFpmDisconnected();
+            SWSS_LOG_NOTICE("FPM connection closed by peer, reconnecting");
             /* the loop does not flush MacSync's pipeline again until an event after the reconnect */
             macsync.flush();
             cout << "Connection lost, reconnecting..." << endl;

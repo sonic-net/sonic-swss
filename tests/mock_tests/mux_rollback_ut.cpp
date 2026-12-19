@@ -948,7 +948,7 @@ namespace mux_rollback_test
 
         gNeighOrch->m_syncdNextHops[nh_key] = saved_next_hop;
     }
-  
+
     // Warm recovery replays cached neighbors straight into update(), skipping
     // addNeighbor. If such a neighbor has no /32 route yet, update() has to
     // convert it to a prefix neighbor first, else set_route fails with

@@ -89,6 +89,10 @@ struct PortUpdate
 {
     Port port;
     bool add;
+    // The retired OID remains available after port.m_bridge_port_id is cleared.
+    sai_object_id_t removedBridgePortId = SAI_NULL_OBJECT_ID;
+    // PRE_REMOVE observers set this when protected SAI ownership must be retained.
+    bool protectionActive = false;
 };
 
 struct PortOperStateUpdate

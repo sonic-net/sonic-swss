@@ -19,8 +19,9 @@ namespace testing_db
     std::map<std::string, std::size_t> gProducerSetCounts;
     std::map<std::string, std::size_t> gProducerDelCounts;
     std::map<std::tuple<int, std::string, std::string>, std::size_t> gWriteCounts;
-    std::map<std::string, std::size_t> gTableGetCounts;
     std::map<std::string, std::size_t> gTableGetKeysCounts;
+    std::map<std::string, std::vector<std::string>> gProducerSetKeys, gProducerDelKeys;
+    std::map<std::string, std::size_t> gTableGetCounts;
 
     void reset()
     {
@@ -38,8 +39,9 @@ namespace testing_db
     {
         gProducerSetCounts.clear();
         gProducerDelCounts.clear();
-        gTableGetCounts.clear();
         gTableGetKeysCounts.clear();
+        gProducerSetKeys.clear(); gProducerDelKeys.clear();
+        gTableGetCounts.clear();
     }
 
     std::size_t getProducerSetCount(const std::string &tableName)
@@ -132,6 +134,16 @@ namespace testing_db
     std::size_t getTableGetKeysCount(const std::string &tableName)
     {
         return gTableGetKeysCounts[tableName];
+    }
+
+    std::vector<std::string> getProducerSetKeys(const std::string &tableName)
+    {
+        return gProducerSetKeys[tableName];
+    }
+
+    std::vector<std::string> getProducerDelKeys(const std::string &tableName)
+    {
+        return gProducerDelKeys[tableName];
     }
 }
 
@@ -281,6 +293,7 @@ namespace swss
                                  const std::string &prefix)
     {
         ++gProducerSetCounts[getTableName()];
+        gProducerSetKeys[getTableName()].push_back(key);
         auto &table = gDB[m_pipe->getDbId()][getTableName()];
         auto iter = table.find(key);
         if (iter == table.end())
@@ -298,6 +311,7 @@ namespace swss
                                  const std::string &prefix)
     {
         ++gProducerDelCounts[getTableName()];
+        gProducerDelKeys[getTableName()].push_back(key);
         auto &table = gDB[m_pipe->getDbId()][getTableName()];
         table.erase(key);
         // The real del() also drops the staged entry ("_" + table); model that.
