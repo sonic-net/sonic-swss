@@ -6364,6 +6364,10 @@ const AclTableType* AclOrch::getAclTableType(const string& tableTypeName) const
     auto it = m_AclTableTypes.find(to_upper(tableTypeName));
     if (it == m_AclTableTypes.end())
     {
+        it = m_AclTableTypes.find(tableTypeName);
+    }
+    if (it == m_AclTableTypes.end())
+    {
         SWSS_LOG_INFO("Failed to find ACL table type %s", tableTypeName.c_str());
         return nullptr;
     }
