@@ -1157,17 +1157,19 @@ void RouteOrch::doTask(ConsumerBase& consumer)
 
                 if (nhg.getSize() == 1 && nhg.hasIntfNextHop())
                 {
-                    if (alsv[0] == "unknown")
+                    // Named groups carry the interface alias in the group member.
+                    const auto& alias = alsv.empty() ? nhg.getNextHops().begin()->alias : alsv.front();
+                    if (alias == "unknown")
                     {
                         it = consumer.m_toSync.erase(it);
                     }
                     /* skip direct routes to tun0 */
-                    else if (alsv[0] == "tun0")
+                    else if (alias == "tun0")
                     {
                         it = consumer.m_toSync.erase(it);
                     }
                     /* directly connected route to VRF interface which come from kernel */
-                    else if (!alsv[0].compare(0, strlen(VRF_PREFIX), VRF_PREFIX))
+                    else if (!alias.compare(0, strlen(VRF_PREFIX), VRF_PREFIX))
                     {
                         it = consumer.m_toSync.erase(it);
                     }
@@ -1177,7 +1179,7 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                         it = consumer.m_toSync.erase(it);
                     }
                     /* fullmask subnet route is same as ip2me route */
-                    else if (ip_prefix.isFullMask() && m_intfsOrch->isPrefixSubnet(ip_prefix, alsv[0]))
+                    else if (ip_prefix.isFullMask() && m_intfsOrch->isPrefixSubnet(ip_prefix, alias))
                     {
                         /* The prefix is full mask (/32 or /128) and it is an interface subnet route, so IntfOrch has already
                          * created an IP2ME route for it and we skip programming such route here as it already exists.
