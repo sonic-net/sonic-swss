@@ -619,6 +619,10 @@ namespace flexcounter_test
             pgTableCfg.set(cfgdbKey, { { "profile", "ingress_lossless_profile" } });
             queueTable.set(appdbKey, { { "profile", "egress_lossless_profile" } });
             queueTableCfg.set(cfgdbKey, { { "profile", "egress_lossless_profile" } });
+
+            // Buffer entries on a port that does not exist must not break counter creation
+            pgTable.set("Ethernet999:3-4", { { "profile", "ingress_lossless_profile" } });
+            queueTable.set("Ethernet999:3-4", { { "profile", "egress_lossless_profile" } });
         }
 
         // Populate port table with SAI ports
@@ -681,6 +685,10 @@ namespace flexcounter_test
         }
 
         isNoPendingCounterObjects();
+
+        // Counter setup must not add the absent port to the port list
+        Port absentPort;
+        ASSERT_FALSE(gPortsOrch->getPort("Ethernet999", absentPort));
 
         ASSERT_TRUE(checkFlexCounterGroup(SWITCH_STAT_COUNTER_FLEX_COUNTER_GROUP,
                                           {
@@ -982,6 +990,7 @@ namespace flexcounter_test
             auto appdbKey = firstPortName + ":3-4";
             // Remove buffer PGs/queues
             entries.push_back({appdbKey, "DEL", { {} }});
+            entries.push_back({"Ethernet999:3-4", "DEL", { {} }});
             consumer = dynamic_cast<Consumer *>(gBufferOrch->getExecutor(APP_BUFFER_PG_TABLE_NAME));
             consumer->addToSync(entries);
             consumer = dynamic_cast<Consumer *>(gBufferOrch->getExecutor(APP_BUFFER_QUEUE_TABLE_NAME));

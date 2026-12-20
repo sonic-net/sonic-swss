@@ -9983,12 +9983,22 @@ void PortsOrch::flushCounters()
 
 uint32_t PortsOrch::getNumberOfPortSupportedPgCounters(string port)
 {
-    return static_cast<uint32_t>(m_portList[port].m_priority_group_ids.size());
+    auto it = m_portList.find(port);
+    if (it == m_portList.end())
+    {
+        return 0;
+    }
+    return static_cast<uint32_t>(it->second.m_priority_group_ids.size());
 }
 
 uint32_t PortsOrch::getNumberOfPortSupportedQueueCounters(string port)
 {
-    return static_cast<uint32_t>(m_portList[port].m_queue_ids.size());
+    auto it = m_portList.find(port);
+    if (it == m_portList.end())
+    {
+        return 0;
+    }
+    return static_cast<uint32_t>(it->second.m_queue_ids.size());
 }
 
 void PortsOrch::doTask(NotificationConsumer &consumer)
