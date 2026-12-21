@@ -2806,6 +2806,100 @@ namespace aclorch_test
         ASSERT_TRUE(orch->getAclRule(aclTableName, aclRuleName));
     }
 
+    TEST_F(AclOrchTest, AclTableType_LowercaseName)
+    {
+        const string aclTableTypeName = "custom_l3";
+        const string aclTableName = "TEST_TABLE";
+
+        auto orch = createAclOrch();
+
+        auto tableKofvt = deque<KeyOpFieldsValuesTuple>({
+            { aclTableName, SET_COMMAND,
+              { { ACL_TABLE_TYPE, aclTableTypeName },
+                { ACL_TABLE_STAGE, STAGE_INGRESS },
+                { ACL_TABLE_PORTS, "1,2" } } }
+        });
+
+        orch->doAclTableTask(tableKofvt);
+
+        // Table not created without table type
+        ASSERT_FALSE(orch->getAclTable(aclTableName));
+
+        orch->doAclTableTypeTask({
+            { aclTableTypeName, SET_COMMAND,
+              { { ACL_TABLE_TYPE_MATCHES, MATCH_SRC_IP },
+                { ACL_TABLE_TYPE_ACTIONS, ACTION_PACKET_ACTION },
+                { ACL_TABLE_TYPE_BPOINT_TYPES, BIND_POINT_TYPE_PORT } } }
+        });
+
+        orch->doAclTableTask(tableKofvt);
+
+        // Table is created with the lower-case table type
+        const auto table = orch->getAclTable(aclTableName);
+        ASSERT_TRUE(table);
+        EXPECT_EQ(table->type.getName(), aclTableTypeName);
+
+        orch->doAclTableTask({ { aclTableName, DEL_COMMAND, {} } });
+        ASSERT_FALSE(orch->getAclTable(aclTableName));
+
+        orch->doAclTableTypeTask({ { aclTableTypeName, DEL_COMMAND, {} } });
+        ASSERT_FALSE(orch->getAclTableType(aclTableTypeName));
+    }
+
+    TEST_F(AclOrchTest, AclTableType_NameCaseResolution)
+    {
+        auto orch = createAclOrch();
+
+        auto addTableType = [&](const string &name, const string &match)
+        {
+            orch->doAclTableTypeTask({
+                { name, SET_COMMAND,
+                  { { ACL_TABLE_TYPE_MATCHES, match },
+                    { ACL_TABLE_TYPE_ACTIONS, ACTION_PACKET_ACTION },
+                    { ACL_TABLE_TYPE_BPOINT_TYPES, BIND_POINT_TYPE_PORT } } }
+            });
+        };
+        auto removeTableType = [&](const string &name)
+        {
+            orch->doAclTableTypeTask({ { name, DEL_COMMAND, {} } });
+        };
+        auto resolve = [&](const string &name) -> string
+        {
+            const auto tableType = orch->getAclTableType(name);
+            return tableType ? tableType->getName() : "";
+        };
+
+        // Built-in table types still resolve from any case
+        EXPECT_EQ(resolve("l3"), TABLE_TYPE_L3);
+
+        // Names that differ only in case are separate custom types
+        addTableType("custom_x", MATCH_SRC_IP);
+        addTableType("Custom_X", MATCH_DST_IP);
+        EXPECT_EQ(resolve("custom_x"), "custom_x");
+        EXPECT_EQ(resolve("Custom_X"), "Custom_X");
+
+        // The upper-cased name takes precedence over an exact match
+        addTableType("CUSTOM_X", MATCH_ETHER_TYPE);
+        EXPECT_EQ(resolve("custom_x"), "CUSTOM_X");
+        EXPECT_EQ(resolve("Custom_X"), "CUSTOM_X");
+
+        removeTableType("CUSTOM_X");
+        EXPECT_EQ(resolve("custom_x"), "custom_x");
+
+        // A custom type that differs from a built-in only in case does not replace it,
+        // and removing it leaves the built-in in place
+        addTableType("l3", MATCH_ETHER_TYPE);
+        EXPECT_EQ(resolve("l3"), TABLE_TYPE_L3);
+        removeTableType("l3");
+        EXPECT_EQ(resolve(TABLE_TYPE_L3), TABLE_TYPE_L3);
+        EXPECT_EQ(resolve("l3"), TABLE_TYPE_L3);
+
+        removeTableType("custom_x");
+        removeTableType("Custom_X");
+        EXPECT_EQ(resolve("custom_x"), "");
+        EXPECT_EQ(resolve("Custom_X"), "");
+    }
+
     TEST_F(AclOrchTest, AclRuleUpdate)
     {
         string acl_table_id = "acl_table_1";

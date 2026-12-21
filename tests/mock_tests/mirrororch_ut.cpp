@@ -9,23 +9,39 @@
 #include "mirrororch.h"
 #include "sfloworch.h"
 #undef private
+
+#include "saispy.h"
 #include "mock_orch_test.h"
 #include "aclorch.h"
 #include "mirrororch_sample_port_sai_wrap.h"
 #include "mock_sai_capability_wrap.h"
+
 #include <arpa/inet.h>
 #include <cstring>
+#include <algorithm>
 
 extern sai_samplepacket_api_t *sai_samplepacket_api;
 extern sai_port_api_t *sai_port_api;
 extern sai_mirror_api_t *sai_mirror_api;
+extern sai_acl_api_t *sai_acl_api;
 
 namespace mirrororch_test
 {
 using namespace mock_orch_test;
 using namespace mirror_sample_port_wrap_ut;
 
-class MirrorOrchTest : public MockOrchTest {};
+class MirrorOrchTest : public MockOrchTest
+{
+protected:
+    // createEntry publishes to STATE_DB, which outlives the fixture because
+    // all tests share the same Redis instance. Drop both the cache entry
+    // and the STATE_DB key the way deleteEntry would.
+    void eraseCreatedSession(const string& key)
+    {
+        gMirrorOrch->m_syncdMirrors.erase(key);
+        swss::Table(m_state_db.get(), STATE_MIRROR_SESSION_TABLE_NAME).del(key);
+    }
+};
 
 TEST_F(MirrorOrchTest, RejectsIngressWhenUnsupported)
 {
@@ -39,6 +55,28 @@ TEST_F(MirrorOrchTest, RejectsEgressWhenUnsupported)
     gSwitchOrch->m_portEgressMirrorSupported = false;
     Port port;
     EXPECT_FALSE(gMirrorOrch->setUnsetPortMirror(port, false, true, SAI_NULL_OBJECT_ID));
+}
+
+TEST_F(MirrorOrchTest, MirrorEntryDefaultsToNoLabel)
+{
+    MirrorEntry entry("");
+    EXPECT_TRUE(entry.label.empty());
+}
+
+TEST_F(MirrorOrchTest, CreateEntryRetriesWhenPolicerMissing)
+{
+    // policer field is accepted at parse time regardless of existence.
+    // The missing-policer check runs after validation and before cache
+    // insert so a retry does not leave a session in m_syncdMirrors.
+    vector<FieldValueTuple> data;
+    data.emplace_back("type", "ERSPAN");
+    data.emplace_back("src_ip", "10.0.0.1");
+    data.emplace_back("dst_ip", "10.0.0.2");
+    data.emplace_back("policer", "nonexistent_policer");
+
+    ASSERT_EQ(gMirrorOrch->createEntry("missing_policer_session", data),
+              task_process_status::task_need_retry);
+    ASSERT_FALSE(gMirrorOrch->sessionExists("missing_policer_session"));
 }
 
 class SampleBindingTest : public MockOrchTest
@@ -1144,6 +1182,455 @@ INSTANTIATE_TEST_SUITE_P(WithdrawalPhases, SharedExportRecoveryTest, ::testing::
         ASSERT_EQ(gMirrorOrch->m_syncdMirrors.count("recovered_session"), 1u);
 
         eraseCreatedSession("recovered_session");
+    }
+
+    // -------------------------------------------------------------------------
+    // Mirror session LABEL
+    // -------------------------------------------------------------------------
+
+    class MirrorOrchLabelTest : public MirrorOrchTest
+    {
+        void PostSetUp() override
+        {
+            // Keep label tests independent of the VS capability response.
+            gMirrorOrch->m_capabilities.label.capability =
+                MirrorSessionCapabilities::AttributeCapability::Supported;
+        }
+    };
+
+    TEST_F(MirrorOrchLabelTest, CreateEntryAcceptsValidLabel)
+    {
+        vector<FieldValueTuple> data;
+        data.emplace_back("type", "ERSPAN");
+        data.emplace_back("src_ip", "10.0.0.1");
+        data.emplace_back("dst_ip", "10.0.0.2");
+        data.emplace_back("label", "Mirror-Session_01");
+
+        ASSERT_EQ(gMirrorOrch->createEntry("labeled_session", data),
+                  task_process_status::task_success);
+        ASSERT_EQ(gMirrorOrch->m_syncdMirrors.at("labeled_session").label,
+                  "Mirror-Session_01");
+
+        eraseCreatedSession("labeled_session");
+    }
+
+    TEST_F(MirrorOrchLabelTest, CreateEntryAcceptsMaximumLengthLabel)
+    {
+        const string maxLengthLabel(31, 'L');
+        vector<FieldValueTuple> data;
+        data.emplace_back("type", "ERSPAN");
+        data.emplace_back("src_ip", "10.0.0.1");
+        data.emplace_back("dst_ip", "10.0.0.2");
+        data.emplace_back("label", maxLengthLabel);
+
+        ASSERT_EQ(gMirrorOrch->createEntry("max_label_session", data),
+                  task_process_status::task_success);
+        ASSERT_EQ(gMirrorOrch->m_syncdMirrors.at("max_label_session").label,
+                  maxLengthLabel);
+
+        eraseCreatedSession("max_label_session");
+    }
+
+    TEST_F(MirrorOrchLabelTest, CreateEntryRejectsInvalidLabels)
+    {
+        for (const auto& label : {string(), string(32, 'L'), string("invalid label"), string("invalid.label")})
+        {
+            vector<FieldValueTuple> data;
+            data.emplace_back("type", "ERSPAN");
+            data.emplace_back("src_ip", "10.0.0.1");
+            data.emplace_back("dst_ip", "10.0.0.2");
+            data.emplace_back("label", label);
+
+            ASSERT_EQ(gMirrorOrch->createEntry("invalid_label_session", data),
+                      task_process_status::task_invalid_entry);
+            ASSERT_FALSE(gMirrorOrch->sessionExists("invalid_label_session"));
+        }
+    }
+
+    TEST_F(MirrorOrchLabelTest, CreateEntryRejectsDuplicateLabel)
+    {
+        vector<FieldValueTuple> first;
+        first.emplace_back("type", "ERSPAN");
+        first.emplace_back("src_ip", "10.0.0.1");
+        first.emplace_back("dst_ip", "10.0.0.2");
+        first.emplace_back("label", "shared_label");
+        ASSERT_EQ(gMirrorOrch->createEntry("first_session", first),
+                  task_process_status::task_success);
+
+        vector<FieldValueTuple> second;
+        second.emplace_back("type", "ERSPAN");
+        second.emplace_back("src_ip", "10.0.0.3");
+        second.emplace_back("dst_ip", "10.0.0.4");
+        second.emplace_back("label", "shared_label");
+        ASSERT_EQ(gMirrorOrch->createEntry("second_session", second),
+                  task_process_status::task_invalid_entry);
+        ASSERT_FALSE(gMirrorOrch->sessionExists("second_session"));
+
+        eraseCreatedSession("first_session");
+    }
+
+    TEST_F(MirrorOrchLabelTest, CreateEntryRejectsLabelWhenCapabilityIsUnsupported)
+    {
+        vector<FieldValueTuple> data;
+        data.emplace_back("type", "ERSPAN");
+        data.emplace_back("src_ip", "10.0.0.1");
+        data.emplace_back("dst_ip", "10.0.0.2");
+        data.emplace_back("label", "capability_label");
+
+        gMirrorOrch->m_capabilities.label.capability =
+            MirrorSessionCapabilities::AttributeCapability::Unsupported;
+        ASSERT_EQ(gMirrorOrch->createEntry("unsupported_label_session", data),
+                  task_process_status::task_invalid_entry);
+        ASSERT_FALSE(gMirrorOrch->sessionExists("unsupported_label_session"));
+    }
+
+    TEST_F(MirrorOrchLabelTest, CreateEntryAcceptsLabelWhenCapabilityIsUnknown)
+    {
+        // A failed capability query is not proof that LABEL is unsupported.
+        vector<FieldValueTuple> data;
+        data.emplace_back("type", "ERSPAN");
+        data.emplace_back("src_ip", "10.0.0.1");
+        data.emplace_back("dst_ip", "10.0.0.2");
+        data.emplace_back("label", "capability_label");
+
+        gMirrorOrch->m_capabilities.label.capability =
+            MirrorSessionCapabilities::AttributeCapability::Unknown;
+        ASSERT_EQ(gMirrorOrch->createEntry("unknown_capability_session", data),
+                  task_process_status::task_success);
+        eraseCreatedSession("unknown_capability_session");
+    }
+
+    TEST_F(MirrorOrchLabelTest, QueriesMirrorSessionLabelCreateCapability)
+    {
+        using namespace mirrororch_sai_wrap_ut;
+
+        {
+            MirrorSaiHookGuard guard(setSaiHookQueryFail);
+            MirrorSessionCapabilities capabilities;
+            ASSERT_TRUE(capabilities.isMirrorSessionLabelSupported());
+        }
+
+        {
+            MirrorSaiHookGuard guard(setSaiHookCreateSupported);
+            MirrorSessionCapabilities capabilities;
+            ASSERT_TRUE(capabilities.isMirrorSessionLabelSupported());
+        }
+
+        {
+            MirrorSaiHookGuard guard(setSaiHookCreateUnsupported);
+            MirrorSessionCapabilities capabilities;
+            ASSERT_FALSE(capabilities.isMirrorSessionLabelSupported());
+        }
+    }
+
+    TEST_F(MirrorOrchLabelTest, PublishesMirrorSessionLabelCapability)
+    {
+        swss::Table capabilityTable(m_state_db.get(), STATE_SWITCH_CAPABILITY_TABLE_NAME);
+        string value;
+
+        gMirrorOrch->m_capabilities.label.capability =
+            MirrorSessionCapabilities::AttributeCapability::Supported;
+        gMirrorOrch->m_capabilities.writeCapabilitiesToDb();
+        ASSERT_TRUE(capabilityTable.hget(
+            "switch", "MIRROR_SESSION_LABEL_CAPABLE", value));
+        ASSERT_EQ(value, "true");
+
+        gMirrorOrch->m_capabilities.label.capability =
+            MirrorSessionCapabilities::AttributeCapability::Unsupported;
+        gMirrorOrch->m_capabilities.writeCapabilitiesToDb();
+        ASSERT_TRUE(capabilityTable.hget(
+            "switch", "MIRROR_SESSION_LABEL_CAPABLE", value));
+        ASSERT_EQ(value, "false");
+    }
+
+    TEST_F(MirrorOrchLabelTest, SetSessionStatePublishesLabelOnlyWhenSet)
+    {
+        // Label is create-only. STATE_DB gets the field only when CONFIG
+        // defined one; unlabeled/legacy sessions omit it. Session delete
+        // removes the whole STATE_DB key via removeSessionState.
+        const string key = "state_label_session";
+        swss::Table stateTable(m_state_db.get(), STATE_MIRROR_SESSION_TABLE_NAME);
+        MirrorEntry session("");
+        session.type = MIRROR_SESSION_ERSPAN;
+
+        gMirrorOrch->setSessionState(key, session, "label");
+        string stored;
+        ASSERT_FALSE(stateTable.hget(key, "label", stored));
+
+        session.label = "state_label";
+        gMirrorOrch->setSessionState(key, session, "label");
+        ASSERT_TRUE(stateTable.hget(key, "label", stored));
+        ASSERT_EQ(stored, session.label);
+        stateTable.del(key);
+    }
+
+    TEST_F(MirrorOrchLabelTest, InvalidEntryDoesNotReferencePolicer)
+    {
+        const string policerName = "mirror_test_policer";
+        gPolicerOrch->m_syncdPolicers[policerName] = 0x2000;
+        gPolicerOrch->m_policerRefCounts[policerName] = 0;
+
+        vector<FieldValueTuple> data;
+        data.emplace_back("type", "ERSPAN");
+        data.emplace_back("src_ip", "10.0.0.1");
+        data.emplace_back("dst_ip", "10.0.0.2");
+        data.emplace_back("policer", policerName);
+        data.emplace_back("label", "");
+
+        ASSERT_EQ(gMirrorOrch->createEntry("invalid_policer_session", data),
+                  task_process_status::task_invalid_entry);
+        ASSERT_FALSE(gMirrorOrch->sessionExists("invalid_policer_session"));
+        ASSERT_EQ(gPolicerOrch->m_policerRefCounts.at(policerName), 0);
+
+        gPolicerOrch->m_policerRefCounts.erase(policerName);
+        gPolicerOrch->m_syncdPolicers.erase(policerName);
+    }
+
+    TEST_F(MirrorOrchLabelTest, CachedEntryReferencesPolicerUntilDelete)
+    {
+        const string policerName = "committed_mirror_policer";
+        gPolicerOrch->m_syncdPolicers[policerName] = 0x2001;
+        gPolicerOrch->m_policerRefCounts[policerName] = 0;
+
+        vector<FieldValueTuple> data;
+        data.emplace_back("type", "ERSPAN");
+        data.emplace_back("src_ip", "10.0.0.1");
+        data.emplace_back("dst_ip", "10.0.0.2");
+        data.emplace_back("policer", policerName);
+        data.emplace_back("label", "committed_label");
+
+        ASSERT_EQ(gMirrorOrch->createEntry("committed_policer_session", data),
+                  task_process_status::task_success);
+        ASSERT_TRUE(gMirrorOrch->sessionExists("committed_policer_session"));
+        ASSERT_EQ(gPolicerOrch->m_policerRefCounts.at(policerName), 1);
+
+        ASSERT_EQ(gMirrorOrch->deleteEntry("committed_policer_session"),
+                  task_process_status::task_success);
+        ASSERT_EQ(gPolicerOrch->m_policerRefCounts.at(policerName), 0);
+
+        gPolicerOrch->m_policerRefCounts.erase(policerName);
+        gPolicerOrch->m_syncdPolicers.erase(policerName);
+    }
+
+    TEST_F(MirrorOrchLabelTest, ActivateSessionPassesLabelOnlyOnCreate)
+    {
+        vector<sai_attribute_t> capturedAttributes;
+        auto createSpy =
+            SpyOn<SAI_API_MIRROR, SAI_OBJECT_TYPE_MIRROR_SESSION>(
+                &sai_mirror_api->create_mirror_session);
+        createSpy->callFake(
+            [&capturedAttributes](sai_object_id_t *oid, sai_object_id_t, uint32_t attrCount,
+                const sai_attribute_t *attrList) -> sai_status_t {
+                *oid = 0x1234;
+                capturedAttributes.assign(attrList, attrList + attrCount);
+                return SAI_STATUS_SUCCESS;
+            });
+
+        MirrorEntry session("");
+        session.type = MIRROR_SESSION_ERSPAN;
+        session.srcIp = IpAddress("10.0.0.1");
+        session.dstIp = IpAddress("10.0.0.2");
+        session.neighborInfo.portId = 0x42;
+        session.neighborInfo.port.m_type = Port::PHY;
+        session.neighborInfo.mac = MacAddress("00:11:22:33:44:55");
+        session.label = "warm_reboot_label";
+
+        ASSERT_TRUE(gMirrorOrch->activateSession("sai_label_session", session));
+
+        auto labelAttribute = std::find_if(
+            capturedAttributes.begin(),
+            capturedAttributes.end(),
+            [](const sai_attribute_t& attribute) {
+                return attribute.id == SAI_MIRROR_SESSION_ATTR_LABEL;
+            });
+        ASSERT_NE(labelAttribute, capturedAttributes.end());
+        ASSERT_EQ(string(labelAttribute->value.chardata), session.label);
+
+        swss::Table(m_state_db.get(), STATE_MIRROR_SESSION_TABLE_NAME)
+            .del("sai_label_session");
+    }
+
+    TEST_F(MirrorOrchLabelTest, ActivateSessionOmitsAbsentLabel)
+    {
+        vector<sai_attribute_t> capturedAttributes;
+        auto createSpy =
+            SpyOn<SAI_API_MIRROR, SAI_OBJECT_TYPE_MIRROR_SESSION>(
+                &sai_mirror_api->create_mirror_session);
+        createSpy->callFake(
+            [&capturedAttributes](sai_object_id_t *oid, sai_object_id_t, uint32_t attrCount,
+                const sai_attribute_t *attrList) -> sai_status_t {
+                *oid = 0x1235;
+                capturedAttributes.assign(attrList, attrList + attrCount);
+                return SAI_STATUS_SUCCESS;
+            });
+
+        MirrorEntry session("");
+        session.type = MIRROR_SESSION_ERSPAN;
+        session.srcIp = IpAddress("10.0.0.1");
+        session.dstIp = IpAddress("10.0.0.2");
+        session.neighborInfo.portId = 0x43;
+        session.neighborInfo.port.m_type = Port::PHY;
+        session.neighborInfo.mac = MacAddress("00:11:22:33:44:55");
+
+        ASSERT_TRUE(gMirrorOrch->activateSession("unlabeled_session", session));
+        ASSERT_EQ(
+            std::count_if(
+                capturedAttributes.begin(),
+                capturedAttributes.end(),
+                [](const sai_attribute_t& attribute) {
+                    return attribute.id == SAI_MIRROR_SESSION_ATTR_LABEL;
+                }),
+            0);
+
+        swss::Table(m_state_db.get(), STATE_MIRROR_SESSION_TABLE_NAME)
+            .del("unlabeled_session");
+    }
+
+    class MirrorOrchLabelPortTest : public MirrorOrchLabelTest
+    {
+        void ApplyInitialConfigs() override
+        {
+            Table portTable(m_app_db.get(), APP_PORT_TABLE_NAME);
+            auto ports = ut_helper::getInitialSaiPorts();
+            for (const auto& port : ports)
+            {
+                portTable.set(port.first, port.second);
+            }
+            portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+            portTable.set("PortInitDone", { {} });
+
+            gPortsOrch->addExistingData(&portTable);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+        }
+    };
+
+    TEST_F(MirrorOrchLabelPortTest, CreateSpanSessionPassesLabelOnCreate)
+    {
+        vector<sai_attribute_t> capturedAttributes;
+        auto createSpy =
+            SpyOn<SAI_API_MIRROR, SAI_OBJECT_TYPE_MIRROR_SESSION>(
+                &sai_mirror_api->create_mirror_session);
+        createSpy->callFake(
+            [&capturedAttributes](sai_object_id_t *oid, sai_object_id_t, uint32_t attrCount,
+                const sai_attribute_t *attrList) -> sai_status_t {
+                *oid = 0x1236;
+                capturedAttributes.assign(attrList, attrList + attrCount);
+                return SAI_STATUS_SUCCESS;
+            });
+
+        vector<FieldValueTuple> data;
+        data.emplace_back("type", "SPAN");
+        data.emplace_back("dst_port", "Ethernet0");
+        data.emplace_back("label", "local_span_label");
+
+        ASSERT_EQ(gMirrorOrch->createEntry("labeled_span_session", data),
+                  task_process_status::task_success);
+
+        auto labelAttribute = std::find_if(
+            capturedAttributes.begin(),
+            capturedAttributes.end(),
+            [](const sai_attribute_t& attribute) {
+                return attribute.id == SAI_MIRROR_SESSION_ATTR_LABEL;
+            });
+        ASSERT_NE(labelAttribute, capturedAttributes.end());
+        ASSERT_EQ(string(labelAttribute->value.chardata), "local_span_label");
+
+        eraseCreatedSession("labeled_span_session");
+    }
+
+    class MirrorAclRangeTest : public MirrorOrchTest
+    {
+        void ApplyInitialConfigs() override
+        {
+            Table port_table = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+            auto ports = ut_helper::getInitialSaiPorts();
+            for (const auto &it : ports)
+            {
+                port_table.set(it.first, it.second);
+            }
+            port_table.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+            port_table.set("PortInitDone", { {} });
+
+            gPortsOrch->addExistingData(&port_table);
+            static_cast<Orch *>(gPortsOrch)->doTask();
+        }
+    };
+
+    // A mirror ACL rule with an L4 port range must not keep ACL range references
+    // across mirror session down/up events once the rule is deleted.
+    TEST_F(MirrorAclRangeTest, MirrorRuleSessionFlapReleasesAclRange)
+    {
+        ASSERT_NE(gMirrorOrch, nullptr);
+        ASSERT_NE(gAclOrch, nullptr);
+        const string session = "range_flap_session";
+        const string table = "RANGE_FLAP_MIRROR";
+        const string rule = "r1";
+
+        // SPAN session to Ethernet4: MirrorOrch activates it when it is created
+        auto mirrorConsumer = dynamic_cast<Consumer *>(gMirrorOrch->getExecutor(CFG_MIRROR_SESSION_TABLE_NAME));
+        ASSERT_NE(mirrorConsumer, nullptr);
+        mirrorConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { session, SET_COMMAND,
+            { { "type", "SPAN" }, { "dst_port", "Ethernet4" } } } }));
+        static_cast<Orch *>(gMirrorOrch)->doTask(*mirrorConsumer);
+        bool state = false;
+        ASSERT_TRUE(gMirrorOrch->getSessionStatus(session, state));
+        ASSERT_TRUE(state);
+
+        auto tableConsumer = dynamic_cast<Consumer *>(gAclOrch->getExecutor(CFG_ACL_TABLE_TABLE_NAME));
+        auto ruleConsumer = dynamic_cast<Consumer *>(gAclOrch->getExecutor(CFG_ACL_RULE_TABLE_NAME));
+        ASSERT_NE(tableConsumer, nullptr);
+        ASSERT_NE(ruleConsumer, nullptr);
+        tableConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { table, SET_COMMAND,
+            { { ACL_TABLE_TYPE, TABLE_TYPE_MIRROR }, { ACL_TABLE_STAGE, STAGE_INGRESS },
+              { ACL_TABLE_PORTS, "Ethernet0" } } } }));
+        static_cast<Orch *>(gAclOrch)->doTask(*tableConsumer);
+        ASSERT_NE(gAclOrch->getTableById(table), SAI_NULL_OBJECT_ID);
+
+        ruleConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { table + "|" + rule, SET_COMMAND,
+            { { RULE_PRIORITY, "10" }, { MATCH_L4_SRC_PORT_RANGE, "100-200" }, { ACTION_MIRROR_ACTION, session } } } }));
+        static_cast<Orch *>(gAclOrch)->doTask(*ruleConsumer);
+        ASSERT_NE(gAclOrch->getAclRule(table, rule), nullptr);
+        ASSERT_NE(gAclOrch->getAclRule(table, rule)->getOid(), SAI_NULL_OBJECT_ID);
+
+        // Mirror session goes inactive, then active again, as MirrorOrch notifies its observers
+        MirrorSessionUpdate down = { session, false };
+        gAclOrch->update(SUBJECT_TYPE_MIRROR_SESSION_CHANGE, &down);
+        ASSERT_EQ(gAclOrch->getAclRule(table, rule)->getOid(), SAI_NULL_OBJECT_ID);
+        MirrorSessionUpdate up = { session, true };
+        gAclOrch->update(SUBJECT_TYPE_MIRROR_SESSION_CHANGE, &up);
+        sai_object_id_t ruleOid = gAclOrch->getAclRule(table, rule)->getOid();
+        ASSERT_NE(ruleOid, SAI_NULL_OBJECT_ID);
+
+        // The range object the re-created rule uses
+        sai_object_id_t rangeList[2] = { SAI_NULL_OBJECT_ID, SAI_NULL_OBJECT_ID };
+        sai_attribute_t attr;
+        attr.id = SAI_ACL_ENTRY_ATTR_FIELD_ACL_RANGE_TYPE;
+        attr.value.aclfield.data.objlist.count = 2;
+        attr.value.aclfield.data.objlist.list = rangeList;
+        ASSERT_EQ(sai_acl_api->get_acl_entry_attribute(ruleOid, 1, &attr), SAI_STATUS_SUCCESS);
+        ASSERT_EQ(attr.value.aclfield.data.objlist.count, 1u);
+        const sai_object_id_t rangeOid = rangeList[0];
+        ASSERT_NE(rangeOid, SAI_NULL_OBJECT_ID);
+
+        ruleConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { table + "|" + rule, DEL_COMMAND, {} } }));
+        static_cast<Orch *>(gAclOrch)->doTask(*ruleConsumer);
+        ASSERT_EQ(gAclOrch->getAclRule(table, rule), nullptr);
+
+        // The ACL range object is removed from SAI together with its only rule
+        sai_attribute_t rattr;
+        rattr.id = SAI_ACL_RANGE_ATTR_TYPE;
+        EXPECT_NE(sai_acl_api->get_acl_range_attribute(rangeOid, 1, &rattr), SAI_STATUS_SUCCESS);
+
+        // AclRange keeps a static table: drop any reference left behind so later tests start clean
+        for (int i = 0; i < 8 && AclRange::remove(SAI_ACL_RANGE_TYPE_L4_SRC_PORT_RANGE, 100, 200); i++)
+        {
+        }
+        tableConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { table, DEL_COMMAND, {} } }));
+        static_cast<Orch *>(gAclOrch)->doTask(*tableConsumer);
+        EXPECT_EQ(gAclOrch->getTableById(table), SAI_NULL_OBJECT_ID);
+        mirrorConsumer->addToSync(deque<KeyOpFieldsValuesTuple>({ { session, DEL_COMMAND, {} } }));
+        static_cast<Orch *>(gMirrorOrch)->doTask(*mirrorConsumer);
+        EXPECT_FALSE(gMirrorOrch->sessionExists(session));
     }
 
 }
