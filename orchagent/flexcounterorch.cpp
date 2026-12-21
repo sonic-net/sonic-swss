@@ -594,6 +594,11 @@ map<string, FlexCounterQueueStates> FlexCounterOrch::getQueueConfigurations()
         for (const auto& configPortName : configPortNames)
         {
             uint32_t maxQueueNumber = gPortsOrch->getNumberOfPortSupportedQueueCounters(configPortName);
+            if (maxQueueNumber == 0)
+            {
+                SWSS_LOG_WARN("Port [%s] in BUFFER_QUEUE [%s] has no queue counters, skipping", configPortName.c_str(), portQueueKey.c_str());
+                continue;
+            }
             uint32_t maxQueueIndex = maxQueueNumber - 1;
             uint32_t minQueueIndex = 0;
 
@@ -663,6 +668,11 @@ map<string, FlexCounterPgStates> FlexCounterOrch::getPgConfigurations()
         for (const auto& configPortName : configPortNames)
         {
             uint32_t maxPgNumber = gPortsOrch->getNumberOfPortSupportedPgCounters(configPortName);
+            if (maxPgNumber == 0)
+            {
+                SWSS_LOG_WARN("Port [%s] in BUFFER_PG [%s] has no PG counters, skipping", configPortName.c_str(), portPgKey.c_str());
+                continue;
+            }
             uint32_t maxPgIndex = maxPgNumber - 1;
             uint32_t minPgIndex = 0;
 

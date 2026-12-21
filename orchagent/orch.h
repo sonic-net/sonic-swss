@@ -44,13 +44,19 @@ const char state_db_key_delimiter  = '|';
 #define MLNX_PLATFORM_SUBSTRING "mellanox"
 #define BRCM_PLATFORM_SUBSTRING "broadcom"
 #define BRCM_DNX_PLATFORM_SUBSTRING "broadcom-dnx"
-#define BFN_PLATFORM_SUBSTRING  "barefoot"
 #define VS_PLATFORM_SUBSTRING   "vs"
 #define NPS_PLATFORM_SUBSTRING  "nephos"
 #define CISCO_8000_PLATFORM_SUBSTRING "cisco-8000"
+#define CISCO_PLATFORM_SUBSTRING "cisco"
 #define XS_PLATFORM_SUBSTRING   "xsight"
 #define CLX_PLATFORM_SUBSTRING  "clounix"
 #define VPP_PLATFORM_SUBSTRING "vpp"
+
+inline bool isCiscoPlatform(const std::string &platform)
+{
+    return platform == CISCO_8000_PLATFORM_SUBSTRING ||
+           platform == CISCO_PLATFORM_SUBSTRING;
+}
 
 #define CONFIGDB_KEY_SEPARATOR "|"
 #define DEFAULT_KEY_SEPARATOR  ":"

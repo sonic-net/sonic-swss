@@ -1,4 +1,5 @@
 #define private public // make Directory::m_values available to clean it.
+#include "logger.h"
 #include "directory.h"
 #undef private
 
@@ -761,6 +762,7 @@ namespace portsorch_test
         shared_ptr<swss::DBConnector> m_chassis_app_db;
         shared_ptr<swss::DBConnector> m_asic_db;
         FlexCounterOrch *m_flexCounterOrch = nullptr;
+        vector<table_name_with_pri_t> m_ports_tables;
 
         PortsOrchTest()
         {
@@ -777,6 +779,12 @@ namespace portsorch_test
                 "CHASSIS_APP_DB", 0);
             m_asic_db = make_shared<swss::DBConnector>(
                 "ASIC_DB", 0);
+        }
+
+        // Recreate gPortsOrch, e.g. to check its construction under warm start.
+        void createPortsOrch()
+        {
+            gPortsOrch = new PortsOrch(m_app_db.get(), m_state_db.get(), m_ports_tables, m_chassis_app_db.get());
         }
 
         virtual void SetUp() override
@@ -798,7 +806,7 @@ namespace portsorch_test
 
             const int portsorch_base_pri = 40;
 
-            vector<table_name_with_pri_t> ports_tables = {
+            m_ports_tables = {
                 { APP_PORT_TABLE_NAME, portsorch_base_pri + 5 },
                 { APP_SEND_TO_INGRESS_PORT_TABLE_NAME, portsorch_base_pri + 5 },
                 { APP_VLAN_TABLE_NAME, portsorch_base_pri + 2 },
@@ -809,7 +817,7 @@ namespace portsorch_test
 
             ASSERT_EQ(gPortsOrch, nullptr);
 
-            gPortsOrch = new PortsOrch(m_app_db.get(), m_state_db.get(), ports_tables, m_chassis_app_db.get());
+            createPortsOrch();
 
             TableConnector appDbDfTable(m_app_db.get(), "EVPN_DF_TABLE");
             TableConnector confDbEvpnEsTable(m_config_db.get(), "EVPN_ETHERNET_SEGMENT");
@@ -3158,6 +3166,101 @@ namespace portsorch_test
         _unhook_sai_bridge_api();
     }
 
+    /*
+     * An earlier removeVlanMember() attempt removed the SAI member and its id
+     * from m_portVlanMember, then failed before updating vlan.m_members. The
+     * retry must finish the removal rather than hand SAI a stale member id.
+     */
+    TEST_F(PortsOrchTest, removeVlanMemberCompletesWhenMemberIdIsGone)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+        Table vlanMemberTable = Table(m_app_db.get(), APP_VLAN_MEMBER_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        vlanTable.set("Vlan71", { {"admin_status", "up"}, {"mtu", "9100"} });
+        vlanMemberTable.set(
+            string("Vlan71") + vlanMemberTable.getTableNameSeparator() + "Ethernet4",
+            { {"tagging_mode", "untagged"} }
+        );
+        gPortsOrch->addExistingData(&vlanTable);
+        gPortsOrch->addExistingData(&vlanMemberTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port port, vlan;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", port));
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan71", vlan));
+        ASSERT_TRUE(gPortsOrch->isVlanMember(vlan, port));
+        ASSERT_EQ(gPortsOrch->getBridgePortReferenceCount(port), 1u);
+
+        sai_object_id_t vlan_member_id;
+        ASSERT_TRUE(gPortsOrch->getVlanMember("Ethernet4", vlan, vlan_member_id));
+        ASSERT_EQ(sai_vlan_api->remove_vlan_member(vlan_member_id), SAI_STATUS_SUCCESS);
+        gPortsOrch->m_portVlanMember.erase("Ethernet4");
+
+        ASSERT_TRUE(gPortsOrch->removeVlanMember(vlan, port));
+
+        Port vlanAfter;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan71", vlanAfter));
+        ASSERT_EQ(vlanAfter.m_members.find("Ethernet4"), vlanAfter.m_members.end());
+        ASSERT_EQ(gPortsOrch->getBridgePortReferenceCount(port), 0u);
+        ASSERT_EQ(gPortsOrch->m_portVlanMember.count("Ethernet4"), 0u);
+
+        Port portAfter;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", portAfter));
+        ASSERT_EQ(portAfter.m_port_vlan_id, DEFAULT_PORT_VLAN_ID);
+    }
+
+    /* A router port is never made a VLAN member, also when its bridge port already exists. */
+    TEST_F(PortsOrchTest, routerPortIsNotAddedToVlan)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        gPortsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        vlanTable.set("Vlan73", { {"admin_status", "up"}, {"mtu", "9100"} });
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port port, vlan;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet12", port));
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan73", vlan));
+        ASSERT_TRUE(gPortsOrch->addBridgePort(port));
+        ASSERT_NE(port.m_bridge_port_id, SAI_NULL_OBJECT_ID);
+
+        port.m_rif_id = 1;
+        string mode = "untagged";
+        ASSERT_FALSE(gPortsOrch->addBridgePort(port));
+        ASSERT_FALSE(gPortsOrch->addVlanMember(vlan, port, mode));
+        ASSERT_FALSE(gPortsOrch->isVlanMember(vlan, port));
+        ASSERT_EQ(gPortsOrch->m_portVlanMember.count("Ethernet12"), 0u);
+
+        /* removeBridgePort() needs gStpOrch, which this fixture does not create */
+        ASSERT_EQ(sai_bridge_api->remove_bridge_port(port.m_bridge_port_id), SAI_STATUS_SUCCESS);
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet12", port));
+        port.m_bridge_port_id = SAI_NULL_OBJECT_ID;
+        gPortsOrch->setPort("Ethernet12", port);
+    }
+
     TEST_F(PortsOrchTest, SupportedLinkEventDampingAlgorithmSuccess)
     {
         _hook_sai_port_api();
@@ -4261,6 +4364,221 @@ namespace portsorch_test
             ASSERT_EQ(status, SAI_STATUS_SUCCESS);
             ASSERT_TRUE(attr.value.booldata);
         }
+    }
+
+    // Copy of the global SAI tables to spy on, restored on destruction.
+    struct SaiApiTableSwap
+    {
+        sai_vlan_api_t *origVlanApi;
+        sai_bridge_api_t *origBridgeApi;
+
+        SaiApiTableSwap() :
+            origVlanApi(sai_vlan_api),
+            origBridgeApi(sai_bridge_api)
+        {
+            sai_vlan_api = new sai_vlan_api_t(*origVlanApi);
+            sai_bridge_api = new sai_bridge_api_t(*origBridgeApi);
+        }
+
+        ~SaiApiTableSwap()
+        {
+            delete sai_vlan_api;
+            delete sai_bridge_api;
+
+            sai_vlan_api = origVlanApi;
+            sai_bridge_api = origBridgeApi;
+        }
+
+        SaiApiTableSwap(const SaiApiTableSwap&) = delete;
+        SaiApiTableSwap& operator=(const SaiApiTableSwap&) = delete;
+    };
+
+    // Sets WarmStart::m_enabled for the scope, restores it on exit.
+    struct WarmStartFlagGuard
+    {
+        bool m_previous = WarmStart::getInstance().m_enabled;
+
+        explicit WarmStartFlagGuard(bool enabled)
+        {
+            WarmStart::getInstance().m_enabled = enabled;
+        }
+
+        ~WarmStartFlagGuard()
+        {
+            WarmStart::getInstance().m_enabled = m_previous;
+        }
+    };
+
+    // Leftovers the tests make SAI report to the PortsOrch constructor.
+    static const uint32_t defaultVlanCleanupEntryCount = 2;
+
+    // Records the default VLAN and 1Q bridge cleanup done by the PortsOrch constructor.
+    struct DefaultVlanCleanupRecorder
+    {
+        // Declared first, so the spies below are destroyed before the tables.
+        SaiApiTableSwap apiSwap;
+
+        uint32_t vlanMemberListQueries = 0;
+        uint32_t vlanMembersReported = 0;
+        uint32_t vlanMembersRemoved = 0;
+        uint32_t bridgePortListQueries = 0;
+        uint32_t bridgePortsReported = 0;
+        uint32_t bridgePortsRemoved = 0;
+
+        // OIDs reported to the constructor, never passed to the mock switch.
+        vector<sai_object_id_t> vlanMemberOids = { 0x2100000000000001ULL, 0x2100000000000002ULL };
+        vector<sai_object_id_t> bridgePortOids = { 0x2600000000000001ULL, 0x2600000000000002ULL };
+
+        // SpyOn() returns differently typed spies.
+        vector<shared_ptr<void>> spies;
+
+        DefaultVlanCleanupRecorder()
+        {
+            auto vlanGetSpy = SpyOn<SAI_API_VLAN, SAI_OBJECT_TYPE_VLAN>(&sai_vlan_api->get_vlan_attribute);
+            vlanGetSpy->callFake(
+                [this](sai_object_id_t vlanOid, uint32_t attrCount, sai_attribute_t *attrList) -> sai_status_t
+                {
+                    for (uint32_t i = 0; i < attrCount; i++)
+                    {
+                        if (attrList[i].id != SAI_VLAN_ATTR_MEMBER_LIST)
+                        {
+                            return SAI_STATUS_NOT_SUPPORTED;
+                        }
+
+                        uint32_t capacity = attrList[i].value.objlist.count;
+                        uint32_t reported = capacity < vlanMemberOids.size() ? capacity : static_cast<uint32_t>(vlanMemberOids.size());
+
+                        for (uint32_t j = 0; j < reported; j++)
+                        {
+                            attrList[i].value.objlist.list[j] = vlanMemberOids[j];
+                        }
+
+                        attrList[i].value.objlist.count = reported;
+
+                        vlanMemberListQueries++;
+                        vlanMembersReported += reported;
+                    }
+
+                    return SAI_STATUS_SUCCESS;
+                });
+            spies.push_back(vlanGetSpy);
+
+            auto vlanRemoveSpy = SpyOn<SAI_API_VLAN, SAI_OBJECT_TYPE_VLAN_MEMBER>(&sai_vlan_api->remove_vlan_member);
+            vlanRemoveSpy->callFake(
+                [this](sai_object_id_t vlanMemberOid) -> sai_status_t
+                {
+                    vlanMembersRemoved++;
+                    return SAI_STATUS_SUCCESS;
+                });
+            spies.push_back(vlanRemoveSpy);
+
+            auto bridgeGetSpy = SpyOn<SAI_API_BRIDGE, SAI_OBJECT_TYPE_BRIDGE>(&sai_bridge_api->get_bridge_attribute);
+            bridgeGetSpy->callFake(
+                [this](sai_object_id_t bridgeOid, uint32_t attrCount, sai_attribute_t *attrList) -> sai_status_t
+                {
+                    for (uint32_t i = 0; i < attrCount; i++)
+                    {
+                        if (attrList[i].id != SAI_BRIDGE_ATTR_PORT_LIST)
+                        {
+                            return SAI_STATUS_NOT_SUPPORTED;
+                        }
+
+                        uint32_t capacity = attrList[i].value.objlist.count;
+                        uint32_t reported = capacity < bridgePortOids.size() ? capacity : static_cast<uint32_t>(bridgePortOids.size());
+
+                        for (uint32_t j = 0; j < reported; j++)
+                        {
+                            attrList[i].value.objlist.list[j] = bridgePortOids[j];
+                        }
+
+                        attrList[i].value.objlist.count = reported;
+
+                        bridgePortListQueries++;
+                        bridgePortsReported += reported;
+                    }
+
+                    return SAI_STATUS_SUCCESS;
+                });
+            spies.push_back(bridgeGetSpy);
+
+            auto bridgePortGetSpy = SpyOn<SAI_API_BRIDGE, SAI_OBJECT_TYPE_BRIDGE_PORT>(&sai_bridge_api->get_bridge_port_attribute);
+            bridgePortGetSpy->callFake(
+                [](sai_object_id_t bridgePortOid, uint32_t attrCount, sai_attribute_t *attrList) -> sai_status_t
+                {
+                    for (uint32_t i = 0; i < attrCount; i++)
+                    {
+                        if (attrList[i].id != SAI_BRIDGE_PORT_ATTR_TYPE)
+                        {
+                            return SAI_STATUS_NOT_SUPPORTED;
+                        }
+
+                        // PortsOrch only removes port based bridge ports.
+                        attrList[i].value.s32 = SAI_BRIDGE_PORT_TYPE_PORT;
+                    }
+
+                    return SAI_STATUS_SUCCESS;
+                });
+            spies.push_back(bridgePortGetSpy);
+
+            auto bridgeRemoveSpy = SpyOn<SAI_API_BRIDGE, SAI_OBJECT_TYPE_BRIDGE_PORT>(&sai_bridge_api->remove_bridge_port);
+            bridgeRemoveSpy->callFake(
+                [this](sai_object_id_t bridgePortOid) -> sai_status_t
+                {
+                    bridgePortsRemoved++;
+                    return SAI_STATUS_SUCCESS;
+                });
+            spies.push_back(bridgeRemoveSpy);
+        }
+    };
+
+    // Warm restart keeps the default VLAN members and bridge ports: removing
+    // them again fails in SAI and aborts PortsOrch construction.
+    TEST_F(PortsOrchTest, PortsOrchCtorSkipsDefaultVlanCleanupOnWarmBoot)
+    {
+        delete gPortsOrch;
+        gPortsOrch = nullptr;
+
+        DefaultVlanCleanupRecorder recorder;
+
+        {
+            WarmStartFlagGuard warmStart(true);
+
+            ASSERT_NO_THROW(createPortsOrch());
+        }
+
+        // The cleanup is skipped, SAI is not even queried.
+        ASSERT_EQ(recorder.vlanMemberListQueries, 0);
+        ASSERT_EQ(recorder.vlanMembersRemoved, 0);
+        ASSERT_EQ(recorder.bridgePortListQueries, 0);
+        ASSERT_EQ(recorder.bridgePortsRemoved, 0);
+
+        ASSERT_TRUE(gPortsOrch->m_isWarmRestoreStage);
+    }
+
+    // Cold boot still removes the ports from the default VLAN and 1Q bridge.
+    TEST_F(PortsOrchTest, PortsOrchCtorPerformsDefaultVlanCleanupOnColdBoot)
+    {
+        delete gPortsOrch;
+        gPortsOrch = nullptr;
+
+        DefaultVlanCleanupRecorder recorder;
+
+        {
+            WarmStartFlagGuard warmStart(false);
+
+            ASSERT_NO_THROW(createPortsOrch());
+        }
+
+        // Every reported leftover is removed.
+        ASSERT_EQ(recorder.vlanMemberListQueries, 1);
+        ASSERT_EQ(recorder.vlanMembersReported, defaultVlanCleanupEntryCount);
+        ASSERT_EQ(recorder.vlanMembersRemoved, recorder.vlanMembersReported);
+
+        ASSERT_EQ(recorder.bridgePortListQueries, 1);
+        ASSERT_EQ(recorder.bridgePortsReported, defaultVlanCleanupEntryCount);
+        ASSERT_EQ(recorder.bridgePortsRemoved, recorder.bridgePortsReported);
+
+        ASSERT_FALSE(gPortsOrch->m_isWarmRestoreStage);
     }
 
     TEST_F(PortsOrchTest, PortsWithNoPGsQueuesSchedulerGroups)
@@ -6019,6 +6337,239 @@ namespace portsorch_test
 
         ASSERT_FALSE(gPortsOrch->getPort("Vlan200", vlan));
     }
+
+    struct GearboxKeyTest : public PortsOrchTest
+    {
+        void loadGearboxMaps(Table &table)
+        {
+            GearboxUtils gearbox;
+            gPortsOrch->m_gearboxInterfaceMap = gearbox.loadInterfaceMap(&table);
+            gPortsOrch->m_gearboxPortMap = gearbox.loadPortMap(&table);
+        }
+    };
+
+    TEST_F(GearboxKeyTest, LoadedBreakoutPortsResolveThroughInterfaceName)
+    {
+        Table table(m_app_db.get(), "_GEARBOX_KEY_TEST_TABLE");
+        table.set("interface:Eth1/1", {
+            {"name", "Ethernet0"}, {"alias", "Eth1/1"}, {"index", "0"},
+            {"phy_id", "1"}, {"system_lanes", "38,39"}, {"line_lanes", "30,31"}});
+        table.set("interface:Eth1/2", {
+            {"name", "Ethernet4"}, {"alias", "Eth1/2"}, {"index", "0"},
+            {"phy_id", "1"}, {"system_lanes", "40,41"}, {"line_lanes", "32,33"}});
+        // Match PhyParser output: PHY ports have an alias but no name field.
+        table.set("phy:1:ports:Eth1/1", {
+            {"alias", "Eth1/1"}, {"index", "0"},
+            {"system_speed", "25000"}, {"system_fec", "fc"},
+            {"line_speed", "25000"}, {"line_fec", "fc"}});
+        table.set("phy:1:ports:Eth1/2", {
+            {"alias", "Eth1/2"}, {"index", "0"},
+            {"system_speed", "50000"}, {"system_fec", "rs"},
+            {"line_speed", "50000"}, {"line_fec", "rs"}});
+        loadGearboxMaps(table);
+
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap.size(), 2u);
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.size(), 2u);
+        const vector<string> names = {"Ethernet0", "Ethernet4"};
+        const vector<string> aliases = {"Eth1/1", "Eth1/2"};
+        const vector<int> speeds = {25000, 50000};
+        const vector<string> fecs = {"fc", "rs"};
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            Port port = {};
+            port.m_alias = names[i];
+            port.m_index = 0;
+            ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), aliases[i]);
+            ASSERT_EQ(gPortsOrch->gearboxPortKey(port), aliases[i]);
+            const auto &phy_port = gPortsOrch->m_gearboxPortMap.at(
+                gPortsOrch->gearboxPortKey(port));
+            ASSERT_TRUE(phy_port.name.empty());
+            ASSERT_EQ(phy_port.system_speed, speeds[i]);
+            ASSERT_EQ(phy_port.line_speed, speeds[i]);
+            ASSERT_EQ(phy_port.system_fec, fecs[i]);
+            ASSERT_EQ(phy_port.line_fec, fecs[i]);
+        }
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.count("0"), 0u);
+    }
+
+    TEST_F(GearboxKeyTest, LoadedLegacyPortsRetainNumericFallback)
+    {
+        Table table(m_app_db.get(), "_GEARBOX_KEY_TEST_TABLE");
+        // CONFIG_DB forwarding may supply no alias, or an empty alias.
+        table.set("interface:0", {
+            {"name", "Ethernet0"}, {"index", "0"}, {"phy_id", "1"}});
+        table.set("interface:1", {
+            {"name", "Ethernet4"}, {"alias", ""}, {"index", "1"}, {"phy_id", "1"}});
+        table.set("phy:1:ports:0", {
+            {"index", "0"}, {"system_speed", "25000"}, {"system_fec", "fc"}});
+        table.set("phy:1:ports:1", {
+            {"alias", ""}, {"index", "1"}, {"system_speed", "50000"}, {"system_fec", "rs"}});
+        loadGearboxMaps(table);
+
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap.size(), 2u);
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.size(), 2u);
+        const vector<string> names = {"Ethernet0", "Ethernet4"};
+        const vector<int> speeds = {25000, 50000};
+        for (size_t i = 0; i < names.size(); ++i)
+        {
+            Port port = {};
+            port.m_alias = names[i];
+            port.m_index = static_cast<decltype(port.m_index)>(i);
+            const string key = to_string(i);
+            ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), key);
+            ASSERT_EQ(gPortsOrch->gearboxPortKey(port), key);
+            ASSERT_EQ(gPortsOrch->m_gearboxPortMap.at(key).system_speed, speeds[i]);
+        }
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap.count(""), 0u);
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.count(""), 0u);
+    }
+
+    TEST_F(GearboxKeyTest, LoadedLegacyPhyPortFallsBackAfterInterfaceAlias)
+    {
+        Table table(m_app_db.get(), "_GEARBOX_KEY_TEST_TABLE");
+        table.set("interface:Eth1/1", {
+            {"name", "Ethernet0"}, {"alias", "Eth1/1"}, {"index", "0"}, {"phy_id", "1"}});
+        table.set("phy:1:ports:0", {
+            {"index", "0"}, {"system_speed", "25000"}, {"system_fec", "rs"}});
+        loadGearboxMaps(table);
+
+        Port port = {};
+        port.m_alias = "Ethernet0";
+        port.m_index = 0;
+        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), "Eth1/1");
+        ASSERT_EQ(gPortsOrch->gearboxPortKey(port), "0");
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.at("0").system_speed, 25000);
+    }
+
+    TEST_F(GearboxKeyTest, InterfaceKeyUsesAliasWhenPresent)
+    {
+        gearbox_interface_t intf = {};
+        intf.alias = "Eth1/1";
+        intf.index = 0;
+        intf.phy_id = 1;
+        gPortsOrch->m_gearboxInterfaceMap["Eth1/1"] = intf;
+
+        Port port = {};
+        port.m_alias = "Eth1/1";
+        port.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), "Eth1/1");
+
+        gPortsOrch->m_gearboxInterfaceMap.clear();
+    }
+
+    TEST_F(GearboxKeyTest, InterfaceKeyFallsBackToIndex)
+    {
+        gearbox_interface_t intf = {};
+        intf.alias = "0";
+        intf.index = 0;
+        intf.phy_id = 1;
+        gPortsOrch->m_gearboxInterfaceMap["0"] = intf;
+
+        Port port = {};
+        port.m_alias = "Ethernet0";
+        port.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port), "0");
+
+        gPortsOrch->m_gearboxInterfaceMap.clear();
+    }
+
+    TEST_F(GearboxKeyTest, PortKeyUsesAliasWhenPresent)
+    {
+        gearbox_port_t gport = {};
+        gport.alias = "Eth1/1";
+        gport.index = 0;
+        gPortsOrch->m_gearboxPortMap["Eth1/1"] = gport;
+
+        Port port = {};
+        port.m_alias = "Eth1/1";
+        port.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxPortKey(port), "Eth1/1");
+
+        gPortsOrch->m_gearboxPortMap.clear();
+    }
+
+    TEST_F(GearboxKeyTest, PortKeyFallsBackToIndex)
+    {
+        gearbox_port_t gport = {};
+        gport.alias = "0";
+        gport.index = 0;
+        gPortsOrch->m_gearboxPortMap["0"] = gport;
+
+        Port port = {};
+        port.m_alias = "Ethernet0";
+        port.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxPortKey(port), "0");
+
+        gPortsOrch->m_gearboxPortMap.clear();
+    }
+
+    TEST_F(GearboxKeyTest, BreakoutTwoInterfacesSameIndexDistinctAlias)
+    {
+        gearbox_interface_t intf1 = {};
+        intf1.alias = "Eth1/1";
+        intf1.index = 0;
+        intf1.phy_id = 1;
+
+        gearbox_interface_t intf2 = {};
+        intf2.alias = "Eth1/2";
+        intf2.index = 0;
+        intf2.phy_id = 1;
+
+        gPortsOrch->m_gearboxInterfaceMap["Eth1/1"] = intf1;
+        gPortsOrch->m_gearboxInterfaceMap["Eth1/2"] = intf2;
+
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap.size(), 2u);
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap["Eth1/1"].index, 0);
+        ASSERT_EQ(gPortsOrch->m_gearboxInterfaceMap["Eth1/2"].index, 0);
+
+        Port port1 = {};
+        port1.m_alias = "Eth1/1";
+        port1.m_index = 0;
+
+        Port port2 = {};
+        port2.m_alias = "Eth1/2";
+        port2.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port1), "Eth1/1");
+        ASSERT_EQ(gPortsOrch->gearboxInterfaceKey(port2), "Eth1/2");
+
+        gPortsOrch->m_gearboxInterfaceMap.clear();
+    }
+
+    TEST_F(GearboxKeyTest, BreakoutTwoPortsSameIndexDistinctAlias)
+    {
+        gearbox_port_t gport1 = {};
+        gport1.alias = "Eth1/1";
+        gport1.index = 0;
+
+        gearbox_port_t gport2 = {};
+        gport2.alias = "Eth1/2";
+        gport2.index = 0;
+
+        gPortsOrch->m_gearboxPortMap["Eth1/1"] = gport1;
+        gPortsOrch->m_gearboxPortMap["Eth1/2"] = gport2;
+
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap.size(), 2u);
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap["Eth1/1"].index, 0);
+        ASSERT_EQ(gPortsOrch->m_gearboxPortMap["Eth1/2"].index, 0);
+
+        Port port1 = {};
+        port1.m_alias = "Eth1/1";
+        port1.m_index = 0;
+
+        Port port2 = {};
+        port2.m_alias = "Eth1/2";
+        port2.m_index = 0;
+
+        ASSERT_EQ(gPortsOrch->gearboxPortKey(port1), "Eth1/1");
+        ASSERT_EQ(gPortsOrch->gearboxPortKey(port2), "Eth1/2");
+
+        gPortsOrch->m_gearboxPortMap.clear();
+    }
 // ============================================================================
 // PFC Hardware Watchdog Tests
 // ============================================================================
@@ -6026,8 +6577,6 @@ namespace portsorch_test
 struct PfcWdHwOrchTest : public PortsOrchTest
 {
     static const vector<sai_port_stat_t>  s_portStatIds;
-    static const vector<sai_queue_stat_t> s_queueStatIds;
-    static const vector<sai_queue_attr_t> s_queueAttrIds;
 
     void SetUp() override
     {
@@ -6057,11 +6606,16 @@ struct PfcWdHwOrchTest : public PortsOrchTest
         _sai_port_dlr_intervals.clear();
         _sai_queue_dldr_enabled.clear();
 
+        beforeOrchCreated();
+
         vector<string> pfc_wd_tables = { CFG_PFC_WD_TABLE_NAME };
         gPfcWdHwOrch = new PfcWdHwOrch(
-            m_config_db.get(), pfc_wd_tables,
-            s_portStatIds, s_queueStatIds, s_queueAttrIds);
+            m_config_db.get(), pfc_wd_tables, s_portStatIds);
     }
+
+    // Runs after the databases are reset and before the orch is built, so a
+    // test can leave state from a previous orchagent run for the orch to find.
+    virtual void beforeOrchCreated() {}
 
     void TearDown() override
     {
@@ -6166,14 +6720,6 @@ const vector<sai_port_stat_t> PfcWdHwOrchTest::s_portStatIds = {
     SAI_PORT_STAT_PFC_6_ON2OFF_RX_PKTS,
     SAI_PORT_STAT_PFC_7_ON2OFF_RX_PKTS,
 };
-const vector<sai_queue_stat_t> PfcWdHwOrchTest::s_queueStatIds = {
-    SAI_QUEUE_STAT_PACKETS,
-    SAI_QUEUE_STAT_CURR_OCCUPANCY_BYTES,
-};
-const vector<sai_queue_attr_t> PfcWdHwOrchTest::s_queueAttrIds = {
-    SAI_QUEUE_ATTR_PAUSE_STATUS,
-};
-
 TEST_F(PfcWdHwOrchTest, GlobalConfigRejected)
 {
     // Capture the return status
@@ -6415,6 +6961,79 @@ TEST_F(PfcWdHwOrchTest, ActionMismatchRejected)
     ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet8"), 0u);
 }
 
+// A stop followed by a start with a new action. The start's SET sorts before
+// the stop's DEL, so it is processed while the old action is still held; it
+// must be kept for the next pass.
+TEST_F(PfcWdHwOrchTest, StartWithNewActionWaitsForStop)
+{
+    bringUpPorts();
+    enablePfcOnPort("Ethernet0");
+    enablePfcOnPort("Ethernet8");
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet8",
+        { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } }),
+        task_process_status::task_success);
+
+    auto consumer = dynamic_cast<Consumer *>(gPfcWdHwOrch->getExecutor(CFG_PFC_WD_TABLE_NAME));
+    consumer->addToSync(deque<KeyOpFieldsValuesTuple>{
+        { "Ethernet8", DEL_COMMAND, {} },
+        { "Ethernet0", SET_COMMAND,
+            { { "action", "forward" }, { "detection_time", "200" }, { "restoration_time", "200" } } } });
+    static_cast<Orch *>(gPfcWdHwOrch)->doTask();
+
+    ASSERT_TRUE(gPfcWdHwOrch->m_pfcwd_ports.empty());
+    ASSERT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), PfcWdAction::PFC_WD_ACTION_UNKNOWN);
+    ASSERT_EQ(consumer->m_toSync.size(), 1u);
+    ASSERT_EQ(kfvOp(consumer->m_toSync.begin()->second), SET_COMMAND);
+    ASSERT_EQ(consumer->m_toSync.begin()->first, "Ethernet0");
+}
+
+TEST_F(PfcWdHwOrchTest, StartWithNewActionRejectedWithoutStop)
+{
+    bringUpPorts();
+    enablePfcOnPort("Ethernet0");
+    enablePfcOnPort("Ethernet8");
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet8",
+        { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } }),
+        task_process_status::task_success);
+
+    auto consumer = dynamic_cast<Consumer *>(gPfcWdHwOrch->getExecutor(CFG_PFC_WD_TABLE_NAME));
+    consumer->addToSync(deque<KeyOpFieldsValuesTuple>{
+        { "Ethernet0", SET_COMMAND,
+            { { "action", "forward" }, { "detection_time", "200" }, { "restoration_time", "200" } } } });
+    static_cast<Orch *>(gPfcWdHwOrch)->doTask();
+
+    ASSERT_TRUE(consumer->m_toSync.empty());
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports, set<string>({ "Ethernet8" }));
+    ASSERT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), PfcWdAction::PFC_WD_ACTION_DROP);
+}
+
+// A port that keeps the old action makes the mismatch permanent, so the entry
+// must not be retried forever.
+TEST_F(PfcWdHwOrchTest, StartWithNewActionRejectedWhenAPortKeepsOldAction)
+{
+    bringUpPorts();
+    enablePfcOnPort("Ethernet0");
+    enablePfcOnPort("Ethernet4");
+    enablePfcOnPort("Ethernet8");
+    for (const auto &alias : { "Ethernet4", "Ethernet8" })
+    {
+        ASSERT_EQ(gPfcWdHwOrch->createEntry(alias,
+            { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } }),
+            task_process_status::task_success);
+    }
+
+    auto consumer = dynamic_cast<Consumer *>(gPfcWdHwOrch->getExecutor(CFG_PFC_WD_TABLE_NAME));
+    consumer->addToSync(deque<KeyOpFieldsValuesTuple>{
+        { "Ethernet4", DEL_COMMAND, {} },
+        { "Ethernet0", SET_COMMAND,
+            { { "action", "forward" }, { "detection_time", "200" }, { "restoration_time", "200" } } } });
+    static_cast<Orch *>(gPfcWdHwOrch)->doTask();
+
+    ASSERT_TRUE(consumer->m_toSync.empty());
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports, set<string>({ "Ethernet8" }));
+    ASSERT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), PfcWdAction::PFC_WD_ACTION_DROP);
+}
+
 TEST_F(PfcWdHwOrchTest, DeleteAfterLosslessSetShrinksClearsDroppedQueue)
 {
     bringUpPorts();
@@ -6575,6 +7194,72 @@ TEST_F(PfcWdHwOrchTest, StateDbGlobalRecoveryMechanism)
     ASSERT_EQ(fields[PFC_WD_RECOVERY_MECHANISM], PFC_WD_RECOVERY_HARDWARE);
 }
 
+// Builds a software watchdog orch with its own queue lists, so a test that
+// switches modes depends only on PfcWdSwOrch's constructor.
+static unique_ptr<PfcWdSwOrch<PfcWdAclHandler, PfcWdLossyHandler>> makePfcWdSwOrch(
+    DBConnector *configDb, const vector<sai_port_stat_t> &portStatIds)
+{
+    static const vector<sai_queue_stat_t> queueStatIds = {
+        SAI_QUEUE_STAT_PACKETS,
+        SAI_QUEUE_STAT_CURR_OCCUPANCY_BYTES,
+    };
+    static const vector<sai_queue_attr_t> queueAttrIds = {
+        SAI_QUEUE_ATTR_PAUSE_STATUS,
+    };
+    vector<string> pfc_wd_tables = { CFG_PFC_WD_TABLE_NAME };
+    return make_unique<PfcWdSwOrch<PfcWdAclHandler, PfcWdLossyHandler>>(
+        configDb, pfc_wd_tables, portStatIds, queueStatIds, queueAttrIds, 100);
+}
+
+// STATE_DB outlives orchagent, so each run must replace what the previous run
+// published: here hardware mode, then a restart into software mode (as when
+// PFC_DLR_INIT_ENABLE=0 is set).
+TEST_F(PfcWdHwOrchTest, StateDbRecoveryMechanismFollowsRestartIntoSoftware)
+{
+    vector<FieldValueTuple> fvs;
+    ASSERT_TRUE(gPfcWdHwOrch->getStateTable()->get(PFC_WD_STATE_KEY, fvs));
+    map<string, string> hwState(fvs.begin(), fvs.end());
+    ASSERT_EQ(hwState[PFC_WD_RECOVERY_MECHANISM], PFC_WD_RECOVERY_HARDWARE);
+    ASSERT_EQ(hwState.count(PFC_WD_HW_DETECTION_TIME_MIN), 1u);
+    ASSERT_EQ(hwState.count(PFC_WD_DLR_PACKET_ACTION), 1u);
+
+    delete gPfcWdHwOrch;
+    gPfcWdHwOrch = nullptr;
+    auto swOrch = makePfcWdSwOrch(m_config_db.get(), s_portStatIds);
+
+    fvs.clear();
+    ASSERT_TRUE(swOrch->getStateTable()->get(PFC_WD_STATE_KEY, fvs));
+    map<string, string> swState(fvs.begin(), fvs.end());
+    ASSERT_EQ(swState[PFC_WD_RECOVERY_MECHANISM], PFC_WD_RECOVERY_SOFTWARE);
+    // The hardware-only fields from the previous run are gone too.
+    ASSERT_EQ(swState.size(), 1u);
+}
+
+// The restart back: a software-mode run has published its state before the
+// fixture builds the hardware orch.
+struct PfcWdHwOrchAfterSoftwareRunTest : public PfcWdHwOrchTest
+{
+    void beforeOrchCreated() override
+    {
+        makePfcWdSwOrch(m_config_db.get(), s_portStatIds);
+
+        // The software run's state outlives it, as it outlives orchagent.
+        Table stateTable(m_state_db.get(), PFC_WD_STATE_TABLE);
+        string mechanism;
+        ASSERT_TRUE(stateTable.hget(PFC_WD_STATE_KEY, PFC_WD_RECOVERY_MECHANISM, mechanism));
+        ASSERT_EQ(mechanism, PFC_WD_RECOVERY_SOFTWARE);
+    }
+};
+
+TEST_F(PfcWdHwOrchAfterSoftwareRunTest, StateDbRecoveryMechanismFollowsRestartIntoHardware)
+{
+    vector<FieldValueTuple> fvs;
+    ASSERT_TRUE(gPfcWdHwOrch->getStateTable()->get(PFC_WD_STATE_KEY, fvs));
+    map<string, string> hwState(fvs.begin(), fvs.end());
+    ASSERT_EQ(hwState[PFC_WD_RECOVERY_MECHANISM], PFC_WD_RECOVERY_HARDWARE);
+    ASSERT_EQ(hwState.count(PFC_WD_HW_DETECTION_TIME_MIN), 1u);
+}
+
 TEST_F(PfcWdHwOrchTest, WarmRebootRecovery)
 {
     bringUpPorts();
@@ -6596,15 +7281,7 @@ TEST_F(PfcWdHwOrchTest, WarmRebootRecovery)
         SAI_PORT_STAT_PFC_0_RX_PKTS,
         SAI_PORT_STAT_PFC_1_RX_PKTS
     };
-    static const vector<sai_queue_stat_t> queueStatIds = {
-        SAI_QUEUE_STAT_PACKETS
-    };
-    static const vector<sai_queue_attr_t> queueAttrIds = {
-        SAI_QUEUE_ATTR_PAUSE_STATUS
-    };
-
-    gPfcWdHwOrch = new PfcWdHwOrch(m_config_db.get(), pfc_wd_tables,
-                                    portStatIds, queueStatIds, queueAttrIds);
+    gPfcWdHwOrch = new PfcWdHwOrch(m_config_db.get(), pfc_wd_tables, portStatIds);
 
     // Process warm reboot recovery
     static_cast<Orch *>(gPfcWdHwOrch)->doTask();
@@ -6616,6 +7293,37 @@ TEST_F(PfcWdHwOrchTest, WarmRebootRecovery)
     gPortsOrch->getPort("Ethernet0", port);
     ASSERT_EQ(_sai_port_dld_intervals.count(port.m_port_id), 1u);
     ASSERT_EQ(_sai_port_dlr_intervals.count(port.m_port_id), 1u);
+}
+
+// STATE_DB survives an orchagent restart, so a row from the previous run
+// would keep reporting a watchdog that this run has not programmed.
+struct PfcWdHwOrchStaleStateTest : public PfcWdHwOrchTest
+{
+    void beforeOrchCreated() override
+    {
+        Table hwStateTable(m_state_db.get(), STATE_PFC_WD_HW_STATE_TABLE_NAME);
+        hwStateTable.set("Ethernet0", {
+            { "recovery_type", "hardware" },
+            { "status", "configured" },
+            { "hw_detection_time", "400" },
+            { "hw_restoration_time", "400" }
+        });
+
+        // A run that used the software watchdog left its per-queue rows too.
+        Table swStateTable(m_state_db.get(), PFC_WD_SW_STATE_TABLE);
+        swStateTable.set("Ethernet4:3", { { "status", "configured" } });
+    }
+};
+
+TEST_F(PfcWdHwOrchStaleStateTest, ConstructionDropsStaleHwState)
+{
+    Table hwStateTable(m_state_db.get(), STATE_PFC_WD_HW_STATE_TABLE_NAME);
+    vector<FieldValueTuple> hwState;
+    ASSERT_FALSE(hwStateTable.get("Ethernet0", hwState));
+
+    Table swStateTable(m_state_db.get(), PFC_WD_SW_STATE_TABLE);
+    vector<FieldValueTuple> swState;
+    ASSERT_FALSE(swStateTable.get("Ethernet4:3", swState));
 }
 
 TEST_F(PfcWdHwOrchTest, IntervalsSet)
@@ -6780,6 +7488,58 @@ TEST_F(PfcWdHwOrchTest, StormedPortProtection)
 
     static_cast<Orch *>(gPfcWdHwOrch)->doTask();
     ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 0u);
+}
+
+// A port with no lossless TC is deferred until it becomes PFC-ready. The first
+// attempt reports it failed; retries must not touch the ASIC or rewrite STATE_DB.
+TEST_F(PfcWdHwOrchTest, PortWithoutLosslessTcIsReportedOnceThenWaitsQuietly)
+{
+    bringUpPorts();
+    const vector<FieldValueTuple> config =
+        { { "action", "drop" }, { "detection_time", "400" }, { "restoration_time", "400" } };
+
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", config), task_process_status::task_need_retry);
+
+    Table hwStateTable(m_state_db.get(), STATE_PFC_WD_HW_STATE_TABLE_NAME);
+    string status;
+    ASSERT_TRUE(hwStateTable.hget("Ethernet0", "status", status));
+    ASSERT_EQ(status, "failed");
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwdPendingPorts.count("Ethernet0"), 1u);
+
+    hwStateTable.del("Ethernet0");
+    auto dldBefore = _sai_port_dld_intervals;
+    auto dlrBefore = _sai_port_dlr_intervals;
+    auto dldrBefore = _sai_queue_dldr_enabled;
+    auto actionCountBefore = _sai_switch_dlr_packet_action_count;
+    for (int i = 0; i < 5; i++)
+    {
+        ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", config), task_process_status::task_need_retry);
+    }
+
+    ASSERT_FALSE(hwStateTable.hget("Ethernet0", "status", status));
+    ASSERT_EQ(_sai_port_dld_intervals, dldBefore);
+    ASSERT_EQ(_sai_port_dlr_intervals, dlrBefore);
+    ASSERT_EQ(_sai_queue_dldr_enabled, dldrBefore);
+    ASSERT_EQ(_sai_switch_dlr_packet_action_count, actionCountBefore);
+}
+
+TEST_F(PfcWdHwOrchTest, PendingPortStartsOnceLosslessTcsAppear)
+{
+    bringUpPorts();
+    const vector<FieldValueTuple> config =
+        { { "action", "drop" }, { "detection_time", "400" }, { "restoration_time", "400" } };
+
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", config), task_process_status::task_need_retry);
+
+    enablePfcOnPort("Ethernet0");
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", config), task_process_status::task_success);
+
+    Table hwStateTable(m_state_db.get(), STATE_PFC_WD_HW_STATE_TABLE_NAME);
+    string status;
+    ASSERT_TRUE(hwStateTable.hget("Ethernet0", "status", status));
+    ASSERT_EQ(status, "configured");
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 1u);
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwdPendingPorts.count("Ethernet0"), 0u);
 }
 
 TEST_F(PfcWdHwOrchTest, AlertActionRejected)
@@ -7006,6 +7766,222 @@ TEST_F(PfcWdHwOrchTest, SAIFailureDlrInterval)
 }
 
 // The {DLDR, DLR_INIT} capability matrix decides which watchdog is started.
+TEST_F(PfcWdHwOrchTest, CallbackRegistered)
+{
+    // The SAI callback is the notifications.cpp forwarder, not an orch method:
+    // it runs on a libsairedis thread and must not touch watchdog state.
+    // The SAI typedef takes a const data pointer, the handler a non-const one,
+    // so compare the addresses rather than the function pointer types.
+    ASSERT_EQ(reinterpret_cast<void *>(_sai_captured_deadlock_callback),
+              reinterpret_cast<void *>(&on_queue_pfc_deadlock));
+
+    bringUpPorts();
+    enablePfcOnPort("Ethernet0");
+    gPfcWdHwOrch->createEntry("Ethernet0",
+        { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } });
+
+    Port port;
+    gPortsOrch->getPort("Ethernet0", port);
+    sai_object_id_t queueId = port.m_queue_ids[3];
+
+    // Invoke the captured callback the way libsairedis would
+    sai_queue_deadlock_notification_data_t data;
+    memset(&data, 0, sizeof(data));
+    data.queue_id = queueId;
+    data.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+
+    _sai_captured_deadlock_callback(1, &data);
+
+    // Outside ZMQ sync mode the forwarder is a no-op; the event is handled only
+    // when it arrives on the ASIC_DB NOTIFICATIONS channel (see
+    // DeadlockNotificationThroughConsumer).
+    string queueIdStr = sai_serialize_object_id(queueId);
+    auto stats = gPfcWdHwOrch->getQueueStats(queueIdStr);
+    ASSERT_EQ(stats.detectCount, 0u);
+}
+
+TEST_F(PfcWdHwOrchTest, DeadlockLifecycle)
+{
+    bringUpPorts();
+    enablePfcOnPort("Ethernet0");
+    gPfcWdHwOrch->createEntry("Ethernet0", { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } });
+
+    Port port;
+    gPortsOrch->getPort("Ethernet0", port);
+    sai_object_id_t queueId = port.m_queue_ids[3];
+
+    string queueIdStr = sai_serialize_object_id(queueId);
+    sai_queue_deadlock_notification_data_t data;
+    data.queue_id           = queueId;
+    data.app_managed_recovery = true;
+
+    // Simulate DETECTED event from hardware
+    data.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+    gPfcWdHwOrch->onQueuePfcDeadlock(1, &data);
+
+    // Verify stats after detection
+    auto stats = gPfcWdHwOrch->getQueueStats(queueIdStr);
+    ASSERT_EQ(stats.detectCount, 1u);
+    ASSERT_FALSE(stats.operational);
+
+    // Simulate RECOVERED event from hardware
+    data.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED;
+    gPfcWdHwOrch->onQueuePfcDeadlock(1, &data);
+
+    // Verify stats after recovery
+    stats = gPfcWdHwOrch->getQueueStats(queueIdStr);
+    ASSERT_EQ(stats.detectCount, 1u);
+    ASSERT_EQ(stats.restoreCount, 1u);
+    ASSERT_TRUE(stats.operational);
+}
+
+TEST_F(PfcWdHwOrchTest, DeadlockCountsAccumulate)
+{
+    bringUpPorts();
+    enablePfcOnPort("Ethernet0");
+    gPfcWdHwOrch->createEntry("Ethernet0", { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } });
+
+    Port port;
+    gPortsOrch->getPort("Ethernet0", port);
+    sai_object_id_t queueId = port.m_queue_ids[3];
+    string queueIdStr = sai_serialize_object_id(queueId);
+
+    // Storm DETECTED and RECOVERED three times each
+    sai_queue_deadlock_notification_data_t data;
+    data.queue_id = queueId;
+    data.app_managed_recovery = true;
+
+    for (int i = 0; i < 3; i++)
+    {
+        data.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+        gPfcWdHwOrch->onQueuePfcDeadlock(1, &data);
+        data.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED;
+        gPfcWdHwOrch->onQueuePfcDeadlock(1, &data);
+    }
+
+    auto stats = gPfcWdHwOrch->getQueueStats(queueIdStr);
+    ASSERT_EQ(stats.detectCount,  3u);
+    ASSERT_EQ(stats.restoreCount, 3u);
+}
+
+TEST_F(PfcWdHwOrchTest, UnknownQueueHandled)
+{
+    bringUpPorts();
+    enablePfcOnPort("Ethernet0");
+    gPfcWdHwOrch->createEntry("Ethernet0", { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } });
+
+    // Use a queue ID that is not in m_queueToPortMap
+    sai_object_id_t unknownQueueId = 0xDEADBEEF;
+    ASSERT_EQ(gPfcWdHwOrch->m_queueToPortMap.count(unknownQueueId), 0u);
+
+    sai_queue_deadlock_notification_data_t data;
+    data.queue_id           = unknownQueueId;
+    data.event              = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+    data.app_managed_recovery = true;
+
+    // Must not crash, stats will not be created but no port info
+    ASSERT_NO_FATAL_FAILURE(gPfcWdHwOrch->onQueuePfcDeadlock(1, &data));
+
+    string queueIdStr = sai_serialize_object_id(unknownQueueId);
+    auto stats = gPfcWdHwOrch->getQueueStats(queueIdStr);
+    ASSERT_EQ(stats.detectCount, 0u);
+}
+
+TEST_F(PfcWdHwOrchTest, MultipleEventsHandled)
+{
+    bringUpPorts();
+    enablePfcOnPort("Ethernet0");
+    gPfcWdHwOrch->createEntry("Ethernet0", { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } });
+
+    Port port;
+    gPortsOrch->getPort("Ethernet0", port);
+    sai_object_id_t queueId3 = port.m_queue_ids[3];
+    sai_object_id_t queueId4 = port.m_queue_ids[4];
+
+    // Single callback invocation with two events
+    sai_queue_deadlock_notification_data_t data[2];
+    data[0].queue_id           = queueId3;
+    data[0].event              = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+    data[0].app_managed_recovery = true;
+    data[1].queue_id           = queueId4;
+    data[1].event              = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+    data[1].app_managed_recovery = true;
+
+    gPfcWdHwOrch->onQueuePfcDeadlock(2, data);
+
+    auto stats3 = gPfcWdHwOrch->getQueueStats(sai_serialize_object_id(queueId3));
+    auto stats4 = gPfcWdHwOrch->getQueueStats(sai_serialize_object_id(queueId4));
+    ASSERT_EQ(stats3.detectCount, 1u);
+    ASSERT_EQ(stats4.detectCount, 1u);
+}
+
+TEST_F(PfcWdHwOrchTest, StatsPreservedOnReconfig)
+{
+    bringUpPorts();
+    enablePfcOnPort("Ethernet0");
+    gPfcWdHwOrch->createEntry("Ethernet0", { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } });
+
+    Port port;
+    gPortsOrch->getPort("Ethernet0", port);
+    sai_object_id_t queueId = port.m_queue_ids[3];
+
+    // Record a detection event
+    sai_queue_deadlock_notification_data_t data;
+    data.queue_id           = queueId;
+    data.event              = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+    data.app_managed_recovery = true;
+    gPfcWdHwOrch->onQueuePfcDeadlock(1, &data);
+    data.event              = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED;
+    gPfcWdHwOrch->onQueuePfcDeadlock(1, &data);
+
+    // Reconfigure
+    gPfcWdHwOrch->createEntry("Ethernet0", { { "action", "drop" }, { "detection_time", "300" }, { "restoration_time", "300" } });
+
+    // detectCount must survive the reconfigure
+    string queueIdStr = sai_serialize_object_id(queueId);
+    auto stats = gPfcWdHwOrch->getQueueStats(queueIdStr);
+    ASSERT_EQ(stats.detectCount, 1u);
+    ASSERT_EQ(stats.restoreCount, 1u);
+}
+
+TEST_F(PfcWdHwOrchTest, RepeatedDeadlockEventsReportedOnce)
+{
+    bringUpPorts();
+    enablePfcOnPort("Ethernet0");
+    gPfcWdHwOrch->createEntry("Ethernet0", { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } });
+
+    Port port;
+    gPortsOrch->getPort("Ethernet0", port);
+    sai_object_id_t queueId = port.m_queue_ids[3];
+    string queueIdStr = sai_serialize_object_id(queueId);
+
+    sai_queue_deadlock_notification_data_t data;
+    memset(&data, 0, sizeof(data));
+    data.queue_id = queueId;
+
+    // The hardware repeats DETECTED while the queue stays deadlocked.
+    data.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+    for (int i = 0; i < 3; i++)
+    {
+        gPfcWdHwOrch->onQueuePfcDeadlock(1, &data);
+    }
+
+    auto stats = gPfcWdHwOrch->getQueueStats(queueIdStr);
+    ASSERT_EQ(stats.detectCount, 1u);
+    ASSERT_FALSE(stats.operational);
+
+    data.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED;
+    for (int i = 0; i < 2; i++)
+    {
+        gPfcWdHwOrch->onQueuePfcDeadlock(1, &data);
+    }
+
+    stats = gPfcWdHwOrch->getQueueStats(queueIdStr);
+    ASSERT_EQ(stats.detectCount, 1u);
+    ASSERT_EQ(stats.restoreCount, 1u);
+    ASSERT_TRUE(stats.operational);
+}
+
 TEST(PfcWdRecoveryModeSelection, BothCapabilitiesSelectHardware)
 {
     ASSERT_EQ(selectPfcWdRecoveryMode(true, true), PfcWdRecoveryMode::Hardware);
@@ -7809,5 +8785,243 @@ TEST_F(PfcWdHwOrchTest, SAIFailureQueueDldr)
             ASSERT_TRUE(_vlan_flood_seen_bc);
             ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_ALL));
         }
+    }
+
+    // Capture subscriptions before they reach SAI so synthetic gearbox OIDs are safe.
+    std::map<std::string, sai_object_id_t> gearboxStatsSubscriptions;
+    sai_set_switch_attribute_fn gearboxStatsOriginalSet;
+
+    sai_status_t captureGearboxStats(sai_object_id_t switch_id, const sai_attribute_t *attr)
+    {
+        if (attr->id != SAI_REDIS_SWITCH_ATTR_FLEX_COUNTER)
+        {
+            return gearboxStatsOriginalSet(switch_id, attr);
+        }
+        const auto *param = static_cast<const sai_redis_flex_counter_parameter_t *>(attr->value.ptr);
+        const std::string key(reinterpret_cast<const char *>(param->counter_key.list), param->counter_key.count);
+        if (param->counter_ids.count)
+        {
+            gearboxStatsSubscriptions[key] = switch_id;
+        }
+        else
+        {
+            gearboxStatsSubscriptions.erase(key);
+        }
+        return SAI_STATUS_SUCCESS;
+    }
+
+    struct GearboxPortStatsTest : public PortsOrchTest
+    {
+        sai_switch_api_t switch_api;
+        sai_switch_api_t *original_api;
+        bool traditional;
+        std::map<std::string, Port> original_ports;
+        swss::Logger::Output log_output;
+        swss::Logger::Priority log_priority;
+
+        void SetUp() override
+        {
+            PortsOrchTest::SetUp();
+            traditional = gTraditionalFlexCounter;
+            gTraditionalFlexCounter = false;
+            original_api = sai_switch_api;
+            switch_api = *sai_switch_api;
+            gearboxStatsOriginalSet = switch_api.set_switch_attribute;
+            switch_api.set_switch_attribute = captureGearboxStats;
+            sai_switch_api = &switch_api;
+            _hook_sai_port_api();
+            gearboxStatsSubscriptions.clear();
+            // Tests supply already-created gearbox OIDs and exercise counter
+            // registration, without asking VS to create gearbox hardware.
+            gPortsOrch->m_gearboxEnabled = false;
+            original_ports.swap(gPortsOrch->m_portList);
+            log_output = swss::Logger::getInstance().m_output.load();
+            log_priority = swss::Logger::getMinPrio();
+            swss::Logger::getInstance().m_output = swss::Logger::SWSS_STDERR;
+            swss::Logger::setMinPrio(swss::Logger::SWSS_ERROR);
+        }
+
+        void TearDown() override
+        {
+            gPortsOrch->m_portList.clear();
+            original_ports.swap(gPortsOrch->m_portList);
+            _unhook_sai_port_api();
+            PortsOrchTest::TearDown();
+            sai_switch_api = original_api;
+            gTraditionalFlexCounter = traditional;
+            gearboxStatsSubscriptions.clear();
+            swss::Logger::getInstance().m_output = log_output;
+            swss::Logger::setMinPrio(log_priority);
+        }
+
+        Port addPort(const std::string &alias, int phy_id, sai_object_id_t base)
+        {
+            gearbox_interface_t intf = {};
+            intf.phy_id = phy_id;
+            gPortsOrch->m_gearboxInterfaceMap[alias] = intf;
+            gPortsOrch->m_gearboxPhyMap[phy_id] = {};
+            Port port(alias, Port::PHY);
+            port.m_port_id = base;
+            port.m_system_side_id = base + 1;
+            port.m_line_side_id = base + 2;
+            port.m_switch_id = base + 3;
+            return port;
+        }
+
+        bool registered(sai_object_id_t oid)
+        {
+            return gearboxStatsSubscriptions.count("PORT_STAT_COUNTER:" + sai_serialize_object_id(oid));
+        }
+
+        bool mainPortPending(sai_object_id_t oid)
+        {
+            const auto &pending = gPortsOrch->port_stat_manager.cached_objects.pending_objects_map;
+            for (const auto &entry : pending)
+            {
+                if (entry.first.counter_type == CounterType::PORT &&
+                    entry.first.switch_id == gSwitchId && entry.second.count(oid))
+                {
+                    return true;
+                }
+            }
+            return false;
+        }
+    };
+
+    TEST_F(GearboxPortStatsTest, DefaultRegistersBothSides)
+    {
+        const auto port = addPort("Ethernet0", 1, 0x1000);
+        gPortsOrch->addGearboxPortCounters(port, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        EXPECT_TRUE(registered(port.m_system_side_id));
+        EXPECT_TRUE(registered(port.m_line_side_id));
+        EXPECT_EQ(gearboxStatsSubscriptions.at("PORT_STAT_COUNTER:" + sai_serialize_object_id(port.m_line_side_id)), port.m_switch_id);
+    }
+
+    TEST_F(GearboxPortStatsTest, LineOnlySkipsSystemSide)
+    {
+        const auto port = addPort("Ethernet0", 1, 0x1000);
+        gPortsOrch->m_gearboxPhyMap[1].port_stats_supported_sides = "line";
+        gPortsOrch->addGearboxPortCounters(port, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        EXPECT_FALSE(registered(port.m_system_side_id));
+        EXPECT_TRUE(registered(port.m_line_side_id));
+    }
+
+    TEST_F(GearboxPortStatsTest, SystemOnlySkipsLineSide)
+    {
+        const auto port = addPort("Ethernet0", 1, 0x1000);
+        gPortsOrch->m_gearboxPhyMap[1].port_stats_supported_sides = "system";
+        gPortsOrch->addGearboxPortCounters(port, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        EXPECT_TRUE(registered(port.m_system_side_id));
+        EXPECT_FALSE(registered(port.m_line_side_id));
+    }
+
+    TEST_F(GearboxPortStatsTest, DelayedRegistrationHonorsEachPhy)
+    {
+        const auto lineOnly = addPort("Ethernet0", 1, 0x1000);
+        const auto both = addPort("Ethernet4", 2, 0x2000);
+        gPortsOrch->m_gearboxPhyMap[1].port_stats_supported_sides = "line";
+        gPortsOrch->m_portList[lineOnly.m_alias] = lineOnly;
+        gPortsOrch->m_portList[both.m_alias] = both;
+        gPortsOrch->m_isPortCounterMapGenerated = false;
+        gPortsOrch->generatePortCounterMap();
+        // Main ASIC counters are cached until the bulk registration flush.
+        EXPECT_TRUE(mainPortPending(lineOnly.m_port_id));
+        EXPECT_TRUE(mainPortPending(both.m_port_id));
+        EXPECT_FALSE(registered(lineOnly.m_system_side_id));
+        EXPECT_TRUE(registered(lineOnly.m_line_side_id));
+        EXPECT_TRUE(registered(both.m_system_side_id));
+        EXPECT_TRUE(registered(both.m_line_side_id));
+        gPortsOrch->m_portList.erase(lineOnly.m_alias);
+        gPortsOrch->m_portList.erase(both.m_alias);
+    }
+
+    TEST_F(GearboxPortStatsTest, LegacyIndexMappingHonorsCapability)
+    {
+        auto port = addPort("0", 1, 0x1000);
+        port.m_alias = "Ethernet0";
+        port.m_index = 0;
+        gPortsOrch->m_gearboxPhyMap[1].port_stats_supported_sides = "line";
+        gPortsOrch->addGearboxPortCounters(port, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        EXPECT_FALSE(registered(port.m_system_side_id));
+        EXPECT_TRUE(registered(port.m_line_side_id));
+    }
+
+    TEST_F(GearboxPortStatsTest, InitialRegistrationHonorsLineOnlyCapability)
+    {
+        auto port = addPort("Ethernet0", 1, 0x1000);
+        gPortsOrch->m_gearboxPhyMap[1].port_stats_supported_sides = "line";
+        m_flexCounterOrch->m_port_counter_enabled = true;
+        gPortsOrch->registerPort(port);
+        EXPECT_TRUE(gPortsOrch->m_portList.at(port.m_alias).m_init);
+        EXPECT_TRUE(mainPortPending(port.m_port_id));
+        EXPECT_FALSE(registered(port.m_system_side_id));
+        ASSERT_TRUE(registered(port.m_line_side_id));
+        EXPECT_EQ(gearboxStatsSubscriptions.at("PORT_STAT_COUNTER:" + sai_serialize_object_id(port.m_line_side_id)), port.m_switch_id);
+    }
+
+    TEST_F(GearboxPortStatsTest, InitialRegistrationHonorsSystemOnlyCapability)
+    {
+        auto port = addPort("Ethernet0", 1, 0x1000);
+        gPortsOrch->m_gearboxPhyMap[1].port_stats_supported_sides = "system";
+        m_flexCounterOrch->m_port_counter_enabled = true;
+        gPortsOrch->registerPort(port);
+        EXPECT_TRUE(mainPortPending(port.m_port_id));
+        EXPECT_TRUE(registered(port.m_system_side_id));
+        EXPECT_FALSE(registered(port.m_line_side_id));
+    }
+
+    TEST_F(GearboxPortStatsTest, NonGearboxPortSkipsRegistrationWithoutError)
+    {
+        Port port("Ethernet0", Port::PHY);
+        ASSERT_EQ(port.m_system_side_id, SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(port.m_line_side_id, SAI_NULL_OBJECT_ID);
+        testing::internal::CaptureStderr();
+        gPortsOrch->addGearboxPortCounters(port, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        const auto errors = testing::internal::GetCapturedStderr();
+        EXPECT_TRUE(errors.empty()) << errors;
+        EXPECT_TRUE(gearboxStatsSubscriptions.empty());
+    }
+
+    TEST_F(GearboxPortStatsTest, MissingInterfaceSkipsRegistrationWithError)
+    {
+        const auto port = addPort("Ethernet0", 1, 0x1000);
+        gPortsOrch->m_gearboxInterfaceMap.clear();
+        testing::internal::CaptureStderr();
+        gPortsOrch->addGearboxPortCounters(port, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        const auto errors = testing::internal::GetCapturedStderr();
+        EXPECT_NE(errors.find("Cannot determine gearbox port statistics capability for Ethernet0"), std::string::npos);
+        EXPECT_TRUE(gearboxStatsSubscriptions.empty());
+    }
+
+    TEST_F(GearboxPortStatsTest, MissingPhySkipsRegistrationWithError)
+    {
+        const auto port = addPort("Ethernet0", 1, 0x1000);
+        gPortsOrch->m_gearboxPhyMap.clear();
+        testing::internal::CaptureStderr();
+        gPortsOrch->addGearboxPortCounters(port, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        const auto errors = testing::internal::GetCapturedStderr();
+        EXPECT_NE(errors.find("Cannot determine gearbox port statistics capability for Ethernet0"), std::string::npos);
+        EXPECT_TRUE(gearboxStatsSubscriptions.empty());
+    }
+
+    TEST_F(GearboxPortStatsTest, InvalidDatabaseCapabilityDisablesBothSides)
+    {
+        const auto invalid = addPort("Ethernet0", 1, 0x1000);
+        const auto valid = addPort("Ethernet4", 2, 0x2000);
+        swss::Table table(m_app_db.get(), "GEARBOX_TABLE");
+        table.set("phy:1", {{"phy_id", "1"}, {"port_stats_supported_sides", "Line"}});
+        table.set("phy:2", {{"phy_id", "2"}, {"port_stats_supported_sides", "line"}});
+        swss::GearboxUtils utils;
+        testing::internal::CaptureStderr();
+        EXPECT_NO_THROW(gPortsOrch->m_gearboxPhyMap = utils.loadPhyMap(&table));
+        const auto errors = testing::internal::GetCapturedStderr();
+        EXPECT_NE(errors.find("Disabling port statistics for gearbox phy:1"), std::string::npos);
+        EXPECT_NE(errors.find("Line"), std::string::npos);
+        gPortsOrch->addGearboxPortCounters(invalid, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        gPortsOrch->addGearboxPortCounters(valid, {"SAI_PORT_STAT_IF_IN_ERRORS"});
+        EXPECT_FALSE(registered(invalid.m_system_side_id));
+        EXPECT_FALSE(registered(invalid.m_line_side_id));
+        EXPECT_FALSE(registered(valid.m_system_side_id));
+        EXPECT_TRUE(registered(valid.m_line_side_id));
     }
 }

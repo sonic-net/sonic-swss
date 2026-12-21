@@ -1,6 +1,7 @@
 #include "ut_helper.h"
 #include "mock_orchagent_main.h"
 
+#include <redisutility.h>
 #include <vector>
 #include <string>
 #include <cstring>
@@ -31,10 +32,26 @@ namespace macsecorch_test
         std::vector<sai_attribute_t>    attrs;        // recorded attribute list (create only)
     };
 
+    struct SaiScCreateCall
+    {
+        sai_object_id_t              oid;
+        std::vector<sai_attribute_t> attrs;
+    };
+
+    struct SaiScSetCall
+    {
+        sai_object_id_t oid;
+        sai_attribute_t attr;
+    };
+
     static std::vector<SaiSaCall>       g_created_sas;
     static std::vector<sai_object_id_t> g_removed_sas;
     static sai_object_id_t              g_next_sa_oid;
     static bool                         g_remove_should_fail;
+
+    static std::vector<SaiScCreateCall> g_created_scs;
+    static std::vector<SaiScSetCall>    g_sc_set_attrs;
+    static sai_object_id_t              g_next_sc_oid;
 
     // Recorder for the egress ACL entry toggles MACsecOrch performs via
     // setMACsecFlowActive(). Either ACTION_MACSEC_FLOW enable=false or
@@ -75,6 +92,57 @@ namespace macsecorch_test
         g_next_sa_oid        = 0x5c00000000010000ULL;   // mimic real OID prefix range
         g_remove_should_fail = false;
         g_acl_calls.clear();
+        g_created_scs.clear();
+        g_sc_set_attrs.clear();
+        g_next_sc_oid        = 0x5b00000000010000ULL;
+    }
+
+
+    static const sai_attribute_t *find_sc_attr(const std::vector<sai_attribute_t> &attrs,
+                                               sai_attr_id_t id)
+    {
+        for (const auto &attr : attrs)
+        {
+            if (attr.id == id)
+            {
+                return &attr;
+            }
+        }
+        return nullptr;
+    }
+
+    static const SaiScSetCall *find_sc_set_attr(sai_object_id_t sc_oid,
+                                                sai_attr_id_t   id)
+    {
+        for (const auto &call : g_sc_set_attrs)
+        {
+            if (call.oid == sc_oid && call.attr.id == id)
+            {
+                return &call;
+            }
+        }
+        return nullptr;
+    }
+
+    static sai_status_t fake_create_macsec_sc(sai_object_id_t        *sc_id,
+                                             sai_object_id_t         switch_id,
+                                             uint32_t                attr_count,
+                                             const sai_attribute_t  *attr_list)
+    {
+        (void)switch_id;
+        SaiScCreateCall call;
+        call.oid = ++g_next_sc_oid;
+        call.attrs.assign(attr_list, attr_list + attr_count);
+        *sc_id = call.oid;
+        g_created_scs.push_back(std::move(call));
+        return SAI_STATUS_SUCCESS;
+    }
+
+    static sai_status_t fake_set_macsec_sc_attribute(sai_object_id_t        sc_id,
+                                                     const sai_attribute_t *attr)
+    {
+        g_sc_set_attrs.push_back({ sc_id, *attr });
+        return SAI_STATUS_SUCCESS;
     }
 
     static sai_status_t fake_create_macsec_sa(sai_object_id_t        *sa_id,
@@ -131,6 +199,11 @@ namespace macsecorch_test
         static constexpr sai_object_id_t kStaleSaOid =
             0x5c00000000005a5aULL;
 
+        static constexpr sai_object_id_t kIngressScOid =
+            0x5b0000000000aa01ULL;
+        static constexpr sai_object_id_t kFlowOid =
+            0x5a0000000000bb01ULL;
+
     protected:
         void SetUp() override
         {
@@ -156,6 +229,10 @@ namespace macsecorch_test
             saved_remove_macsec_sa = sai_macsec_api->remove_macsec_sa;
             sai_macsec_api->create_macsec_sa = fake_create_macsec_sa;
             sai_macsec_api->remove_macsec_sa = fake_remove_macsec_sa;
+            saved_create_macsec_sc = sai_macsec_api->create_macsec_sc;
+            saved_set_macsec_sc_attribute = sai_macsec_api->set_macsec_sc_attribute;
+            sai_macsec_api->create_macsec_sc = fake_create_macsec_sc;
+            sai_macsec_api->set_macsec_sc_attribute = fake_set_macsec_sc_attribute;
             saved_set_macsec_sa_attribute = sai_macsec_api->set_macsec_sa_attribute;
             sai_macsec_api->set_macsec_sa_attribute = fake_set_macsec_sa_attribute;
             g_set_sa_attrs.clear();
@@ -176,6 +253,20 @@ namespace macsecorch_test
                 reinterpret_cast<PortsOrch *>(fake_ports_orch_buf);
             ::new (&fake_ports->m_portList)
                 std::map<std::string, swss::Port>();
+            ::new (&fake_ports->m_portListLaneMap)
+                std::map<std::set<uint32_t>, sai_object_id_t>();
+            ::new (&fake_ports->m_gearboxTable)
+                std::unique_ptr<swss::Table>();
+            ::new (&fake_ports->m_gearboxPhyMap)
+                std::map<int, gearbox_phy_t>();
+            ::new (&fake_ports->m_gearboxInterfaceMap)
+                std::map<std::string, gearbox_interface_t>();
+            ::new (&fake_ports->m_gearboxLaneMap)
+                std::map<int, gearbox_lane_t>();
+            ::new (&fake_ports->m_gearboxPortMap)
+                std::map<std::string, gearbox_port_t>();
+            ::new (&fake_ports->m_gearboxPortListLaneMap)
+                std::map<sai_object_id_t, std::tuple<sai_object_id_t, sai_object_id_t>>();
             swss::Port p;
             p.m_alias   = kPortName;
             p.m_port_id = 0x1000000000000abcULL;
@@ -203,6 +294,8 @@ namespace macsecorch_test
 
             sai_macsec_api->create_macsec_sa = saved_create_macsec_sa;
             sai_macsec_api->remove_macsec_sa = saved_remove_macsec_sa;
+            sai_macsec_api->create_macsec_sc = saved_create_macsec_sc;
+            sai_macsec_api->set_macsec_sc_attribute = saved_set_macsec_sc_attribute;
             sai_macsec_api->set_macsec_sa_attribute = saved_set_macsec_sa_attribute;
             sai_acl_api->set_acl_entry_attribute = saved_set_acl_entry_attribute;
 
@@ -211,6 +304,13 @@ namespace macsecorch_test
                 auto *fake_ports =
                     reinterpret_cast<PortsOrch *>(fake_ports_orch_buf);
                 fake_ports->m_portList.~map();
+                fake_ports->m_portListLaneMap.~map();
+                fake_ports->m_gearboxTable.~unique_ptr();
+                fake_ports->m_gearboxPhyMap.~map();
+                fake_ports->m_gearboxInterfaceMap.~map();
+                fake_ports->m_gearboxLaneMap.~map();
+                fake_ports->m_gearboxPortMap.~map();
+                fake_ports->m_gearboxPortListLaneMap.~map();
                 std::free(fake_ports_orch_buf);
                 fake_ports_orch_buf = nullptr;
             }
@@ -284,6 +384,28 @@ namespace macsecorch_test
             orch->m_macsec_ports[kPortName] = port;
         }
 
+        std::shared_ptr<MACsecOrch::MACsecPort> seedIngressPortForReplay(
+                bool enable_replay_protect,
+                uint32_t replay_window)
+        {
+            auto port = std::make_shared<MACsecOrch::MACsecPort>();
+            port->m_cipher_suite = SAI_MACSEC_CIPHER_SUITE_GCM_AES_128;
+            port->m_enable_encrypt = true;
+            port->m_sci_in_sectag = true;
+            port->m_enable_replay_protect = enable_replay_protect;
+            port->m_replay_window = replay_window;
+            port->m_enable = false;
+
+            const sai_uint64_t sci = parseSciHex(kIngressSciHex);
+            MACsecOrch::MACsecSC sc{};
+            sc.m_sc_id = kIngressScOid;
+            sc.m_flow_id = kFlowOid;
+            port->m_ingress_scs[sci] = sc;
+
+            orch->m_macsec_ports[kPortName] = port;
+            return port;
+        }
+
         std::shared_ptr<DBConnector>  app_db;
         std::shared_ptr<DBConnector>  state_db;
         std::shared_ptr<MACsecOrch>   orch;
@@ -293,6 +415,12 @@ namespace macsecorch_test
                                                uint32_t,
                                                const sai_attribute_t*) = nullptr;
         sai_status_t (*saved_remove_macsec_sa)(sai_object_id_t)        = nullptr;
+        sai_status_t (*saved_create_macsec_sc)(sai_object_id_t*,
+                                               sai_object_id_t,
+                                               uint32_t,
+                                               const sai_attribute_t*) = nullptr;
+        sai_status_t (*saved_set_macsec_sc_attribute)(sai_object_id_t,
+                                                      const sai_attribute_t*) = nullptr;
         sai_status_t (*saved_set_macsec_sa_attribute)(sai_object_id_t,
                                                       const sai_attribute_t*) = nullptr;
         sai_status_t (*saved_set_acl_entry_attribute)(sai_object_id_t,
@@ -303,15 +431,186 @@ namespace macsecorch_test
         PortsOrch  *saved_ports_orch    = nullptr;
     };
 
+    class MacsecOrchReplayProtectTest : public MacsecOrchStaleSakTest
+    {
+    };
+
     constexpr const char    *MacsecOrchStaleSakTest::kPortName;
     constexpr const char    *MacsecOrchStaleSakTest::kIngressSciHex;
     constexpr const char    *MacsecOrchStaleSakTest::kEgressSciHex;
     constexpr macsec_an_t    MacsecOrchStaleSakTest::kAN;
     constexpr sai_object_id_t MacsecOrchStaleSakTest::kStaleSaOid;
+    constexpr sai_object_id_t MacsecOrchStaleSakTest::kIngressScOid;
+    constexpr sai_object_id_t MacsecOrchStaleSakTest::kFlowOid;
 
     // A SAK as the macsec_sonic driver writes it: upper-case hex.
     static const std::string kNewSakHex =
         "C7AF571AC1A17C79DCD8C2F6E5DB1C18";
+
+    class MacsecOrchIngressInitTest : public MacsecOrchStaleSakTest
+    {
+    protected:
+        static constexpr sai_object_id_t kOldAn1Oid = 0x5c00000000005a5bULL;
+
+        void seedOccupiedIngressSlot()
+        {
+            seedSurvivingSa(SAI_MACSEC_DIRECTION_INGRESS, parseSciHex(kIngressSciHex));
+            auto &port = orch->m_macsec_ports.at(kPortName);
+            port->m_enable = true;
+            port->m_cipher_suite = SAI_MACSEC_CIPHER_SUITE_GCM_AES_XPN_128;
+            port->m_ingress_scs.at(parseSciHex(kIngressSciHex)).m_sa_ids[1] = kOldAn1Oid;
+            orch->m_state_macsec_ingress_sa.set(stateKey(0), {{"state", "ok"}});
+            orch->m_state_macsec_ingress_sa.set(stateKey(1), {{"state", "ok"}});
+        }
+
+        std::string stateKey(macsec_an_t an) const
+        {
+            return std::string(kPortName) + "|" + kIngressSciHex + "|" + std::to_string(an);
+        }
+
+        std::string appKey() const
+        {
+            return std::string(kPortName) + ":" + kIngressSciHex + ":1";
+        }
+
+        Consumer *ingressConsumer()
+        {
+            return dynamic_cast<Consumer *>(orch->getExecutor(APP_MACSEC_INGRESS_SA_TABLE_NAME));
+        }
+
+        void expectAn0Unchanged()
+        {
+            const auto &sc = orch->m_macsec_ports.at(kPortName)->m_ingress_scs.at(parseSciHex(kIngressSciHex));
+            ASSERT_EQ(sc.m_sa_ids.count(0), 1u);
+            EXPECT_EQ(sc.m_sa_ids.at(0), kStaleSaOid);
+            std::vector<FieldValueTuple> values;
+            ASSERT_TRUE(orch->m_state_macsec_ingress_sa.get(stateKey(0), values));
+            EXPECT_EQ(fvsGetValue(values, "state", true).get_value_or(""), "ok");
+            EXPECT_FALSE(macsec_flow_was_disabled());
+        }
+    };
+
+    constexpr sai_object_id_t MacsecOrchIngressInitTest::kOldAn1Oid;
+
+    TEST_F(MacsecOrchIngressInitTest, split_initialization_survives_removal_and_merges_activation)
+    {
+        seedOccupiedIngressSlot();
+        auto *consumer = ingressConsumer();
+        ASSERT_NE(consumer, nullptr);
+        const auto init = buildSaFvs(kNewSakHex, true, false, false);
+        consumer->addToSync(KeyOpFieldsValuesTuple(appKey(), SET_COMMAND, init));
+
+        orch->doTask(*consumer);
+
+        ASSERT_EQ(g_removed_sas.size(), 1u);
+        EXPECT_EQ(g_removed_sas[0], kOldAn1Oid);
+        EXPECT_TRUE(g_created_sas.empty());
+        expectAn0Unchanged();
+        const auto &sc = orch->m_macsec_ports.at(kPortName)->m_ingress_scs.at(parseSciHex(kIngressSciHex));
+        EXPECT_EQ(sc.m_sa_ids.count(1), 0u);
+        std::vector<FieldValueTuple> values;
+        EXPECT_FALSE(orch->m_state_macsec_ingress_sa.get(stateKey(1), values));
+        EXPECT_EQ(consumer->m_toSync.size(), 1u);
+        if (!consumer->m_toSync.empty())
+        {
+            EXPECT_EQ(kfvFieldsValues(consumer->m_toSync.begin()->second), init);
+        }
+
+        for (int retry = 0; retry < 3; ++retry)
+        {
+            orch->doTask(*consumer);
+            EXPECT_EQ(consumer->m_toSync.size(), 1u);
+        }
+        EXPECT_EQ(g_removed_sas.size(), 1u);
+        EXPECT_TRUE(g_created_sas.empty());
+        expectAn0Unchanged();
+
+        consumer->addToSync(KeyOpFieldsValuesTuple(appKey(), SET_COMMAND, {{"active", "true"}}));
+        ASSERT_EQ(consumer->m_toSync.size(), 1u);
+        const auto &merged = kfvFieldsValues(consumer->m_toSync.begin()->second);
+        EXPECT_EQ(fvsGetValue(merged, "active", true).get_value_or(""), "true");
+        for (const auto &field : init)
+        {
+            if (fvField(field) != "active")
+            {
+                EXPECT_EQ(fvsGetValue(merged, fvField(field), true).get_value_or(""), fvValue(field));
+            }
+        }
+
+        orch->doTask(*consumer);
+
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        ASSERT_EQ(g_created_sas.size(), 1u);
+        EXPECT_EQ(g_removed_sas.size(), 1u);
+        ASSERT_EQ(sc.m_sa_ids.count(1), 1u);
+        EXPECT_EQ(sc.m_sa_ids.at(1), g_created_sas[0].oid);
+        EXPECT_NE(sc.m_sa_ids.at(1), kOldAn1Oid);
+        const auto *an = find_sc_attr(g_created_sas[0].attrs, SAI_MACSEC_SA_ATTR_AN);
+        ASSERT_NE(an, nullptr);
+        EXPECT_EQ(an->value.u8, 1u);
+        const auto *sak = find_sc_attr(g_created_sas[0].attrs, SAI_MACSEC_SA_ATTR_SAK);
+        ASSERT_NE(sak, nullptr);
+        for (size_t byte = 0; byte < 16; ++byte)
+        {
+            const auto hex = kNewSakHex.substr(byte * 2, 2);
+            EXPECT_EQ(sak->value.macsecsak[byte + 16], std::strtoul(hex.c_str(), nullptr, 16));
+        }
+        ASSERT_TRUE(orch->m_state_macsec_ingress_sa.get(stateKey(1), values));
+        EXPECT_EQ(fvsGetValue(values, "state", true).get_value_or(""), "ok");
+        expectAn0Unchanged();
+    }
+
+    TEST_F(MacsecOrchIngressInitTest, disable_only_and_explicit_delete_are_consumed)
+    {
+        auto *consumer = ingressConsumer();
+        ASSERT_NE(consumer, nullptr);
+        for (const std::string op : {SET_COMMAND, DEL_COMMAND})
+        {
+            seedOccupiedIngressSlot();
+            const MACsecOrch::TaskArgs attrs = op == SET_COMMAND ?
+                MACsecOrch::TaskArgs{{"active", "false"}} : MACsecOrch::TaskArgs{};
+            consumer->addToSync(KeyOpFieldsValuesTuple(appKey(), op, attrs));
+            orch->doTask(*consumer);
+            EXPECT_TRUE(consumer->m_toSync.empty());
+            EXPECT_TRUE(g_created_sas.empty());
+            expectAn0Unchanged();
+        }
+        ASSERT_EQ(g_removed_sas.size(), 2u);
+        EXPECT_EQ(g_removed_sas[0], kOldAn1Oid);
+        EXPECT_EQ(g_removed_sas[1], kOldAn1Oid);
+    }
+
+    TEST_F(MacsecOrchIngressInitTest, delete_cancels_initialization_waiting_for_activation)
+    {
+        seedOccupiedIngressSlot();
+        auto *consumer = ingressConsumer();
+        ASSERT_NE(consumer, nullptr);
+        consumer->addToSync(KeyOpFieldsValuesTuple(
+            appKey(), SET_COMMAND, buildSaFvs(kNewSakHex, true, false, false)));
+        orch->doTask(*consumer);
+        ASSERT_EQ(consumer->m_toSync.size(), 1u);
+
+        consumer->addToSync(KeyOpFieldsValuesTuple(appKey(), DEL_COMMAND, {}));
+        orch->doTask(*consumer);
+
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        EXPECT_EQ(g_removed_sas.size(), 1u);
+        EXPECT_TRUE(g_created_sas.empty());
+        expectAn0Unchanged();
+    }
+
+    TEST_F(MacsecOrchIngressInitTest, failed_removal_does_not_report_initialization_retry)
+    {
+        seedOccupiedIngressSlot();
+        g_remove_should_fail = true;
+
+        EXPECT_EQ(orch->taskUpdateIngressSA(
+            appKey(), buildSaFvs(kNewSakHex, true, false, false)), task_failed);
+
+        EXPECT_TRUE(g_removed_sas.empty());
+        EXPECT_TRUE(g_created_sas.empty());
+        expectAn0Unchanged();
+    }
 
     // ------------------------------------------------------------------
     // Test 1: SET on an existing ingress SA without key material
@@ -552,5 +851,188 @@ namespace macsecorch_test
         EXPECT_EQ(sc.m_sa_ids.at(0), kStaleSaOid);
         EXPECT_EQ(sc.m_sa_ids.at(1), kCurrentOidAN1);
         EXPECT_FALSE(macsec_flow_was_disabled());
+    }
+
+
+    // Replay protection (MACsec profile -> ingress SC SAI attrs)
+    // ------------------------------------------------------------------
+    TEST_F(MacsecOrchReplayProtectTest,
+           ingress_replay_protect_on_sc_create)
+    {
+        const sai_uint64_t sci = parseSciHex(kIngressSciHex);
+        const uint32_t replay_window = 128;
+
+        sai_object_id_t sc_id = SAI_NULL_OBJECT_ID;
+        EXPECT_TRUE(orch->createMACsecSC(
+                sc_id,
+                gSwitchId,
+                SAI_MACSEC_DIRECTION_INGRESS,
+                kFlowOid,
+                sci,
+                true,
+                true,
+                SAI_MACSEC_CIPHER_SUITE_GCM_AES_128,
+                true,
+                replay_window));
+
+        ASSERT_EQ(g_created_scs.size(), 1u);
+        EXPECT_NE(sc_id, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(sc_id, g_created_scs[0].oid);
+        const auto &attrs = g_created_scs[0].attrs;
+
+        const auto *enable_attr = find_sc_attr(attrs,
+                SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_ENABLE);
+        ASSERT_NE(enable_attr, nullptr);
+        EXPECT_TRUE(enable_attr->value.booldata);
+
+        const auto *window_attr = find_sc_attr(attrs,
+                SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_WINDOW);
+        ASSERT_NE(window_attr, nullptr);
+        EXPECT_EQ(window_attr->value.u32, replay_window);
+    }
+
+    TEST_F(MacsecOrchReplayProtectTest,
+           ingress_replay_protect_disable_on_update)
+    {
+        const uint32_t initial_replay_window = 128;
+        const uint32_t updated_replay_window = 256;
+
+        auto port = seedIngressPortForReplay(true, initial_replay_window);
+        g_sc_set_attrs.clear();
+
+        MACsecOrch::TaskArgs port_attrs = {
+            { "enable_replay_protect", "false" },
+            { "replay_window", std::to_string(updated_replay_window) },
+        };
+
+        EXPECT_TRUE(orch->updateMACsecPort(*port, port_attrs));
+        EXPECT_FALSE(port->m_enable_replay_protect);
+        EXPECT_EQ(port->m_replay_window, updated_replay_window);
+
+        ASSERT_EQ(g_sc_set_attrs.size(), 2u);
+
+        const auto *enable_set = find_sc_set_attr(
+                kIngressScOid, SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_ENABLE);
+        ASSERT_NE(enable_set, nullptr);
+        EXPECT_FALSE(enable_set->attr.value.booldata);
+
+        const auto *window_set = find_sc_set_attr(
+                kIngressScOid, SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_WINDOW);
+        ASSERT_NE(window_set, nullptr);
+        EXPECT_EQ(window_set->attr.value.u32, updated_replay_window);
+    }
+
+    TEST_F(MacsecOrchReplayProtectTest,
+           ingress_replay_protect_enable_on_update)
+    {
+        const uint32_t replay_window = 128;
+
+        auto port = seedIngressPortForReplay(false, replay_window);
+        g_sc_set_attrs.clear();
+
+        MACsecOrch::TaskArgs port_attrs = {
+            { "enable_replay_protect", "true" },
+            { "replay_window", std::to_string(replay_window) },
+        };
+
+        EXPECT_TRUE(orch->updateMACsecPort(*port, port_attrs));
+        EXPECT_TRUE(port->m_enable_replay_protect);
+        EXPECT_EQ(port->m_replay_window, replay_window);
+
+        ASSERT_EQ(g_sc_set_attrs.size(), 2u);
+
+        const auto *enable_set = find_sc_set_attr(
+                kIngressScOid, SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_ENABLE);
+        ASSERT_NE(enable_set, nullptr);
+        EXPECT_TRUE(enable_set->attr.value.booldata);
+
+        const auto *window_set = find_sc_set_attr(
+                kIngressScOid, SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_WINDOW);
+        ASSERT_NE(window_set, nullptr);
+        EXPECT_EQ(window_set->attr.value.u32, replay_window);
+    }
+
+    TEST_F(MacsecOrchReplayProtectTest,
+           ingress_replay_window_update_nonzero)
+    {
+        const uint32_t initial_replay_window = 128;
+        const uint32_t updated_replay_window = 256;
+
+        auto port = seedIngressPortForReplay(true, initial_replay_window);
+        g_sc_set_attrs.clear();
+
+        MACsecOrch::TaskArgs port_attrs = {
+            { "replay_window", std::to_string(updated_replay_window) },
+        };
+
+        EXPECT_TRUE(orch->updateMACsecPort(*port, port_attrs));
+        EXPECT_TRUE(port->m_enable_replay_protect);
+        EXPECT_EQ(port->m_replay_window, updated_replay_window);
+
+        ASSERT_EQ(g_sc_set_attrs.size(), 2u);
+
+        const auto *enable_set = find_sc_set_attr(
+                kIngressScOid, SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_ENABLE);
+        ASSERT_NE(enable_set, nullptr);
+        EXPECT_TRUE(enable_set->attr.value.booldata);
+
+        const auto *window_set = find_sc_set_attr(
+                kIngressScOid, SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_WINDOW);
+        ASSERT_NE(window_set, nullptr);
+        EXPECT_EQ(window_set->attr.value.u32, updated_replay_window);
+    }
+
+    TEST_F(MacsecOrchReplayProtectTest,
+           ingress_replay_window_update_to_zero)
+    {
+        const uint32_t initial_replay_window = 128;
+
+        auto port = seedIngressPortForReplay(true, initial_replay_window);
+        g_sc_set_attrs.clear();
+
+        MACsecOrch::TaskArgs port_attrs = {
+            { "replay_window", "0" },
+        };
+
+        EXPECT_TRUE(orch->updateMACsecPort(*port, port_attrs));
+        EXPECT_TRUE(port->m_enable_replay_protect);
+        EXPECT_EQ(port->m_replay_window, 0u);
+
+        ASSERT_EQ(g_sc_set_attrs.size(), 2u);
+
+        const auto *window_set = find_sc_set_attr(
+                kIngressScOid, SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_WINDOW);
+        ASSERT_NE(window_set, nullptr);
+        EXPECT_EQ(window_set->attr.value.u32, 0u);
+    }
+
+    TEST_F(MacsecOrchReplayProtectTest,
+           egress_sc_create_omits_replay_protection_attrs)
+    {
+        const sai_uint64_t sci = parseSciHex(kEgressSciHex);
+
+        sai_object_id_t sc_id = SAI_NULL_OBJECT_ID;
+        EXPECT_TRUE(orch->createMACsecSC(
+                sc_id,
+                gSwitchId,
+                SAI_MACSEC_DIRECTION_EGRESS,
+                kFlowOid,
+                sci,
+                true,
+                true,
+                SAI_MACSEC_CIPHER_SUITE_GCM_AES_128,
+                true,
+                128));
+
+        ASSERT_EQ(g_created_scs.size(), 1u);
+        EXPECT_NE(sc_id, SAI_NULL_OBJECT_ID);
+
+        const auto &attrs = g_created_scs[0].attrs;
+        EXPECT_EQ(find_sc_attr(attrs,
+                               SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_ENABLE),
+                  nullptr);
+        EXPECT_EQ(find_sc_attr(attrs,
+                               SAI_MACSEC_SC_ATTR_MACSEC_REPLAY_PROTECTION_WINDOW),
+                  nullptr);
     }
 }

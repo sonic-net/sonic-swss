@@ -592,4 +592,60 @@ namespace copporch_test
             ASSERT_EQ(trapGroupIdMap.size(), 1);
         }
     }
+
+    TEST_F(CoppOrchTest, TrapGroupDel_RestoresDefaultTrapToDefaultGroup)
+    {
+        const std::string trapGroupName = "queue1_group1";
+
+        MockCoppOrch coppOrch;
+
+        const auto &defaultTrapGroupMap = coppOrch.get().getTrapGroupMap();
+        const auto defaultIt = defaultTrapGroupMap.find("default");
+        ASSERT_TRUE(defaultIt != defaultTrapGroupMap.end());
+        const sai_object_id_t defaultGroupOid = defaultIt->second;
+
+        // Move ttl_error into a non-default trap group
+        {
+            auto tableKofvt = std::deque<KeyOpFieldsValuesTuple>(
+                {
+                    {
+                        trapGroupName,
+                        SET_COMMAND,
+                        {
+                            { copp_trap_action_field,   "trap"      },
+                            { copp_trap_priority_field, "1"         },
+                            { copp_queue_field,         "1"         },
+                            { copp_trap_id_list,        "ttl_error" }
+                        }
+                    }
+                }
+            );
+            coppOrch.doCoppTableTask(tableKofvt);
+
+            const auto &trapGroupMap = coppOrch.get().getTrapGroupMap();
+            const auto &cit = trapGroupMap.find(trapGroupName);
+            ASSERT_TRUE(cit != trapGroupMap.end());
+
+            const auto &trapGroupIdMap = Portal::CoppOrchInternal::getTrapGroupIdMap(coppOrch.get());
+            const auto &tit = trapGroupIdMap.find(SAI_HOSTIF_TRAP_TYPE_TTL_ERROR);
+            ASSERT_TRUE(tit != trapGroupIdMap.end());
+            EXPECT_EQ(tit->second.trap_group_obj, cit->second);
+        }
+
+        // Delete the group: ttl_error must go back to the default trap group
+        {
+            auto tableKofvt = std::deque<KeyOpFieldsValuesTuple>(
+                { { trapGroupName, DEL_COMMAND, { } } }
+            );
+            coppOrch.doCoppTableTask(tableKofvt);
+
+            const auto &trapGroupMap = coppOrch.get().getTrapGroupMap();
+            EXPECT_TRUE(trapGroupMap.find(trapGroupName) == trapGroupMap.end());
+
+            const auto &trapGroupIdMap = Portal::CoppOrchInternal::getTrapGroupIdMap(coppOrch.get());
+            const auto &tit = trapGroupIdMap.find(SAI_HOSTIF_TRAP_TYPE_TTL_ERROR);
+            ASSERT_TRUE(tit != trapGroupIdMap.end());
+            EXPECT_EQ(tit->second.trap_group_obj, defaultGroupOid);
+        }
+    }
 }
