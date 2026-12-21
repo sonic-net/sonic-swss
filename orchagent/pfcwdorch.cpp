@@ -66,6 +66,8 @@ PfcWdBaseOrch::PfcWdBaseOrch(DBConnector *db, vector<string> &tableNames):
     // STATE_DB outlives orchagent, so the entry may still hold what the
     // previous run wrote, such as HARDWARE after a restart into software mode.
     // The derived constructor writes this run's recovery mechanism.
+    // GLOBAL recovery needs the previous mode to distinguish an upgrade from a restart.
+    m_stateTable->hget(PFC_WD_STATE_KEY, PFC_WD_RECOVERY_MECHANISM, m_previousRecoveryMechanism);
     m_stateTable->del(PFC_WD_STATE_KEY);
 
     clearPreviousRunState();
@@ -123,7 +125,7 @@ task_process_status PfcWdBaseOrch::handleStartWdOnPortFailure(const Port& port)
     return task_process_status::task_need_retry;
 }
 
-bool PfcWdBaseOrch::getLosslessTcsForPort(const Port& port, set<uint8_t>& losslessTc)
+bool PfcWdBaseOrch::getLosslessTcsForPort(const Port& port, set<uint8_t>& losslessTc, bool logEmpty)
 {
     SWSS_LOG_ENTER();
 
@@ -147,7 +149,10 @@ bool PfcWdBaseOrch::getLosslessTcsForPort(const Port& port, set<uint8_t>& lossle
 
     if (losslessTc.empty())
     {
-        SWSS_LOG_NOTICE("No lossless TC found on port %s", port.m_alias.c_str());
+        if (logEmpty)
+        {
+            SWSS_LOG_NOTICE("No lossless TC found on port %s", port.m_alias.c_str());
+        }
         return false;
     }
 
@@ -206,7 +211,11 @@ void PfcWdBaseOrch::doTask(Consumer& consumer)
                     break;
                 case task_process_status::task_need_retry:
                     SWSS_LOG_INFO("Failed to process PFC watchdog %s task, retry it", op.c_str());
-                    ++it;
+                    // A newer SET for this key must wait for its DEL to finish.
+                    if (op == DEL_COMMAND)
+                        it = consumer.m_toSync.upper_bound(key);
+                    else
+                        ++it;
                     break;
                 case task_process_status::task_invalid_entry:
                     SWSS_LOG_ERROR("Failed to process PFC watchdog %s task, invalid entry", op.c_str());

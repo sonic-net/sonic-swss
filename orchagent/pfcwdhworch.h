@@ -4,6 +4,7 @@
 #include "pfcwdorch.h"
 #include "timer.h"
 #include "dbconnector.h"
+#include <memory>
 
 extern "C" {
 #include "sai.h"
@@ -30,7 +31,10 @@ class PfcWdHwOrch: public PfcWdBaseOrch
 public:
     PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
                 const vector<sai_port_stat_t> &portStatIds);
+    static std::unique_ptr<PfcWdHwOrch> createGlobal(DBConnector *db, vector<string> &tableNames,
+                                                     const vector<sai_port_stat_t> &portStatIds);
     virtual ~PfcWdHwOrch(void);
+    static bool supportsGlobalRecovery();
 
     // Implementation-specific methods
     virtual bool startWdOnPort(const Port& port, uint32_t detectionTime,
@@ -55,8 +59,33 @@ public:
     void onQueuePfcDeadlock(uint32_t count, sai_queue_deadlock_notification_data_t *data);
 
 private:
+    struct DeadlockSubscription;
+    PfcWdHwOrch(DBConnector *db, vector<string> &tableNames, const vector<sai_port_stat_t> &portStatIds,
+                std::unique_ptr<DeadlockSubscription> subscription);
+
+    bool m_globalMode = false;
+    bool m_globalRemovalPending = false;
+    DBConnector *m_configDb = nullptr;
+    struct GlobalConfig
+    {
+        bool enabled = false;
+        uint32_t detection = 0;
+        uint32_t restoration = 0;
+        PfcWdAction action = PfcWdAction::PFC_WD_ACTION_DROP;
+    };
+    GlobalConfig m_globalConfig;
+    set<string> m_globalPorts;
+    task_process_status applyGlobal(const vector<FieldValueTuple>& data);
+    task_process_status addGlobalPort(const string& name);
+    task_process_status removeGlobalPort(const string& name);
+    bool programGlobal(const GlobalConfig& config);
+    bool reconcileGlobalPorts();
+    bool disableGlobalPorts();
+    bool disableGlobalPort(const string& name);
+    void cleanupSoftwareState();
+
     // The counter types and the COUNTERS_DB access are shared with the software
-    // watchdog; see pfcwdcounters.h.
+    // watchdog.
     PfcWdQueueStats getQueueStats(const string &queueIdStr)
     {
         return PfcWdBaseOrch::getQueueStats(getCountersTable(), queueIdStr);
@@ -118,7 +147,7 @@ private:
 
     // Initialization functions
     void initializeTimerRanges();
-    void registerCallbacks();
+    void setupNotifications(std::unique_ptr<DeadlockSubscription> subscription);
     void recoverWarmReboot(DBConnector *db);
 
     // Configuration functions

@@ -1,7 +1,10 @@
+#include <sstream>
+#include "pfcwdprofile.h"
 #include "ut_helper.h"
 #include "mock_orchagent_main.h"
 #include "mock_orch_test.h"
 #include "mock_table.h"
+#include "mock_sai_capability_wrap.h"
 
 #define private public
 #define protected public
@@ -69,6 +72,7 @@ namespace pfcwdhworch_test
             void SetUp() override
             {
                 MockOrchTest::SetUp();
+                Table(m_config_db.get(), CFG_PFC_WD_TABLE_NAME).del("GLOBAL");
                 _hook_sai_queue_stats();
 
                 // Bring up ports so gPortsOrch can resolve Ethernet0 and its queues/PGs.
@@ -91,6 +95,7 @@ namespace pfcwdhworch_test
             void TearDown() override
             {
                 delete m_pfcwd_hw_orch;
+                Table(m_config_db.get(), CFG_PFC_WD_TABLE_NAME).del("GLOBAL");
                 _unhook_sai_queue_stats();
                 MockOrchTest::TearDown();
             }
@@ -141,7 +146,7 @@ namespace pfcwdhworch_test
 
             // Helper: Verify counter values match expectations
             void verifyQueueStats(sai_object_id_t queueId,
-                                 uint64_t expectedDetect, 
+                                 uint64_t expectedDetect,
                                  uint64_t expectedRestore,
                                  uint64_t expectedTxPkt,
                                  uint64_t expectedTxDropPkt,
@@ -177,12 +182,12 @@ namespace pfcwdhworch_test
             }
 
             // Helper: Verify baseline counters are stored correctly
-            void verifyBaseline(sai_object_id_t queueId, 
+            void verifyBaseline(sai_object_id_t queueId,
                                uint64_t expectedTxPkt,
                                uint64_t expectedTxDropPkt)
             {
                 ASSERT_NE(m_pfcwd_hw_orch->m_queueBaselineStats.find(queueId),
-                         m_pfcwd_hw_orch->m_queueBaselineStats.end()) 
+                         m_pfcwd_hw_orch->m_queueBaselineStats.end())
                     << "Baseline not found for queue";
 
                 auto& baseline = m_pfcwd_hw_orch->m_queueBaselineStats[queueId];
@@ -208,7 +213,7 @@ namespace pfcwdhworch_test
         // Other suites leave storm counters on this queue
         resetQueueStats(queueId);
 
-        // Setup: Populate HW counters in COUNTERS_DB
+        // Provide the TX counter samples returned by SAI.
         setQueueHwCounters(queueId, 1000, 50);
 
         // Setup: Add queue to port mapping
@@ -946,11 +951,9 @@ namespace pfcwdhworch_test
         EXPECT_EQ(getQueueStats(queueId).detectCount, 2u);
     }
 
-    // The storm writes the watchdog's own fields into the queue's COUNTERS_DB
-    // hash, so the entry existing does not mean the hardware counters have been
-    // published. A storm detected before they are must not be charged the
-    // queue's lifetime traffic on the next pass.
-    TEST_F(PfcWdHwCountersTest, InitQueueCounters_StormBeforeCountersPublish)
+    // A failed SAI read at detection leaves the queue without a baseline.
+    // The next sample must not charge the queue's lifetime traffic to this storm.
+    TEST_F(PfcWdHwCountersTest, InitQueueCounters_FirstSaiReadFails)
     {
         Port port;
         ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
@@ -992,9 +995,7 @@ namespace pfcwdhworch_test
         EXPECT_EQ(counted.txDropPkt, 5u);
     }
 
-    // The periodic pass has to reach every queue in storm, not only those that
-    // already have a baseline: a storm that began before the counters published
-    // has none, and would otherwise never get one and close with zero traffic.
+    // Poll every stormed queue, including a queue whose initial SAI read failed.
     TEST_F(PfcWdHwCountersTest, PeriodicPass_ReachesAStormWithNoBaseline)
     {
         Port port;
@@ -1202,4 +1203,735 @@ namespace pfcwdhworch_test
         }), task_process_status::task_success);
         EXPECT_FALSE(dlr_written);
     }
+    TEST(PfcWdProfileTest, GlobalCapabilityRequiresEachSetAttribute)
+    {
+        int queries = 0;
+        int failAt = -1;
+        sai_status_t result = SAI_STATUS_SUCCESS;
+        sai_cap_ut::AttrCapabilityOverrideGuard guard([&](sai_object_type_t, sai_attr_id_t,
+                                                         sai_attr_capability_t* cap, sai_status_t* status) {
+            const bool supported = queries++ != failAt;
+            cap->set_implemented = supported;
+            *status = supported ? SAI_STATUS_SUCCESS : result;
+            return true;
+        });
+        ASSERT_TRUE(PfcWdHwOrch::supportsGlobalRecovery());
+        ASSERT_EQ(5, queries);
+        for (failAt = 0; failAt < 5; ++failAt)
+        {
+            for (auto outcome : std::initializer_list<sai_status_t>{SAI_STATUS_SUCCESS, SAI_STATUS_FAILURE})
+            {
+                queries = 0;
+                result = outcome;
+                EXPECT_FALSE(PfcWdHwOrch::supportsGlobalRecovery());
+                EXPECT_EQ(failAt + 1, queries);
+            }
+        }
+    }
+
+    TEST(PfcWdProfileTest, KeyIsExplicitAndIndependentOfModelName)
+    {
+        std::istringstream enabled("# ignored\n SONIC_PFC_WD_FW_OFFLOAD = 1 \r\n");
+        EXPECT_TRUE(pfcWdGlobalProfile(enabled));
+        for (const auto& text : {"", "SONIC_PFC_WD_FW_OFFLOAD=0", "SONIC_PFC_WD_FW_OFFLOAD=yes",
+                                 "SAI_INIT_CONFIG_FILE=sai_sn6600.xml"})
+        {
+            std::istringstream disabled(text);
+            EXPECT_FALSE(pfcWdGlobalProfile(disabled));
+        }
+        EXPECT_FALSE(pfcWdGlobalProfileFile("/nonexistent/pfcwd-profile"));
+    }
+
+    TEST_F(PfcWdHwCountersTest, GlobalUnconfiguredPortDoesNotArmQueues)
+    {
+        m_pfcwd_hw_orch->m_globalMode = true;
+        EXPECT_EQ(m_pfcwd_hw_orch->createEntry("Ethernet0", {{"action", "alert"}}),
+                  task_process_status::task_success);
+        EXPECT_EQ(m_pfcwd_hw_orch->m_globalPorts.count("Ethernet0"), 1u);
+        EXPECT_TRUE(m_pfcwd_hw_orch->m_queueToPortMap.empty());
+        EXPECT_TRUE(m_pfcwd_hw_orch->m_pfcwd_ports.empty());
+        EXPECT_EQ(m_pfcwd_hw_orch->deleteEntry("Ethernet0"), task_process_status::task_success);
+        EXPECT_TRUE(m_pfcwd_hw_orch->m_globalPorts.empty());
+    }
+
+    TEST_F(PfcWdHwCountersTest, InvalidGlobalRetainsLastValues)
+    {
+        m_pfcwd_hw_orch->m_globalMode = true;
+        m_pfcwd_hw_orch->m_globalConfig.enabled = true;
+        m_pfcwd_hw_orch->m_globalConfig.detection = 200;
+        m_pfcwd_hw_orch->m_globalConfig.restoration = 400;
+        for (const vector<FieldValueTuple>& values : {
+                vector<FieldValueTuple>{{"detection_time", "20"}},
+                vector<FieldValueTuple>{{"detection_time", "0"}, {"restoration_time", "20"}},
+                vector<FieldValueTuple>{{"detection_time", "20"}, {"restoration_time", "20"}, {"action", "alert"}}})
+        {
+            EXPECT_EQ(m_pfcwd_hw_orch->createEntry("GLOBAL", values), task_process_status::task_invalid_entry);
+            EXPECT_TRUE(m_pfcwd_hw_orch->m_globalConfig.enabled);
+            EXPECT_EQ(m_pfcwd_hw_orch->m_globalConfig.detection, 200u);
+            EXPECT_EQ(m_pfcwd_hw_orch->m_globalConfig.restoration, 400u);
+        }
+    }
+
+    TEST_F(PfcWdHwCountersTest, GlobalTimerRemovalWaitsForRecovery)
+    {
+        m_pfcwd_hw_orch->m_globalMode = true;
+        m_pfcwd_hw_orch->m_globalConfig.enabled = true;
+        m_pfcwd_hw_orch->m_stormedQueues.insert(123);
+        EXPECT_EQ(m_pfcwd_hw_orch->createEntry("GLOBAL", {{"POLL_INTERVAL", "1000"}}),
+                  task_process_status::task_need_retry);
+        EXPECT_TRUE(m_pfcwd_hw_orch->m_globalConfig.enabled);
+        m_pfcwd_hw_orch->m_stormedQueues.clear();
+        EXPECT_EQ(m_pfcwd_hw_orch->createEntry("GLOBAL", {{"POLL_INTERVAL", "1000"}}),
+                  task_process_status::task_success);
+        EXPECT_FALSE(m_pfcwd_hw_orch->m_globalConfig.enabled);
+    }
+
+    TEST_F(PfcWdHwCountersTest, SoftwareCleanupPreservesOtherCounters)
+    {
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        string key = sai_serialize_object_id(port.m_queue_ids[3]);
+        m_counters_table->set(key, {{"PFC_WD_STATUS", "stormed"}, {"SAI_QUEUE_STAT_PACKETS_last", "90"},
+                                   {"SAI_QUEUE_STAT_PACKETS", "100"}});
+        m_pfcwd_hw_orch->cleanupSoftwareState();
+        string value;
+        EXPECT_FALSE(m_counters_table->hget(key, "PFC_WD_STATUS", value));
+        EXPECT_FALSE(m_counters_table->hget(key, "SAI_QUEUE_STAT_PACKETS_last", value));
+        ASSERT_TRUE(m_counters_table->hget(key, "SAI_QUEUE_STAT_PACKETS", value));
+        EXPECT_EQ(value, "100");
+    }
+
+    namespace
+    {
+        vector<pair<int32_t, uint32_t>> switchTimerWrites;
+        map<sai_object_id_t, bool> globalDldr;
+        bool failGlobalRestoration = false;
+        sai_attr_id_t failGlobalAttribute = static_cast<sai_attr_id_t>(-1);
+        int failGlobalCount = 0;
+        bool globalReadback = false;
+        sai_packet_action_t globalPacketAction = SAI_PACKET_ACTION_DROP;
+        sai_object_id_t failGlobalQueue = SAI_NULL_OBJECT_ID;
+        bool failQueueEnable = true;
+        int failQueueCount = 0;
+        sai_switch_api_t globalSwitchApi;
+        sai_queue_api_t globalQueueApi;
+        sai_switch_api_t* savedSwitch;
+        sai_queue_api_t* savedQueue;
+
+        sai_status_t setGlobalSwitch(sai_object_id_t, const sai_attribute_t* attr)
+        {
+            if (attr->id == failGlobalAttribute && failGlobalCount-- > 0) return SAI_STATUS_FAILURE;
+            if (attr->id == SAI_SWITCH_ATTR_PFC_DLR_PACKET_ACTION)
+                globalPacketAction = static_cast<sai_packet_action_t>(attr->value.s32);
+            if (attr->id == SAI_SWITCH_ATTR_PFC_TC_DLD_INTERVAL ||
+                attr->id == SAI_SWITCH_ATTR_PFC_TC_DLR_INTERVAL)
+            {
+                if (attr->id == SAI_SWITCH_ATTR_PFC_TC_DLR_INTERVAL && failGlobalRestoration)
+                {
+                    failGlobalRestoration = false;
+                    return SAI_STATUS_FAILURE;
+                }
+                EXPECT_EQ(attr->value.maplist.count, 8u);
+                for (uint32_t tc = 0; tc < attr->value.maplist.count; ++tc)
+                {
+                    EXPECT_EQ(attr->value.maplist.list[tc].key, static_cast<int32_t>(tc));
+                    EXPECT_EQ(attr->value.maplist.list[tc].value, attr->value.maplist.list[0].value);
+                }
+                switchTimerWrites.emplace_back(attr->id, attr->value.maplist.list[0].value);
+            }
+            return SAI_STATUS_SUCCESS;
+        }
+
+        sai_status_t getGlobalSwitch(sai_object_id_t, uint32_t, sai_attribute_t* attr)
+        {
+            if (!globalReadback) return SAI_STATUS_FAILURE;
+            for (uint32_t i = 0; i < attr->value.maplist.count; ++i)
+                attr->value.maplist.list[i].value += 10; // SDK granularity is diagnostic only.
+            return SAI_STATUS_SUCCESS;
+        }
+
+        sai_status_t setGlobalQueue(sai_object_id_t queue, const sai_attribute_t* attr)
+        {
+            if (attr->id != SAI_QUEUE_ATTR_ENABLE_PFC_DLDR)
+                return savedQueue->set_queue_attribute(queue, attr);
+            if (queue == failGlobalQueue && attr->value.booldata == failQueueEnable && failQueueCount-- > 0)
+                return SAI_STATUS_FAILURE;
+            globalDldr[queue] = attr->value.booldata;
+            return SAI_STATUS_SUCCESS;
+        }
+
+        struct GlobalSaiGuard
+        {
+            GlobalSaiGuard()
+            {
+                savedSwitch = sai_switch_api;
+                savedQueue = sai_queue_api;
+                globalSwitchApi = *sai_switch_api;
+                globalQueueApi = *sai_queue_api;
+                globalSwitchApi.set_switch_attribute = setGlobalSwitch;
+                globalSwitchApi.get_switch_attribute = getGlobalSwitch;
+                globalQueueApi.set_queue_attribute = setGlobalQueue;
+                sai_switch_api = &globalSwitchApi;
+                sai_queue_api = &globalQueueApi;
+                switchTimerWrites.clear(); globalDldr.clear(); failGlobalRestoration = false;
+                failGlobalAttribute = static_cast<sai_attr_id_t>(-1); failGlobalCount = 0; globalReadback = false;
+                globalPacketAction = SAI_PACKET_ACTION_DROP;
+                failGlobalQueue = SAI_NULL_OBJECT_ID; failQueueEnable = true; failQueueCount = 0;
+            }
+            ~GlobalSaiGuard()
+            {
+                sai_switch_api = savedSwitch;
+                sai_queue_api = savedQueue;
+            }
+        };
+    }
+
+    TEST_F(PfcWdHwCountersTest, GlobalProgramsSwitchTimersAndArmsOnlyConfiguredPort)
+    {
+        GlobalSaiGuard guard;
+        auto orch = m_pfcwd_hw_orch;
+        orch->m_globalMode = true;
+        orch->m_timerRangesValid = false;
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogStatus(port.m_port_id, (1 << 3) | (1 << 4)));
+        ASSERT_EQ(orch->createEntry("Ethernet0", {{"action", "alert"}}), task_process_status::task_success);
+        EXPECT_TRUE(globalDldr.empty());
+        ASSERT_EQ(orch->createEntry("GLOBAL", {{"detection_time", "20"}, {"restoration_time", "400"}}),
+                  task_process_status::task_success);
+        ASSERT_EQ(switchTimerWrites.size(), 2u);
+        EXPECT_EQ(switchTimerWrites[0].first, SAI_SWITCH_ATTR_PFC_TC_DLD_INTERVAL);
+        EXPECT_EQ(switchTimerWrites[0].second, 20u);
+        EXPECT_TRUE(globalDldr[port.m_queue_ids[3]]);
+        EXPECT_TRUE(globalDldr[port.m_queue_ids[4]]);
+        EXPECT_EQ(globalDldr.size(), 2u);
+        EXPECT_EQ(orch->deleteEntry("Ethernet0"), task_process_status::task_success);
+        EXPECT_FALSE(globalDldr[port.m_queue_ids[3]]);
+        EXPECT_FALSE(globalDldr[port.m_queue_ids[4]]);
+        EXPECT_EQ(switchTimerWrites.size(), 2u); // Port removal never clears switch timers.
+    }
+
+    TEST_F(PfcWdHwCountersTest, GlobalPartialSaiFailureRollsBackAndRetries)
+    {
+        GlobalSaiGuard guard;
+        auto orch = m_pfcwd_hw_orch;
+        orch->m_globalMode = true;
+        orch->m_timerRangesValid = false;
+        ASSERT_EQ(orch->createEntry("GLOBAL", {{"detection_time", "200"}, {"restoration_time", "400"}}),
+                  task_process_status::task_success);
+        failGlobalRestoration = true;
+        EXPECT_EQ(orch->createEntry("GLOBAL", {{"detection_time", "300"}, {"restoration_time", "600"}}),
+                  task_process_status::task_need_retry);
+        EXPECT_EQ(orch->m_globalConfig.detection, 200u);
+        EXPECT_EQ(orch->m_globalConfig.restoration, 400u);
+        EXPECT_EQ(switchTimerWrites.back().second, 400u);
+    }
+
+    TEST_F(PfcWdHwCountersTest, GlobalConstructorPublishesModeAndCleansSoftwareCounters)
+    {
+        m_pfcwd_hw_orch->getStateTable()->hset(PFC_WD_STATE_KEY, PFC_WD_RECOVERY_MECHANISM, "SOFTWARE");
+        m_counters_table->set("old-queue", {{"PFC_WD_STATUS", "operational"}, {"SAI_QUEUE_STAT_PACKETS", "100"}});
+        vector<string> tables{CFG_PFC_WD_TABLE_NAME};
+        vector<sai_port_stat_t> stats;
+        auto global = PfcWdHwOrch::createGlobal(m_config_db.get(), tables, stats);
+        ASSERT_NE(nullptr, global);
+        string value;
+        ASSERT_TRUE(global->getStateTable()->hget(PFC_WD_STATE_KEY, "HW_CAPABLE", value));
+        EXPECT_EQ(value, "GLOBAL");
+        ASSERT_TRUE(global->getStateTable()->hget(PFC_WD_STATE_KEY, PFC_WD_RECOVERY_MECHANISM, value));
+        EXPECT_EQ(value, "HARDWARE");
+        EXPECT_FALSE(m_counters_table->hget("old-queue", "PFC_WD_STATUS", value));
+        EXPECT_TRUE(m_counters_table->hget("old-queue", "SAI_QUEUE_STAT_PACKETS", value));
+    }
+
+    TEST_F(PfcWdHwCountersTest, GlobalConstructorPreservesHardwareWarmBootCounters)
+    {
+        m_pfcwd_hw_orch->getStateTable()->hset(PFC_WD_STATE_KEY, PFC_WD_RECOVERY_MECHANISM, "HARDWARE");
+        m_counters_table->set("old-queue", {{"PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED", "3"}});
+        vector<string> tables{CFG_PFC_WD_TABLE_NAME};
+        vector<sai_port_stat_t> stats;
+        auto global = PfcWdHwOrch::createGlobal(m_config_db.get(), tables, stats);
+        ASSERT_NE(nullptr, global);
+        string value;
+        ASSERT_TRUE(m_counters_table->hget("old-queue", "PFC_WD_QUEUE_STATS_DEADLOCK_DETECTED", value));
+        EXPECT_EQ(value, "3");
+    }
+
+
+    class PfcWdGlobalTest : public PfcWdHwCountersTest
+    {
+    protected:
+        unique_ptr<GlobalSaiGuard> guard;
+        Port port;
+        void SetUp() override
+        {
+            PfcWdHwCountersTest::SetUp();
+            guard = make_unique<GlobalSaiGuard>();
+            m_pfcwd_hw_orch->m_globalMode = true;
+            m_pfcwd_hw_orch->m_timerRangesValid = false;
+            ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+            ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogStatus(port.m_port_id, (1 << 3) | (1 << 4)));
+        }
+        void TearDown() override
+        {
+            guard.reset();
+            PfcWdHwCountersTest::TearDown();
+        }
+        task_process_status configure(uint32_t detection = 200, uint32_t restoration = 400,
+                                      const string& action = "drop")
+        {
+            return m_pfcwd_hw_orch->createEntry("GLOBAL", {{"detection_time", to_string(detection)},
+                {"restoration_time", to_string(restoration)}, {"action", action}});
+        }
+        void arm()
+        {
+            ASSERT_EQ(configure(), task_process_status::task_success);
+            ASSERT_EQ(m_pfcwd_hw_orch->createEntry("Ethernet0", {}), task_process_status::task_success);
+            ASSERT_TRUE(globalDldr[port.m_queue_ids[3]]);
+        }
+    };
+
+    TEST_F(PfcWdGlobalTest, FailedRangeReadClearsStaleLimitsAndKeepsGlobalRecovery)
+    {
+        auto orch = m_pfcwd_hw_orch;
+        const char* fields[] = {PFC_WD_HW_DETECTION_TIME_MIN, PFC_WD_HW_DETECTION_TIME_MAX,
+                                PFC_WD_HW_RESTORATION_TIME_MIN, PFC_WD_HW_RESTORATION_TIME_MAX};
+        for (const auto* field : fields)
+        {
+            orch->getStateTable()->hset(PFC_WD_STATE_KEY, field, "500");
+        }
+        orch->m_timerRangesValid = true;
+        orch->initializeTimerRanges();
+        EXPECT_FALSE(orch->m_timerRangesValid);
+        std::string value;
+        for (const auto* field : fields)
+        {
+            EXPECT_FALSE(orch->getStateTable()->hget(PFC_WD_STATE_KEY, field, value));
+        }
+        EXPECT_EQ(configure(20, 60000), task_process_status::task_success);
+        EXPECT_EQ(configure(19, 60000), task_process_status::task_invalid_entry);
+    }
+
+    TEST_F(PfcWdGlobalTest, ConfigDbSnapshotOverridesPartialNotificationAndHonorsHdel)
+    {
+        auto orch = m_pfcwd_hw_orch;
+        Table cfg(m_config_db.get(), CFG_PFC_WD_TABLE_NAME);
+        cfg.set("GLOBAL", {{"detection_time", "250"}, {"restoration_time", "500"}, {"action", "forward"}});
+        ASSERT_EQ(orch->createEntry("GLOBAL", {{"action", "drop"}}), task_process_status::task_success);
+        EXPECT_EQ(orch->m_globalConfig.detection, 250u);
+        EXPECT_EQ(globalPacketAction, SAI_PACKET_ACTION_FORWARD);
+        cfg.hdel("GLOBAL", "restoration_time");
+        EXPECT_EQ(orch->createEntry("GLOBAL", {{"POLL_INTERVAL", "1000"}}), task_process_status::task_invalid_entry);
+        EXPECT_EQ(orch->m_globalConfig.restoration, 500u);
+        cfg.hdel("GLOBAL", "detection_time");
+        EXPECT_EQ(orch->createEntry("GLOBAL", {}), task_process_status::task_success);
+        EXPECT_FALSE(orch->m_globalConfig.enabled);
+    }
+
+    TEST_F(PfcWdGlobalTest, RangeAndSyntaxErrorsPreserveEffectivePair)
+    {
+        auto orch = m_pfcwd_hw_orch;
+        ASSERT_EQ(configure(), task_process_status::task_success);
+        orch->m_timerRangesValid = true;
+        orch->m_detectionTimeMin = 20; orch->m_detectionTimeMax = 7500;
+        orch->m_restorationTimeMin = 20; orch->m_restorationTimeMax = 60000;
+        for (auto times : {make_pair(19u, 400u), make_pair(7501u, 400u),
+                           make_pair(200u, 19u), make_pair(200u, 60001u)})
+            EXPECT_EQ(configure(times.first, times.second), task_process_status::task_invalid_entry);
+        EXPECT_EQ(orch->createEntry("GLOBAL", {{"detection_time", "bad"}, {"restoration_time", "400"}}),
+                  task_process_status::task_invalid_entry);
+        EXPECT_EQ(orch->m_globalConfig.detection, 200u);
+        EXPECT_EQ(switchTimerWrites.size(), 2u);
+        globalReadback = true;
+        ASSERT_EQ(configure(20, 60000, "forward"), task_process_status::task_success);
+        EXPECT_EQ(orch->m_globalConfig.detection, 20u);
+        EXPECT_EQ(orch->m_globalConfig.restoration, 60000u);
+        EXPECT_EQ(globalPacketAction, SAI_PACKET_ACTION_FORWARD);
+    }
+
+    TEST_F(PfcWdGlobalTest, PacketActionFailureRollsBackAndRetryCommits)
+    {
+        ASSERT_EQ(configure(), task_process_status::task_success);
+        failGlobalAttribute = SAI_SWITCH_ATTR_PFC_DLR_PACKET_ACTION; failGlobalCount = 1;
+        EXPECT_EQ(configure(300, 600, "forward"), task_process_status::task_need_retry);
+        EXPECT_EQ(m_pfcwd_hw_orch->m_globalConfig.detection, 200u);
+        EXPECT_EQ(globalPacketAction, SAI_PACKET_ACTION_DROP);
+        EXPECT_EQ(configure(300, 600, "forward"), task_process_status::task_success);
+        EXPECT_EQ(globalPacketAction, SAI_PACKET_ACTION_FORWARD);
+    }
+
+    TEST_F(PfcWdGlobalTest, FailedUpdateAndRollbackDisarmBeforeRetry)
+    {
+        arm();
+        failGlobalAttribute = SAI_SWITCH_ATTR_PFC_TC_DLD_INTERVAL; failGlobalCount = 2;
+        EXPECT_EQ(configure(300, 600), task_process_status::task_need_retry);
+        EXPECT_FALSE(m_pfcwd_hw_orch->m_globalConfig.enabled);
+        EXPECT_TRUE(m_pfcwd_hw_orch->m_pfcwd_ports.empty());
+        EXPECT_FALSE(globalDldr[port.m_queue_ids[3]]);
+        EXPECT_FALSE(globalDldr[port.m_queue_ids[4]]);
+        EXPECT_EQ(configure(300, 600), task_process_status::task_success);
+        EXPECT_TRUE(globalDldr[port.m_queue_ids[3]]);
+    }
+
+    TEST_F(PfcWdGlobalTest, FailedRollbackRetriesPartialDisableBeforeRearmingAllQueues)
+    {
+        arm();
+        auto orch = m_pfcwd_hw_orch;
+        const auto q3 = port.m_queue_ids[3];
+        const auto q4 = port.m_queue_ids[4];
+        failGlobalAttribute = SAI_SWITCH_ATTR_PFC_TC_DLD_INTERVAL;
+        failGlobalCount = 2;
+        failGlobalQueue = q4;
+        failQueueEnable = false;
+        failQueueCount = 2;
+
+        ASSERT_EQ(configure(300, 600), task_process_status::task_need_retry);
+        EXPECT_FALSE(orch->m_globalConfig.enabled);
+        EXPECT_EQ(orch->m_pfcwd_ports.count(port.m_alias), 0u);
+        EXPECT_FALSE(globalDldr[q3]);
+        EXPECT_TRUE(globalDldr[q4]);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q3), 0u);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q4), 1u);
+
+        // Do not program the new timers while a queue still uses the old settings.
+        const auto writes = switchTimerWrites.size();
+        EXPECT_EQ(configure(300, 600), task_process_status::task_need_retry);
+        EXPECT_EQ(switchTimerWrites.size(), writes);
+        EXPECT_TRUE(globalDldr[q4]);
+
+        ASSERT_EQ(configure(300, 600), task_process_status::task_success);
+        EXPECT_EQ(orch->m_pfcwd_ports.count(port.m_alias), 1u);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q3), 1u);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q4), 1u);
+        EXPECT_TRUE(globalDldr[q3]);
+        EXPECT_TRUE(globalDldr[q4]);
+    }
+
+    TEST_F(PfcWdGlobalTest, PeriodicCleanupDisarmsResidualQueueAfterFailedRollback)
+    {
+        arm();
+        auto orch = m_pfcwd_hw_orch;
+        failGlobalAttribute = SAI_SWITCH_ATTR_PFC_TC_DLD_INTERVAL;
+        failGlobalCount = 2;
+        failGlobalQueue = port.m_queue_ids[4];
+        failQueueEnable = false;
+        failQueueCount = 1;
+        ASSERT_EQ(configure(300, 600), task_process_status::task_need_retry);
+        ASSERT_TRUE(globalDldr[failGlobalQueue]);
+
+        SelectableTimer timer(timespec{1, 0});
+        orch->doTask(timer);
+        EXPECT_FALSE(globalDldr[failGlobalQueue]);
+        EXPECT_TRUE(orch->m_queueToPortMap.empty());
+        EXPECT_FALSE(orch->m_globalConfig.enabled);
+        EXPECT_EQ(orch->m_globalPorts.count(port.m_alias), 1u);
+    }
+
+    TEST_F(PfcWdGlobalTest, FailedQueueArmIsCleanedAndPeriodicRetrySucceeds)
+    {
+        ASSERT_EQ(configure(), task_process_status::task_success);
+        failGlobalQueue = port.m_queue_ids[4]; failQueueEnable = true; failQueueCount = 1;
+        EXPECT_EQ(m_pfcwd_hw_orch->createEntry("Ethernet0", {}), task_process_status::task_need_retry);
+        EXPECT_TRUE(m_pfcwd_hw_orch->m_pfcwd_ports.empty());
+        EXPECT_TRUE(m_pfcwd_hw_orch->m_queueToPortMap.empty());
+        SelectableTimer timer(timespec{1, 0});
+        m_pfcwd_hw_orch->doTask(timer);
+        EXPECT_TRUE(globalDldr[port.m_queue_ids[3]]);
+        EXPECT_TRUE(globalDldr[port.m_queue_ids[4]]);
+    }
+
+    TEST_F(PfcWdGlobalTest, FailedQueueDisableRetainsMappingAndRemovalRetries)
+    {
+        arm();
+        auto orch = m_pfcwd_hw_orch;
+        failGlobalQueue = port.m_queue_ids[3]; failQueueEnable = false; failQueueCount = 1;
+        EXPECT_EQ(orch->deleteEntry("Ethernet0"), task_process_status::task_need_retry);
+        EXPECT_EQ(orch->m_queueToPortMap.count(port.m_queue_ids[3]), 1u);
+        EXPECT_EQ(orch->m_globalPorts.count("Ethernet0"), 1u);
+        EXPECT_EQ(orch->deleteEntry("Ethernet0"), task_process_status::task_success);
+        EXPECT_TRUE(orch->m_queueToPortMap.empty());
+        EXPECT_EQ(orch->m_globalPorts.count("Ethernet0"), 0u);
+    }
+
+    TEST_F(PfcWdGlobalTest, GlobalRemovalRetriesFailedDisableThenStopsEveryPort)
+    {
+        arm();
+        auto orch = m_pfcwd_hw_orch;
+        Port other;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", other));
+        ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogStatus(other.m_port_id, 1 << 3));
+        ASSERT_EQ(orch->createEntry("Ethernet4", {}), task_process_status::task_success);
+        failGlobalQueue = port.m_queue_ids[3]; failQueueEnable = false; failQueueCount = 1;
+        EXPECT_EQ(orch->deleteEntry("GLOBAL"), task_process_status::task_need_retry);
+        EXPECT_TRUE(orch->m_globalConfig.enabled);
+        EXPECT_EQ(orch->deleteEntry("GLOBAL"), task_process_status::task_success);
+        EXPECT_TRUE(orch->m_queueToPortMap.empty());
+        EXPECT_FALSE(orch->m_globalConfig.enabled);
+        EXPECT_FALSE(globalDldr[other.m_queue_ids[3]]);
+    }
+
+    TEST_F(PfcWdGlobalTest, RestoreGlobalTimersBeforeRemovalRetryRearmsEveryQueue)
+    {
+        arm();
+        auto orch = m_pfcwd_hw_orch;
+        const auto q3 = port.m_queue_ids[3];
+        const auto q4 = port.m_queue_ids[4];
+        failGlobalQueue = q4;
+        failQueueEnable = false;
+        failQueueCount = 2;
+
+        ASSERT_EQ(orch->deleteEntry("GLOBAL"), task_process_status::task_need_retry);
+        ASSERT_FALSE(globalDldr[q3]);
+        ASSERT_TRUE(globalDldr[q4]);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q3), 0u);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q4), 1u);
+
+        // The pending DEL reads the restored timer pair from CONFIG_DB.
+        Table cfg(m_config_db.get(), CFG_PFC_WD_TABLE_NAME);
+        cfg.set("GLOBAL", {{"detection_time", "200"}, {"restoration_time", "400"}, {"action", "drop"}});
+        EXPECT_EQ(orch->deleteEntry("GLOBAL"), task_process_status::task_need_retry);
+        EXPECT_FALSE(globalDldr[q3]);
+        EXPECT_TRUE(globalDldr[q4]);
+        ASSERT_EQ(orch->deleteEntry("GLOBAL"), task_process_status::task_success);
+        EXPECT_TRUE(globalDldr[q3]);
+        EXPECT_TRUE(globalDldr[q4]);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q3), 1u);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q4), 1u);
+        EXPECT_EQ(orch->m_pfcwd_ports.count(port.m_alias), 1u);
+    }
+
+    TEST_F(PfcWdGlobalTest, PartialGlobalRemovalDoesNotRearmPortsOnTimer)
+    {
+        arm();
+        auto orch = m_pfcwd_hw_orch;
+        Port other;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", other));
+        ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogStatus(other.m_port_id, 1 << 3));
+        ASSERT_EQ(orch->createEntry(other.m_alias, {}), task_process_status::task_success);
+        failGlobalQueue = port.m_queue_ids[4];
+        failQueueEnable = false;
+        failQueueCount = 1;
+        ASSERT_EQ(orch->deleteEntry("GLOBAL"), task_process_status::task_need_retry);
+        ASSERT_FALSE(globalDldr[other.m_queue_ids[3]]);
+
+        SelectableTimer timer(timespec{1, 0});
+        orch->doTask(timer);
+        EXPECT_FALSE(globalDldr[other.m_queue_ids[3]]);
+        EXPECT_FALSE(globalDldr[port.m_queue_ids[3]]);
+        ASSERT_EQ(configure(300, 600), task_process_status::task_success);
+        EXPECT_EQ(orch->m_globalConfig.detection, 300u);
+        EXPECT_EQ(orch->m_globalConfig.restoration, 600u);
+        EXPECT_TRUE(globalDldr[port.m_queue_ids[3]]);
+        EXPECT_TRUE(globalDldr[port.m_queue_ids[4]]);
+        EXPECT_TRUE(globalDldr[other.m_queue_ids[3]]);
+        EXPECT_EQ(orch->m_queueToPortMap.size(), 3u);
+    }
+
+    TEST_F(PfcWdGlobalTest, InvalidPortAndUnavailableLosslessQueuesDoNotArm)
+    {
+        auto orch = m_pfcwd_hw_orch;
+        ASSERT_EQ(configure(), task_process_status::task_success);
+        EXPECT_EQ(orch->createEntry("not-a-port", {}), task_process_status::task_invalid_entry);
+        Port nonphy("test-vlan", Port::VLAN);
+        gPortsOrch->setPort(nonphy.m_alias, nonphy);
+        EXPECT_EQ(orch->createEntry(nonphy.m_alias, {}), task_process_status::task_invalid_entry);
+        ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogStatus(port.m_port_id, 0));
+        EXPECT_EQ(orch->createEntry("Ethernet0", {}), task_process_status::task_need_retry);
+        EXPECT_TRUE(globalDldr.empty());
+        orch->m_globalPorts.insert("disappeared-port");
+        EXPECT_FALSE(orch->reconcileGlobalPorts());
+        orch->m_globalPorts.erase("disappeared-port");
+        ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogStatus(port.m_port_id, 1 << 3));
+        EXPECT_TRUE(orch->reconcileGlobalPorts());
+        EXPECT_TRUE(globalDldr[port.m_queue_ids[3]]);
+    }
+
+    TEST_F(PfcWdGlobalTest, StormDefersTimerChangeAndPortDeleteWithoutTouchingSai)
+    {
+        arm();
+        auto orch = m_pfcwd_hw_orch;
+        auto q = port.m_queue_ids[3];
+        sai_queue_deadlock_notification_data_t event{};
+        event.queue_id = q; event.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+        setQueueHwCounters(q, 100, 2);
+        orch->onQueuePfcDeadlock(1, &event);
+        EXPECT_EQ(configure(300, 600), task_process_status::task_need_retry);
+        EXPECT_EQ(orch->deleteEntry("Ethernet0"), task_process_status::task_need_retry);
+        EXPECT_EQ(switchTimerWrites.size(), 2u);
+
+        // TC3 is still in a storm even after it leaves the PFC mask.
+        ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogStatus(port.m_port_id, 1 << 4));
+        EXPECT_EQ(orch->deleteEntry("Ethernet0"), task_process_status::task_need_retry);
+        EXPECT_EQ(orch->m_stormedQueues.count(q), 1u);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q), 1u);
+        EXPECT_TRUE(globalDldr[q]);
+        EXPECT_TRUE(globalDldr[port.m_queue_ids[4]]);
+
+        event.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED;
+        orch->onQueuePfcDeadlock(1, &event);
+        EXPECT_TRUE(orch->m_stormedQueues.empty());
+        EXPECT_EQ(configure(300, 600), task_process_status::task_success);
+        EXPECT_EQ(orch->deleteEntry("Ethernet0"), task_process_status::task_success);
+        EXPECT_FALSE(globalDldr[q]);
+        EXPECT_FALSE(globalDldr[port.m_queue_ids[4]]);
+        EXPECT_TRUE(orch->m_queueToPortMap.empty());
+        // A delayed SAI notification after teardown cannot restore the queue entry.
+        event.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+        orch->onQueuePfcDeadlock(1, &event);
+        EXPECT_TRUE(orch->m_stormedQueues.empty());
+    }
+
+    TEST_F(PfcWdGlobalTest, PortDeleteWaitsOnlyForItsOwnLastMappedStorm)
+    {
+        arm();
+        auto orch = m_pfcwd_hw_orch;
+        Port other;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", other));
+        ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogStatus(other.m_port_id, 1 << 3));
+        ASSERT_EQ(orch->createEntry(other.m_alias, {}), task_process_status::task_success);
+
+        sai_queue_deadlock_notification_data_t events[2]{};
+        for (size_t i = 0; i < 2; ++i)
+        {
+            events[i].queue_id = port.m_queue_ids[3 + i];
+            events[i].event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+            setQueueHwCounters(events[i].queue_id, 100, 2);
+        }
+        orch->onQueuePfcDeadlock(2, events);
+        ASSERT_EQ(orch->m_stormedQueues.size(), 2u);
+        ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogStatus(port.m_port_id, 0));
+
+        EXPECT_EQ(orch->deleteEntry(other.m_alias), task_process_status::task_success);
+        EXPECT_FALSE(globalDldr[other.m_queue_ids[3]]);
+        events[0].event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED;
+        orch->onQueuePfcDeadlock(1, &events[0]);
+        EXPECT_EQ(orch->deleteEntry(port.m_alias), task_process_status::task_need_retry);
+        EXPECT_TRUE(globalDldr[events[0].queue_id]);
+        EXPECT_TRUE(globalDldr[events[1].queue_id]);
+        EXPECT_EQ(orch->m_stormedQueues.count(events[1].queue_id), 1u);
+
+        events[1].event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED;
+        orch->onQueuePfcDeadlock(1, &events[1]);
+        EXPECT_EQ(orch->deleteEntry(port.m_alias), task_process_status::task_success);
+        EXPECT_TRUE(orch->m_queueToPortMap.empty());
+        EXPECT_FALSE(globalDldr[events[0].queue_id]);
+        EXPECT_FALSE(globalDldr[events[1].queue_id]);
+    }
+
+    TEST_F(PfcWdGlobalTest, PortSetWaitsForStormDeferredDeleteWithoutBlockingOtherPorts)
+    {
+        arm();
+        auto orch = m_pfcwd_hw_orch;
+        auto consumer = dynamic_cast<Consumer*>(orch->getConsumerBase(CFG_PFC_WD_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        const auto q3 = port.m_queue_ids[3];
+        const auto q4 = port.m_queue_ids[4];
+        Port other;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", other));
+        ASSERT_TRUE(gPortsOrch->setPortPfcWatchdogStatus(other.m_port_id, 1 << 3));
+
+        sai_queue_deadlock_notification_data_t event{};
+        event.queue_id = q3;
+        event.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED;
+        setQueueHwCounters(q3, 100, 2);
+        orch->onQueuePfcDeadlock(1, &event);
+        ASSERT_EQ(orch->m_stormedQueues.count(q3), 1u);
+
+        consumer->addToSync(KeyOpFieldsValuesTuple{port.m_alias, DEL_COMMAND, {}});
+        orch->PfcWdBaseOrch::doTask(*consumer);
+        ASSERT_EQ(consumer->m_toSync.count(port.m_alias), 1u);
+
+        // Restore this port before recovery and enable another port in the same batch.
+        const vector<FieldValueTuple> fields{{"detection_time", "200"}, {"action", "drop"}};
+        consumer->addToSync(KeyOpFieldsValuesTuple{port.m_alias, SET_COMMAND, fields});
+        consumer->addToSync(KeyOpFieldsValuesTuple{other.m_alias, SET_COMMAND, fields});
+        orch->PfcWdBaseOrch::doTask(*consumer);
+        EXPECT_EQ(consumer->m_toSync.count(port.m_alias), 2u);
+        EXPECT_EQ(consumer->m_toSync.count(other.m_alias), 0u);
+        EXPECT_TRUE(globalDldr[other.m_queue_ids[3]]);
+        EXPECT_TRUE(globalDldr[q3]);
+        EXPECT_TRUE(globalDldr[q4]);
+
+        event.event = SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED;
+        orch->onQueuePfcDeadlock(1, &event);
+        orch->PfcWdBaseOrch::doTask(*consumer);
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        EXPECT_EQ(orch->m_globalPorts.count(port.m_alias), 1u);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q3), 1u);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q4), 1u);
+        EXPECT_TRUE(globalDldr[q3]);
+        EXPECT_TRUE(globalDldr[q4]);
+    }
+
+    TEST_F(PfcWdGlobalTest, PortSetWaitsForFailedQueueDisable)
+    {
+        arm();
+        auto orch = m_pfcwd_hw_orch;
+        auto consumer = dynamic_cast<Consumer*>(orch->getConsumerBase(CFG_PFC_WD_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        const auto q3 = port.m_queue_ids[3];
+        const auto q4 = port.m_queue_ids[4];
+        failGlobalQueue = q4;
+        failQueueEnable = false;
+        failQueueCount = 1;
+
+        consumer->addToSync(KeyOpFieldsValuesTuple{port.m_alias, DEL_COMMAND, {}});
+        consumer->addToSync(KeyOpFieldsValuesTuple{port.m_alias, SET_COMMAND, {{"action", "drop"}}});
+        orch->PfcWdBaseOrch::doTask(*consumer);
+        EXPECT_EQ(consumer->m_toSync.count(port.m_alias), 2u);
+        EXPECT_FALSE(globalDldr[q3]);
+        EXPECT_TRUE(globalDldr[q4]);
+
+        orch->PfcWdBaseOrch::doTask(*consumer);
+        EXPECT_TRUE(consumer->m_toSync.empty());
+        EXPECT_EQ(orch->m_queueToPortMap.count(q3), 1u);
+        EXPECT_EQ(orch->m_queueToPortMap.count(q4), 1u);
+        EXPECT_TRUE(globalDldr[q3]);
+        EXPECT_TRUE(globalDldr[q4]);
+    }
+
+    TEST_F(PfcWdGlobalTest, GlobalPortIgnoresBigRedSwitch)
+    {
+        arm();
+        const auto queue = port.m_queue_ids[3];
+        Table config(m_config_db.get(), CFG_PFC_WD_TABLE_NAME);
+        config.set("GLOBAL", {{"detection_time", "200"}, {"restoration_time", "400"}, {"BIG_RED_SWITCH", "enable"}});
+        EXPECT_EQ(m_pfcwd_hw_orch->createEntry("GLOBAL", {{"BIG_RED_SWITCH", "enable"}}),
+                  task_process_status::task_success);
+        EXPECT_TRUE(globalDldr[queue]);
+    }
+
+    TEST_F(PfcWdGlobalTest, SoftwareCleanupRemovesStormTablesAndPortLuaFields)
+    {
+        Table instorm(m_app_db.get(), "PFC_WD_TABLE_INSTORM");
+        Table swstate(m_state_db.get(), "PFC_WD_SW_STATE_TABLE");
+        instorm.set("Ethernet0", {{"state", "stormed"}});
+        swstate.set("Ethernet0|3", {{"state", "stormed"}});
+        m_counters_table->set("old-port", {{"SAI_PORT_STAT_PFC_3_RX_PKTS_last", "1"},
+            {"SAI_PORT_STAT_PFC_3_RX_PKTS", "2"}, {"SAI_QUEUE_ATTR_PAUSE_STATUS_last", "true"},
+            {"PFC_STAT_HISTORY", "disable"}});
+        DBConnector flexDb("FLEX_COUNTER_DB", 0);
+        Table flexTable(&flexDb, FLEX_COUNTER_TABLE);
+        Table flexGroup(&flexDb, FLEX_COUNTER_GROUP_TABLE);
+        flexTable.set("PFC_WD:oid:0x100000000001a", {{"PORT_COUNTER_ID_LIST", "SAI_PORT_STAT_PFC_3_RX_PKTS"}});
+        flexTable.set("PFC_WD:oid:0x150000000016ae", {{"QUEUE_COUNTER_ID_LIST", "SAI_QUEUE_STAT_PACKETS"}});
+        flexTable.set("PORT_STAT_COUNTER:oid:0x100000000001a", {{"PORT_COUNTER_ID_LIST", "SAI_PORT_STAT_IF_IN_OCTETS"}});
+        flexGroup.set("PFC_WD", {{"POLL_INTERVAL", "200"}, {"FLEX_COUNTER_STATUS", "enable"}});
+        flexGroup.set("PORT_STAT_COUNTER", {{"POLL_INTERVAL", "1000"}, {"FLEX_COUNTER_STATUS", "enable"}});
+        m_pfcwd_hw_orch->cleanupSoftwareState();
+        vector<FieldValueTuple> values;
+        EXPECT_FALSE(instorm.get("Ethernet0", values));
+        EXPECT_FALSE(swstate.get("Ethernet0|3", values));
+        EXPECT_FALSE(flexTable.get("PFC_WD:oid:0x100000000001a", values));
+        EXPECT_FALSE(flexTable.get("PFC_WD:oid:0x150000000016ae", values));
+        EXPECT_TRUE(flexTable.get("PORT_STAT_COUNTER:oid:0x100000000001a", values));
+        EXPECT_FALSE(flexGroup.get("PFC_WD", values));
+        EXPECT_TRUE(flexGroup.get("PORT_STAT_COUNTER", values));
+        string value;
+        EXPECT_FALSE(m_counters_table->hget("old-port", "SAI_PORT_STAT_PFC_3_RX_PKTS_last", value));
+        EXPECT_FALSE(m_counters_table->hget("old-port", "SAI_QUEUE_ATTR_PAUSE_STATUS_last", value));
+        EXPECT_FALSE(m_counters_table->hget("old-port", "PFC_STAT_HISTORY", value));
+        EXPECT_TRUE(m_counters_table->hget("old-port", "SAI_PORT_STAT_PFC_3_RX_PKTS", value));
+    }
+
 }

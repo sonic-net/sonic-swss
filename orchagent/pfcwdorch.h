@@ -181,7 +181,7 @@ protected:
     // ========================================================================
 
     // Get lossless TCs for a port based on PFC mask
-    bool getLosslessTcsForPort(const Port& port, set<uint8_t>& losslessTc);
+    bool getLosslessTcsForPort(const Port& port, set<uint8_t>& losslessTc, bool logEmpty = true);
 
     // Report PFC storm event
     void report_pfc_storm(sai_object_id_t queueId, sai_object_id_t portId,
@@ -210,6 +210,7 @@ protected:
         return counterIdSet;
     }
 
+    string m_previousRecoveryMechanism;
     string m_platform = "";
     shared_ptr<FlexCounterTaggedCachedManager<sai_object_type_t>> m_pfcwdFlexCounterManager;
 

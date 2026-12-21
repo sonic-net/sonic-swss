@@ -19,9 +19,61 @@ extern sai_queue_api_t* sai_queue_api;
 extern SwitchOrch *gSwitchOrch;
 extern PortsOrch *gPortsOrch;
 
+// Subscribe before registering the SAI callback so that early notifications
+// can wait in Redis until orchagent starts processing events.
+struct PfcWdHwOrch::DeadlockSubscription
+{
+    std::shared_ptr<DBConnector> db = std::make_shared<DBConnector>("ASIC_DB", 0);
+    std::unique_ptr<swss::NotificationConsumer> consumer =
+        std::make_unique<swss::NotificationConsumer>(db.get(), "NOTIFICATIONS");
+
+    DeadlockSubscription()
+    {
+        consumer->setOpAllowList({SAI_SWITCH_NOTIFICATION_NAME_QUEUE_PFC_DEADLOCK});
+        consumer->setStatsLabel("PfcWdHwOrch:" SAI_SWITCH_NOTIFICATION_NAME_QUEUE_PFC_DEADLOCK);
+    }
+};
+
+static bool registerDeadlockCallback()
+{
+    sai_attribute_t attr{};
+    attr.id = SAI_SWITCH_ATTR_QUEUE_PFC_DEADLOCK_NOTIFY;
+    attr.value.ptr = reinterpret_cast<void *>(on_queue_pfc_deadlock);
+    const auto status = sai_switch_api->set_switch_attribute(gSwitchId, &attr);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("Failed to register PFC deadlock notification callback (status: %d)", status);
+        return false;
+    }
+    SWSS_LOG_NOTICE("Registered PFC deadlock notification callback");
+    return true;
+}
+
+std::unique_ptr<PfcWdHwOrch> PfcWdHwOrch::createGlobal(
+        DBConnector *db, vector<string> &tableNames, const vector<sai_port_stat_t> &portStatIds)
+{
+    // The base constructor clears the previous recovery state. Keep it intact
+    // if SAI cannot notify us of storms and recoveries.
+    auto subscription = std::make_unique<DeadlockSubscription>();
+    if (!registerDeadlockCallback())
+        return nullptr;
+
+    return std::unique_ptr<PfcWdHwOrch>(
+        new PfcWdHwOrch(db, tableNames, portStatIds, std::move(subscription)));
+}
+
 PfcWdHwOrch::PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
                          const vector<sai_port_stat_t> &portStatIds):
+    PfcWdHwOrch(db, tableNames, portStatIds, nullptr)
+{
+}
+
+PfcWdHwOrch::PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
+                         const vector<sai_port_stat_t> &portStatIds,
+                         std::unique_ptr<DeadlockSubscription> subscription):
     PfcWdBaseOrch(db, tableNames),
+    m_globalMode(subscription != nullptr),
+    m_configDb(db),
     c_portStatIds(portStatIds),
     m_detectionTimeMin(0),
     m_detectionTimeMax(0),
@@ -31,6 +83,15 @@ PfcWdHwOrch::PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
 {
     SWSS_LOG_ENTER();
 
+    if (m_globalMode)
+    {
+        if (m_previousRecoveryMechanism != PFC_WD_RECOVERY_HARDWARE)
+        {
+            cleanupSoftwareState();
+        }
+        updateStateTable("HW_CAPABLE", "GLOBAL");
+    }
+
     // Mark hardware watchdog recovery in STATE_DB
     this->updateStateTable(PFC_WD_RECOVERY_MECHANISM, PFC_WD_RECOVERY_HARDWARE);
     this->updateDlrPacketActionInStateTable();
@@ -38,7 +99,7 @@ PfcWdHwOrch::PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
     SWSS_LOG_NOTICE("Initializing hardware-based PFC watchdog");
 
     initializeTimerRanges();
-    registerCallbacks();
+    setupNotifications(std::move(subscription));
     recoverWarmReboot(db);
 
     SWSS_LOG_NOTICE("Hardware-based PFC watchdog initialization complete");
@@ -101,6 +162,13 @@ void PfcWdHwOrch::initializeTimerRanges()
     }
     else
     {
+        if (m_globalMode)
+        {
+            m_timerRangesValid = false;
+            for (const auto field : {PFC_WD_HW_DETECTION_TIME_MIN, PFC_WD_HW_DETECTION_TIME_MAX,
+                                     PFC_WD_HW_RESTORATION_TIME_MIN, PFC_WD_HW_RESTORATION_TIME_MAX})
+                getStateTable()->hdel(PFC_WD_STATE_KEY, field);
+        }
         // Without the ranges the configured times cannot be checked against
         // the hardware, so they are accepted as given and SAI reports any
         // value it will not take.
@@ -110,48 +178,30 @@ void PfcWdHwOrch::initializeTimerRanges()
     }
 }
 
-void PfcWdHwOrch::registerCallbacks()
+void PfcWdHwOrch::setupNotifications(std::unique_ptr<DeadlockSubscription> subscription)
 {
     SWSS_LOG_ENTER();
 
-    bool supported = gSwitchOrch->querySwitchCapability(SAI_OBJECT_TYPE_SWITCH, SAI_SWITCH_ATTR_QUEUE_PFC_DEADLOCK_NOTIFY);
-    if (supported)
+    if (!subscription)
     {
-        /* The SAI notification runs on a libsairedis thread, so it is forwarded to
-         * the ASIC_DB NOTIFICATIONS channel and consumed here on the orchagent
-         * thread instead, keeping the watchdog state single-threaded. */
-        m_notificationsDb = make_shared<DBConnector>("ASIC_DB", 0);
-        m_deadlockNotificationConsumer = new swss::NotificationConsumer(
-            m_notificationsDb.get(), "NOTIFICATIONS");
-        m_deadlockNotificationConsumer->setOpAllowList({SAI_SWITCH_NOTIFICATION_NAME_QUEUE_PFC_DEADLOCK});
-        m_deadlockNotificationConsumer->setStatsLabel("PfcWdHwOrch:" SAI_SWITCH_NOTIFICATION_NAME_QUEUE_PFC_DEADLOCK);
-        auto deadlockNotifier = new Notifier(m_deadlockNotificationConsumer, this,
-                                             "PFC_WD_HW_DEADLOCK_NOTIFICATIONS");
-        Orch::addExecutor(deadlockNotifier);
-
-        auto interv = timespec { .tv_sec = PFC_WD_COUNTER_POLL_TIMEOUT_SEC, .tv_nsec = 0 };
-        auto timer = new SelectableTimer(interv);
-        Orch::addExecutor(new ExecutableTimer(timer, this, "PFC_WD_HW_COUNTERS_POLL"));
-        timer->start();
-
-        sai_attribute_t attr;
-        attr.id = SAI_SWITCH_ATTR_QUEUE_PFC_DEADLOCK_NOTIFY;
-        attr.value.ptr = (void *)on_queue_pfc_deadlock;   // forwards to ASIC_DB NOTIFICATIONS
-
-        sai_status_t status = sai_switch_api->set_switch_attribute(gSwitchId, &attr);
-        if (status != SAI_STATUS_SUCCESS)
+        // Per-port hardware recovery keeps its existing optional callback.
+        if (!gSwitchOrch->querySwitchCapability(SAI_OBJECT_TYPE_SWITCH, SAI_SWITCH_ATTR_QUEUE_PFC_DEADLOCK_NOTIFY))
         {
-            SWSS_LOG_ERROR("Failed to register PFC deadlock notification callback (status: %d)", status);
+            SWSS_LOG_NOTICE("PFC deadlock notification not supported by hardware");
+            return;
         }
-        else
-        {
-            SWSS_LOG_NOTICE("Registered PFC deadlock notification callback");
-        }
+        subscription = std::make_unique<DeadlockSubscription>();
+        registerDeadlockCallback();
     }
-    else
-    {
-        SWSS_LOG_NOTICE("PFC deadlock notification not supported by hardware");
-    }
+
+    m_notificationsDb = std::move(subscription->db);
+    m_deadlockNotificationConsumer = subscription->consumer.release();
+    Orch::addExecutor(new Notifier(m_deadlockNotificationConsumer, this, "PFC_WD_HW_DEADLOCK_NOTIFICATIONS"));
+
+    auto interv = timespec { .tv_sec = PFC_WD_COUNTER_POLL_TIMEOUT_SEC, .tv_nsec = 0 };
+    auto timer = new SelectableTimer(interv);
+    Orch::addExecutor(new ExecutableTimer(timer, this, "PFC_WD_HW_COUNTERS_POLL"));
+    timer->start();
 }
 
 void PfcWdHwOrch::recoverWarmReboot(DBConnector *db)
@@ -215,6 +265,10 @@ void PfcWdHwOrch::onQueuePfcDeadlock(uint32_t count, sai_queue_deadlock_notifica
     for (uint32_t i = 0; i < count; i++)
     {
         auto& notification = data[i];
+        if (m_globalMode && m_queueToPortMap.count(notification.queue_id) == 0)
+        {
+            continue;
+        }
 
         // Look up port information for this queue
         sai_object_id_t port_id = 0;
@@ -297,6 +351,11 @@ void PfcWdHwOrch::onQueuePfcDeadlock(uint32_t count, sai_queue_deadlock_notifica
 task_process_status PfcWdHwOrch::createEntry(const string& key, const vector<FieldValueTuple>& data)
 {
     SWSS_LOG_ENTER();
+
+    if (m_globalMode)
+    {
+        return key == PFC_WD_GLOBAL ? applyGlobal(data) : addGlobalPort(key);
+    }
 
     // GLOBAL configuration not supported for hardware watchdog
     if (key == PFC_WD_GLOBAL)
@@ -515,6 +574,11 @@ task_process_status PfcWdHwOrch::createEntry(const string& key, const vector<Fie
 task_process_status PfcWdHwOrch::deleteEntry(const string& key)
 {
     SWSS_LOG_ENTER();
+
+    if (m_globalMode)
+    {
+        return key == PFC_WD_GLOBAL ? applyGlobal({}) : removeGlobalPort(key);
+    }
 
     // GLOBAL is a config key, not a port, and createEntry already special-cases it.
     // Short-circuit before the port lookup so a routine DEL of PFC_WD|GLOBAL does not
@@ -1171,6 +1235,11 @@ void PfcWdHwOrch::doTask(SelectableTimer &timer)
 {
     SWSS_LOG_ENTER();
 
+    if (m_globalMode)
+    {
+        reconcileGlobalPorts();
+    }
+
     for (auto queueId : m_stormedQueues)
     {
         updateQueueCounters(sai_serialize_object_id(queueId), queueId, true);
@@ -1225,4 +1294,3 @@ bool PfcWdHwOrch::isPortInStormedState(const Port& port)
 
     return false;
 }
-
