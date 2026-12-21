@@ -240,6 +240,10 @@ void FlexCounterOrch::doTask(Consumer &consumer)
                     {
                         setPortSecondaryPollFactor(flexCounterGroupMap[key], value);
                     }
+                    else
+                    {
+                        SWSS_LOG_NOTICE("Unsupported field %s for %s", field.c_str(), key.c_str());
+                    }
                 }
                 else if (field == BULK_CHUNK_SIZE_FIELD)
                 {
