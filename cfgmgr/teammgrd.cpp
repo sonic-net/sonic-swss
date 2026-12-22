@@ -29,7 +29,7 @@ void sig_handler(int signo)
 
 int main(int argc, char **argv)
 {
-    Logger::linkToDbNative("teammgrd");
+    Logger::linkToDbNative("teammgrd", "NOTICE", true);
     SWSS_LOG_ENTER();
 
     SWSS_LOG_NOTICE("--- Starting teammrgd ---");
@@ -46,20 +46,30 @@ int main(int argc, char **argv)
     try
     {
         DBConnector conf_db("CONFIG_DB", 0);
-        DBConnector app_db("APPL_DB", 0);
-        DBConnector state_db("STATE_DB", 0);
+        DBConnector app_db("APPL_DB", 0, false, "", true);
+        DBConnector state_db("STATE_DB", 0, false, "", true);
 
-        WarmStart::initialize("teammgrd", "teamd");
+        WarmStart::initialize("teammgrd", "teamd", 0, false, true);
         WarmStart::checkWarmStart("teammgrd", "teamd");
 
         TableConnector conf_lag_table(&conf_db, CFG_LAG_TABLE_NAME);
         TableConnector conf_lag_member_table(&conf_db, CFG_LAG_MEMBER_TABLE_NAME);
         TableConnector state_port_table(&state_db, STATE_PORT_TABLE_NAME);
+        /* MACsec data-plane state written by macsecorch: drives each member's
+         * teamd runner.macsec_gate so a member whose MACsec session is down is
+         * pulled out of the LAG distributor by teamd itself.
+         * SubscriberStateTable replays the rows already in STATE_DB as SETs.
+         * doLagTask then re-evaluates each member once that LAG is in
+         * m_lagList, including a member already enslaved across warm start. */
+        TableConnector state_macsec_ingress_sa_table(&state_db, STATE_MACSEC_INGRESS_SA_TABLE_NAME);
+        TableConnector state_macsec_port_table(&state_db, STATE_MACSEC_PORT_TABLE_NAME);
 
         vector<TableConnector> tables = {
             conf_lag_table,
             conf_lag_member_table,
-            state_port_table
+            state_port_table,
+            state_macsec_ingress_sa_table,
+            state_macsec_port_table
         };
 
         TeamMgr teammgr(&conf_db, &app_db, &state_db, tables);

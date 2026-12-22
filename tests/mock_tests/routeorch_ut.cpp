@@ -17,6 +17,7 @@
 #include "mock_response_publisher.h"
 #include "mock_sai_api.h"
 #include "bulker.h"
+#include "swssnet.h"
 
 extern string gMySwitchType;
 extern bool gEnableFibSuppress;
@@ -998,6 +999,65 @@ namespace routeorch_test
         gMockResponsePublisher.reset();
     }
 
+    TEST_F(RouteOrchTest, RouteOrchNhgSingleIntfNexthop)
+    {
+        const string group = "nhg_intf";
+        const string alias = "Ethernet4";
+        const string prefix = "10.4.0.0/24";
+        const string linkLocalPrefix = "169.254.0.0/16";
+        const string ip2mePrefix = "11.0.0.1/32";
+        auto *groupConsumer = dynamic_cast<Consumer *>(gNhgOrch->getExecutor(APP_NEXTHOP_GROUP_TABLE_NAME));
+        auto *routeConsumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        ASSERT_NE(groupConsumer, nullptr);
+        ASSERT_NE(routeConsumer, nullptr);
+
+        std::deque<KeyOpFieldsValuesTuple> groups{{group, "SET", {{"nexthop", "0.0.0.0"}, {"ifname", alias}}}};
+        groupConsumer->addToSync(groups);
+        static_cast<Orch *>(gNhgOrch)->doTask();
+        EXPECT_TRUE(gNhgOrch->hasNhg(group));
+
+        std::deque<KeyOpFieldsValuesTuple> routes{{prefix, "SET", {{"nexthop_group", group}}}};
+        routeConsumer->addToSync(routes);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+
+        sai_route_entry_t route{};
+        route.switch_id = gSwitchId;
+        route.vr_id = gVirtualRouterId;
+        copy(route.destination, IpPrefix(prefix));
+        sai_attribute_t attr{};
+        attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+        EXPECT_EQ(old_sai_route_api->get_route_entry_attribute(&route, 1, &attr), SAI_STATUS_SUCCESS);
+        const auto rifId = gIntfsOrch->getRouterIntfsId(alias);
+        EXPECT_NE(rifId, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(attr.value.oid, rifId);
+
+        // Keep the interface's IP-to-me route and skip programming the link-local route.
+        gEnableFibSuppress = true;
+        gMockResponsePublisher = std::make_unique<MockResponsePublisher>();
+        EXPECT_CALL(*gMockResponsePublisher, publish(APP_ROUTE_TABLE_NAME, ip2mePrefix,
+                    std::vector<FieldValueTuple>{{"protocol", "bgp"}}, ReturnCode(SAI_STATUS_SUCCESS), false)).Times(1);
+        routes = {
+            {ip2mePrefix, "SET", {{"nexthop_group", group}, {"protocol", "bgp"}}},
+            {linkLocalPrefix, "SET", {{"nexthop_group", group}}},
+        };
+        routeConsumer->addToSync(routes);
+        const auto previousCreateCount = create_route_count;
+        const auto previousSetCount = set_route_count;
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        EXPECT_EQ(create_route_count, previousCreateCount);
+        EXPECT_EQ(set_route_count, previousSetCount);
+        gMockResponsePublisher.reset();
+        gEnableFibSuppress = false;
+
+        routes = {{prefix, "DEL", {}}, {ip2mePrefix, "DEL", {}}, {linkLocalPrefix, "DEL", {}}};
+        routeConsumer->addToSync(routes);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        groups = {{group, "DEL", {}}};
+        groupConsumer->addToSync(groups);
+        static_cast<Orch *>(gNhgOrch)->doTask();
+        EXPECT_FALSE(gNhgOrch->hasNhg(group));
+    }
+
     TEST_F(RouteOrchTest, RouteOrchLoopbackRoute)
     {
         gEnableFibSuppress = true;
@@ -1043,6 +1103,28 @@ namespace routeorch_test
         static_cast<Orch *>(gRouteOrch)->doTask();
         ASSERT_EQ(current_create_count, create_route_count);
         ASSERT_EQ(current_set_count, set_route_count);
+    }
+
+    TEST_F(RouteOrchTest, RouteOrchDropDelForUnknownVrf)
+    {
+        ASSERT_FALSE(gVrfOrch->isVRFexists("Vrf_unknown"));
+
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"Vrf_unknown:2.0.0.0/30", "DEL", {}});
+        entries.push_back({"Vrf_unknown:3.0.0.0/30", "SET", { {"protocol", "kernel"},
+                                                               {"nexthop", "0.0.0.0"},
+                                                               {"ifname", "Ethernet0"}}});
+        auto consumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        consumer->addToSync(entries);
+
+        auto current_create_count = create_route_count;
+        auto current_remove_count = remove_route_count;
+
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        ASSERT_EQ(consumer->m_toSync.count("Vrf_unknown:2.0.0.0/30"), 0u);
+        ASSERT_EQ(consumer->m_toSync.count("Vrf_unknown:3.0.0.0/30"), 1u);
+        ASSERT_EQ(current_create_count, create_route_count);
+        ASSERT_EQ(current_remove_count, remove_route_count);
     }
 
     TEST_F(RouteOrchTest, RouteOrchTestVrfRoute)
