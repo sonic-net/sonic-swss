@@ -994,4 +994,43 @@ namespace intfsorch_test
         static_cast<Orch *>(gPortsOrch)->doTask();
         EXPECT_EQ(src_mac_set_count, sets + 2);
     }
+
+    // Anycast gateway: intfmgrd sends the gateway MAC as the VLAN interface's mac_addr. Any later SET of the VLAN (a
+    // description change is enough) carries the system MAC and must not move the source MAC off the gateway MAC.
+    TEST_F(IntfsOrchTest, IntfsOrchVlanSetKeepsAnycastGatewayMac)
+    {
+        const string gw = "02:00:5e:30:00:01";
+        const string sys = gMacAddress.to_string();
+        auto vlanConsumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME));
+        auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        auto sagConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_SAG_TABLE_NAME));
+        ASSERT_NE(vlanConsumer, nullptr);
+        ASSERT_NE(intfConsumer, nullptr);
+        ASSERT_NE(sagConsumer, nullptr);
+
+        sagConsumer->addToSync({{"GLOBAL", "SET", {{"gateway_mac", gw}}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        vlanConsumer->addToSync({vlanEntry("Vlan2010", sys)});
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        intfConsumer->addToSync({{"Vlan2010", "SET", {{"static_anycast_gateway", "true"}, {"mac_addr", gw}}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        ASSERT_NE(gIntfsOrch->getSyncdIntfses().find("Vlan2010"), gIntfsOrch->getSyncdIntfses().end());
+        EXPECT_TRUE(gIntfsOrch->getSyncdIntfses().at("Vlan2010").sag_enabled);
+        ASSERT_EQ(rifSrcMac("Vlan2010"), gw);
+        auto sets = src_mac_set_count;
+
+        vlanConsumer->addToSync({vlanEntry("Vlan2010", sys)});
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        EXPECT_EQ(src_mac_set_count, sets) << "VLAN SET set the source MAC to " << last_set_src_mac;
+        EXPECT_EQ(rifSrcMac("Vlan2010"), gw);
+
+        // anycast gateway off (intfmgrd sends the zero MAC): back to the VLAN mac
+        intfConsumer->addToSync({{"Vlan2010", "SET", {{"static_anycast_gateway", "false"}, {"mac_addr", "00:00:00:00:00:00"}}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        EXPECT_FALSE(gIntfsOrch->getSyncdIntfses().at("Vlan2010").sag_enabled);
+        EXPECT_EQ(rifSrcMac("Vlan2010"), sys);
+
+        sagConsumer->addToSync({{"GLOBAL", "DEL", {}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+    }
 }
