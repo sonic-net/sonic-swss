@@ -1,12 +1,10 @@
 use std::{sync::Arc, time::Duration};
 
-use std::os::unix::io::AsRawFd;
-#[cfg(test)]
-use std::os::unix::io::RawFd;
+use std::os::unix::io::{AsRawFd, RawFd};
 
 use log::{debug, info, warn};
 use netlink_packet_core::{NetlinkBuffer, NETLINK_HEADER_LEN};
-use netlink_packet_generic::GenlBuffer;
+use netlink_packet_generic::{constants::GENL_HDRLEN, GenlBuffer};
 
 #[cfg(not(test))]
 use netlink_sys::{protocols::NETLINK_GENERIC, Socket, SocketAddr};
@@ -526,10 +524,58 @@ impl DataNetlinkActor {
         socket: &mut SocketType,
         buffer: &mut Vec<u8>,
     ) -> Result<(), io::Error> {
-        #[cfg(test)]
-        socket.prepare_recv()?;
-
         Self::recv_datagram_fd_into(socket.as_raw_fd(), MAX_NETLINK_DATAGRAM_SIZE, buffer)
+    }
+
+    /// Receives the next datagram if it holds exactly one message of this family. The
+    /// kernel writes its payload straight into the vector for the recipients. A second copy
+    /// takes about a sixth more memory bandwidth, which is what limits a switch. Any other
+    /// datagram stays in the socket for `recv_netlink_datagram`.
+    fn recv_single_payload(
+        fd: RawFd,
+        expected_family_id: u16,
+    ) -> Result<Option<SocketBufferMessage>, io::Error> {
+        let mut header = [0u8; NETLINK_HEADER_LEN + GENL_HDRLEN];
+        let peek = Self::recvmsg_into(fd, &mut header, libc::MSG_PEEK | libc::MSG_TRUNC);
+        let size = match peek {
+            Ok((size, _)) => size,
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let netlink = NetlinkBuffer::new(&header[..]);
+        if size <= header.len()
+            || size > MAX_NETLINK_DATAGRAM_SIZE
+            || netlink.length() as usize != size
+            || netlink.message_type() != expected_family_id
+        {
+            return Ok(None);
+        }
+        let payload_len = size - header.len();
+        let mut payload = Vec::<u8>::with_capacity(payload_len);
+        let parts = [
+            libc::iovec {
+                iov_base: header.as_mut_ptr().cast(),
+                iov_len: header.len(),
+            },
+            libc::iovec {
+                iov_base: payload.as_mut_ptr().cast(),
+                iov_len: payload_len,
+            },
+        ];
+        // SAFETY: both parts point to writable memory of the given length.
+        let received = unsafe { libc::readv(fd, parts.as_ptr(), parts.len() as libc::c_int) };
+        if received < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if received as usize != size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Netlink datagram changed after peek",
+            ));
+        }
+        // SAFETY: the kernel has filled the header and then the whole payload.
+        unsafe { payload.set_len(payload_len) };
+        Ok(Some(Arc::new(payload)))
     }
 
     /// Creates a new DataNetlinkActor instance.
@@ -755,6 +801,19 @@ impl DataNetlinkActor {
             .family_id;
         // Try to receive with non-blocking mode (socket should already be set to non-blocking)
         debug!("Attempting to receive netlink message...");
+        #[cfg(test)]
+        socket.prepare_recv()?;
+        // The raw dump below needs the whole datagram.
+        if !log::log_enabled!(log::Level::Debug) {
+            let payload = Self::recv_single_payload(socket.as_raw_fd(), expected_family_id)?;
+            if let Some(payload) = payload {
+                return Ok(ParseOutcome {
+                    messages: vec![payload],
+                    dropped_messages: 0,
+                    first_error: None,
+                });
+            }
+        }
         let recv_result = Self::recv_netlink_datagram(socket, &mut self.receive_buffer);
 
         match recv_result {
@@ -2087,6 +2146,34 @@ pub mod test {
         let messages = result.unwrap();
         assert_eq!(messages.len(), 1);
         assert_eq!(messages[0].as_ref(), b"PARTIAL_MSG");
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn single_message_is_received_directly_and_other_datagrams_stay_queued() {
+        let (tx, rx) = UnixDatagram::pair().unwrap();
+        rx.set_nonblocking(true).unwrap();
+        let fd = rx.as_raw_fd();
+        let receive = || DataNetlinkActor::recv_single_payload(fd, 0x10).unwrap();
+        assert!(receive().is_none());
+        for len in [1, 9000, 100_000] {
+            let data = vec![7; len];
+            tx.send(&create_large_mock_netlink_message(&data)).unwrap();
+            assert_eq!(*receive().unwrap(), data);
+        }
+
+        let mut padded = Vec::new();
+        append_aligned_mock_netlink_message(&mut padded, b"abc");
+        let mut compound = padded.clone();
+        append_aligned_mock_netlink_message(&mut compound, b"next");
+        let empty = create_test_message_for_family(b"", 0x10);
+        let other_family = create_test_message_for_family(b"other", 0x11);
+        for datagram in [padded, compound, empty, other_family, vec![1; 17]] {
+            tx.send(&datagram).unwrap();
+            assert!(receive().is_none());
+            let queued = DataNetlinkActor::recv_datagram_fd(fd, MAX_NETLINK_DATAGRAM_SIZE);
+            assert_eq!(queued.unwrap(), datagram);
+        }
     }
 
     #[cfg(target_os = "linux")]
