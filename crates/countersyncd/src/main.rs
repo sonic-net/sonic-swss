@@ -12,6 +12,8 @@ use std::time::Duration;
 use tokio::{spawn, sync::mpsc::channel};
 
 // Internal actor implementations
+#[cfg(feature = "clickhouse")]
+use crate::actor::clickhouse::ClickHouseActor;
 #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
 use crate::actor::local_storage::{LocalStorage, LocalStorageArgs};
 use crate::actor::{
@@ -98,7 +100,11 @@ struct SupervisorExit {
 #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
 const LOCAL_STORAGE_DRAIN_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// SIGINT and SIGTERM, handled only to drain local storage before exiting.
+/// ClickHouse drains together with local storage, and may take this much longer.
+#[cfg(feature = "clickhouse")]
+const CLICKHOUSE_DRAIN_TIMEOUT: Duration = Duration::from_secs(4);
+
+/// SIGINT and SIGTERM, handled only to drain a storage sink before exiting.
 struct ShutdownSignals {
     interrupt: tokio::signal::unix::Signal,
     terminate: tokio::signal::unix::Signal,
@@ -239,6 +245,11 @@ fn clamp_batch_capacity(option: &str, capacity: usize) -> usize {
     command(after_help = "Local storage is not available in this build: it needs a 64-bit target and the local-storage feature.")
 )]
 struct Args {
+    /// Export counters to ClickHouse, configured by this YAML file
+    #[cfg(feature = "clickhouse")]
+    #[arg(long)]
+    clickhouse_config: Option<std::path::PathBuf>,
+
     /// Enable stats reporting to console
     #[arg(short, long, default_value = "false")]
     enable_stats: bool,
@@ -575,13 +586,24 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         storage
     });
 
-    // Handle SIGINT/SIGTERM only to drain local storage; otherwise keep the
+    // Handle SIGINT/SIGTERM only to drain a storage sink; otherwise keep the
     // default termination. Install after critical startup: synchronous
     // initialization (notably SwssActor's Redis connection) can block indefinitely.
     #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
     let drain_on_signal = local_storage.is_some();
     #[cfg(not(all(feature = "local-storage", target_pointer_width = "64")))]
     let drain_on_signal = false;
+    #[cfg(feature = "clickhouse")]
+    let mut clickhouse_handle = match &args.clickhouse_config {
+        Some(path) => {
+            let (mut actor, sender) = ClickHouseActor::new(path)?;
+            ipfix.add_recipient(sender);
+            Some(spawn(async move { actor.run().await }))
+        }
+        None => None,
+    };
+    #[cfg(feature = "clickhouse")]
+    let drain_on_signal = drain_on_signal || clickhouse_handle.is_some();
     let mut signals = if drain_on_signal {
         Some(ShutdownSignals::install()?)
     } else {
@@ -661,6 +683,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Local storage is optional and stays outside this set.
     let mut shutdown = None;
     let first_exit = tokio::select! {
+        exit = async {
+            #[cfg(feature = "clickhouse")]
+            if let Some(handle) = &mut clickhouse_handle {
+                let message = match handle.await {
+                    Ok(Ok(())) => "exited unexpectedly".to_string(),
+                    Ok(Err(e)) => e,
+                    Err(e) => describe_join_error(e),
+                };
+                return SupervisorExit { actor_name: "ClickHouse", exit_code: EXIT_FAILURE, message };
+            }
+            std::future::pending().await
+        } => exit,
         res = &mut data_netlink_handle => {
             classify_join("Data netlink", res)
         }
@@ -720,6 +754,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
     if let Some(local_storage) = local_storage {
         local_storage.shutdown(LOCAL_STORAGE_DRAIN_TIMEOUT).await;
+    }
+
+    #[cfg(feature = "clickhouse")]
+    if let Some(handle) = clickhouse_handle.filter(|_| first_exit.actor_name != "ClickHouse") {
+        match tokio::time::timeout(CLICKHOUSE_DRAIN_TIMEOUT, handle).await {
+            Ok(Ok(Ok(()))) => {}
+            result => error!("ClickHouse did not drain: {result:?}"),
+        }
     }
 
     // A signal that arrives after another exit is handled without effect: the

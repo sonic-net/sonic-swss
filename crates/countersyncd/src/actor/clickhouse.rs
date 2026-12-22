@@ -1,0 +1,918 @@
+//! Streams decoded SAI counters to ClickHouse, configured by `--clickhouse-config`:
+//!
+//! ```yaml
+//! endpoint: https://clickhouse.example:8443
+//! user: countersyncd
+//! password_file: /etc/sonic/clickhouse.password
+//! database: hft
+//! table: samples
+//! layout_table: layouts
+//! source: switch-1
+//! ```
+//!
+//! ```sql
+//! CREATE TABLE hft.layouts (
+//!     source String, run_id String, layout_id UInt64,
+//!     fields Array(Tuple(object_name String, type_name String, stat_name String,
+//!         type_id UInt32, stat_id UInt32))
+//! ) ENGINE = MergeTree ORDER BY (source, run_id, layout_id);
+//!
+//! CREATE TABLE hft.samples (
+//!     source String, run_id String, block_no UInt64, layout_id UInt64,
+//!     timestamps_ns Array(UInt64),
+//!     origins Array(UInt64) EPHEMERAL, offsets32 Array(Array(UInt32)) EPHEMERAL,
+//!     counters Array(Array(UInt64)) DEFAULT
+//!         arrayMap(row -> arrayMap((o, d) -> o + d, origins, row), offsets32)
+//! ) ENGINE = MergeTree ORDER BY (source, run_id, block_no);
+//! ```
+//!
+//! The actor receives the same batches as the other recipients of the IPFIX actor. It
+//! only collects them. All batches of a short time window become one INSERT, which is
+//! encoded and sent by other threads. An INSERT that fails is counted, but not repeated.
+mod catalog;
+mod native;
+mod samples;
+
+use crate::message::saistats::SAIStatsBatchMessage;
+use catalog::Catalog;
+use reqwest::{header::CONTENT_ENCODING, Certificate, Client, StatusCode, Url};
+use serde::Deserialize;
+use std::{
+    collections::hash_map::RandomState,
+    error::Error,
+    fs,
+    hash::BuildHasher,
+    io,
+    net::SocketAddr,
+    ops::AddAssign,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
+use tokio::{
+    runtime::{Builder, Handle},
+    sync::mpsc::{channel, Receiver, Sender},
+    task::{spawn_blocking, JoinError, JoinSet},
+    time::{interval, sleep_until, Instant, MissedTickBehavior},
+};
+
+const MIB: u64 = 1024 * 1024;
+/// The IPFIX actor limits each of these batches to about 8192 counters.
+const QUEUED_BATCHES: usize = 64;
+/// Threads that encode, and threads that encrypt and send.
+const THREADS: usize = 4;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+
+/// What to do when the server cannot be reached or is overloaded.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
+#[serde(rename_all = "snake_case")]
+enum TransportErrorPolicy {
+    #[default]
+    Stop,
+    DropAndReconnect,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Config {
+    /// HTTPS URL without credentials or parameters.
+    endpoint: String,
+    /// Connect to this address instead of resolving the host name of `endpoint`.
+    connect_addr: Option<SocketAddr>,
+    /// Trusted in addition to the system's certificates.
+    ca_file: Option<PathBuf>,
+    user: String,
+    password_file: PathBuf,
+    database: String,
+    table: String,
+    layout_table: String,
+    /// Identifies this switch.
+    source: String,
+    /// CPUs of the threads that encode and send. They run on any CPU by default. If the
+    /// CPUs of a switch do not share one L3 cache, use those of one cache here and run the
+    /// rest of the daemon on another. Threads that move between caches cause traffic that
+    /// can use up the memory bandwidth.
+    #[serde(default)]
+    cpus: Vec<usize>,
+    /// Counter values per INSERT, in bytes before encoding.
+    #[serde(default = "default_batch_bytes")]
+    batch_bytes: u64,
+    #[serde(default = "default_flush_ms")]
+    flush_ms: u64,
+    /// Concurrent INSERTs, each on its own connection. A connection sends at most the
+    /// maximum of `net.ipv4.tcp_wmem` per round trip, so a distant server needs more.
+    #[serde(default = "default_in_flight")]
+    in_flight: u64,
+    #[serde(default = "default_zstd_level")]
+    zstd_level: i32,
+    #[serde(default)]
+    transport_error_policy: TransportErrorPolicy,
+    #[serde(default = "default_request_timeout_seconds")]
+    request_timeout_seconds: u64,
+    #[serde(default = "default_report_seconds")]
+    report_seconds: u64,
+}
+
+fn default_batch_bytes() -> u64 {
+    32 * MIB
+}
+fn default_flush_ms() -> u64 {
+    100
+}
+fn default_in_flight() -> u64 {
+    16
+}
+fn default_zstd_level() -> i32 {
+    -14
+}
+fn default_request_timeout_seconds() -> u64 {
+    45
+}
+fn default_report_seconds() -> u64 {
+    60
+}
+
+impl Config {
+    fn load(path: &Path) -> Result<Self, String> {
+        let config: Self =
+            serde_yaml::from_str(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))?;
+        config.validate()?;
+        Ok(config)
+    }
+
+    fn validate(&self) -> Result<(), String> {
+        for name in [&self.database, &self.table, &self.layout_table] {
+            let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+            if name.is_empty()
+                || name.starts_with(|c: char| c.is_ascii_digit())
+                || !name.chars().all(plain)
+            {
+                return Err(format!(
+                    "ClickHouse name {name:?} is not a plain identifier"
+                ));
+            }
+        }
+        if self.source.is_empty() || self.user.is_empty() {
+            return Err("ClickHouse source and user must not be empty".into());
+        }
+        let memory = self.batch_bytes.saturating_mul(self.in_flight);
+        for (name, value, range) in [
+            ("batch_bytes", self.batch_bytes, MIB..=256 * MIB),
+            ("flush_ms", self.flush_ms, 1..=5000),
+            ("in_flight", self.in_flight, 1..=64),
+            ("batch_bytes * in_flight", memory, MIB..=4096 * MIB),
+            (
+                "request_timeout_seconds",
+                self.request_timeout_seconds,
+                1..=900,
+            ),
+            ("report_seconds", self.report_seconds, 1..=3600),
+        ] {
+            if !range.contains(&value) {
+                return Err(format!("ClickHouse {name}={value} is not in {range:?}"));
+            }
+        }
+        let levels = zstd::compression_level_range();
+        if !levels.contains(&self.zstd_level) {
+            return Err(format!(
+                "ClickHouse zstd_level={} is not in {levels:?}",
+                self.zstd_level
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn read(path: &Path) -> Result<String, String> {
+    fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+#[derive(Clone, Debug)]
+enum InsertError {
+    /// The server may work again later.
+    Unavailable(String),
+    Fatal(String),
+}
+
+impl From<reqwest::Error> for InsertError {
+    fn from(error: reqwest::Error) -> Self {
+        let error = error.without_url();
+        let mut message = format!("ClickHouse {error}");
+        // Such as "connection refused" or a certificate that is not trusted.
+        let mut source = error.source();
+        while let Some(cause) = source {
+            message += &format!(": {cause}");
+            source = cause.source();
+        }
+        Self::Unavailable(message)
+    }
+}
+
+struct Endpoint {
+    client: Client,
+    user: String,
+    password: String,
+    samples: Url,
+    layouts: Url,
+}
+
+impl Endpoint {
+    fn new(config: &Config) -> Result<Self, String> {
+        let url = Url::parse(&config.endpoint).map_err(|e| format!("ClickHouse endpoint: {e}"))?;
+        let has_extras = !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some();
+        if url.scheme() != "https" || has_extras {
+            return Err(
+                "ClickHouse endpoint must be HTTPS, without credentials or parameters".into(),
+            );
+        }
+        let mut client = Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(CONNECT_TIMEOUT)
+            .timeout(Duration::from_secs(config.request_timeout_seconds))
+            // ClickHouse closes idle connections after 10 s by default.
+            .pool_idle_timeout(Duration::from_secs(5));
+        if let (Some(host), Some(address)) = (url.host_str(), config.connect_addr) {
+            client = client.resolve(host, address);
+        }
+        if let Some(path) = &config.ca_file {
+            let certificate = Certificate::from_pem(read(path)?.as_bytes());
+            client = client.add_root_certificate(certificate.map_err(|e| e.to_string())?);
+        }
+        let insert = |table: &str, columns: &str| {
+            let database = &config.database;
+            let query = format!("INSERT INTO {database}.{table} ({columns}) FORMAT Native");
+            let mut url = url.clone();
+            // The reply then means that the data is committed.
+            url.query_pairs_mut()
+                .append_pair("query", &query)
+                .append_pair("async_insert", "0")
+                .append_pair("wait_end_of_query", "1");
+            url
+        };
+        Ok(Self {
+            samples: insert(
+                &config.table,
+                "source,run_id,block_no,layout_id,timestamps_ns,origins,offsets32",
+            ),
+            layouts: insert(&config.layout_table, "source,run_id,layout_id,fields"),
+            client: client
+                .build()
+                .map_err(|e| format!("ClickHouse client: {e}"))?,
+            user: config.user.clone(),
+            password: read(&config.password_file)?.trim_end().to_owned(),
+        })
+    }
+
+    /// Send Native blocks as Zstd frames. Success means that all of them are committed.
+    async fn insert(&self, url: &Url, body: Vec<u8>) -> Result<(), InsertError> {
+        let response = self
+            .client
+            .post(url.clone())
+            .basic_auth(&self.user, Some(&self.password))
+            .header(CONTENT_ENCODING, "zstd")
+            .body(body)
+            .send()
+            .await?;
+        let status = response.status();
+        let code = response
+            .headers()
+            .get("x-clickhouse-exception-code")
+            .cloned();
+        let text = response.text().await?;
+        // An error after the start of a response only appears in its text.
+        if status == StatusCode::OK && code.is_none() && text.is_empty() {
+            return Ok(());
+        }
+        let text: String = text.trim().chars().take(1000).collect();
+        let message = format!("ClickHouse INSERT failed ({status}): {text}");
+        let code = code.and_then(|code| code.to_str().ok()?.parse().ok());
+        Err(match (status.as_u16(), code) {
+            (408 | 429 | 502 | 503 | 504, _) => InsertError::Unavailable(message),
+            // TOO_MANY_SIMULTANEOUS_QUERIES, MEMORY_LIMIT_EXCEEDED, TOO_MANY_PARTS,
+            // QUERY_WAS_CANCELLED (by a shutdown).
+            (500, Some(202 | 241 | 252 | 394)) => InsertError::Unavailable(message),
+            _ => InsertError::Fatal(message),
+        })
+    }
+}
+
+/// Starts the threads that encode and send. These do not hold up receiving and decoding
+/// on the other threads, and exist until the process ends.
+fn start_workers(cpus: &[usize]) -> Result<Handle, String> {
+    // SAFETY: all zero bits are an empty set.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    for &cpu in cpus {
+        if cpu >= libc::CPU_SETSIZE as usize {
+            return Err(format!("ClickHouse cpus: {cpu} is not a CPU"));
+        }
+        // SAFETY: the set has this many bits.
+        unsafe { libc::CPU_SET(cpu, &mut set) };
+    }
+    let mut builder = Builder::new_multi_thread();
+    builder
+        .thread_name("ch-worker")
+        .worker_threads(THREADS)
+        .max_blocking_threads(THREADS)
+        .enable_all();
+    if !cpus.is_empty() {
+        builder.on_thread_start(move || {
+            // SAFETY: the pointer and the size describe `set`. PID 0 is this thread.
+            if unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set) } != 0 {
+                log::error!("ClickHouse cpus: {}", io::Error::last_os_error());
+            }
+        });
+    }
+    let runtime = builder.build().map_err(|e| e.to_string())?;
+    let handle = runtime.handle().clone();
+    std::mem::forget(runtime);
+    Ok(handle)
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Counts {
+    inserts: u64,
+    records: u64,
+    points: u64,
+}
+
+impl AddAssign for Counts {
+    fn add_assign(&mut self, other: Self) {
+        self.inserts += other.inserts;
+        self.records += other.records;
+        self.points += other.points;
+    }
+}
+
+/// What an INSERT held, and its numbers of blocks and bytes if it was committed.
+type Outcome = (Counts, Result<(u64, u64), InsertError>);
+
+pub struct ClickHouseActor {
+    config: Config,
+    workers: Handle,
+    input: Receiver<SAIStatsBatchMessage>,
+    endpoint: Arc<Endpoint>,
+    /// A new ID per process. Together with `layout_id` it identifies a layout.
+    run: String,
+    /// The first two columns of every block: `source` and `run_id`.
+    run_columns: Arc<[u8]>,
+    catalog: Catalog,
+    /// The next INSERT, what it holds, and when to send it.
+    batches: Vec<SAIStatsBatchMessage>,
+    size: Counts,
+    deadline: Instant,
+    inserts: JoinSet<Outcome>,
+    sent: Counts,
+    committed: Counts,
+    committed_blocks: u64,
+    committed_bytes: u64,
+    discarded: Counts,
+    /// Set while the server is unavailable. Everything received until then is dropped.
+    retry_at: Option<Instant>,
+    retry_delay: Duration,
+    retries: u64,
+}
+
+impl ClickHouseActor {
+    /// Returns the actor and the channel for its input.
+    pub fn new(path: &Path) -> Result<(Self, Sender<SAIStatsBatchMessage>), String> {
+        let config = Config::load(path)?;
+        let endpoint = Endpoint::new(&config)?;
+        let workers = start_workers(&config.cpus)?;
+        let run = read(Path::new("/proc/sys/kernel/random/uuid"))?;
+        Ok(Self::with_endpoint(config, workers, endpoint, run.trim()))
+    }
+
+    fn with_endpoint(
+        config: Config,
+        workers: Handle,
+        endpoint: Endpoint,
+        run: &str,
+    ) -> (Self, Sender<SAIStatsBatchMessage>) {
+        let (sender, input) = channel(QUEUED_BATCHES);
+        let mut run_columns = Vec::new();
+        native::column(&mut run_columns, "source", "String");
+        native::string(&mut run_columns, &config.source);
+        native::column(&mut run_columns, "run_id", "String");
+        native::string(&mut run_columns, run);
+        let actor = Self {
+            config,
+            workers,
+            input,
+            endpoint: Arc::new(endpoint),
+            run: run.to_owned(),
+            run_columns: run_columns.into(),
+            catalog: Catalog::default(),
+            batches: Vec::new(),
+            size: Counts::default(),
+            deadline: Instant::now(),
+            inserts: JoinSet::new(),
+            sent: Counts::default(),
+            committed: Counts::default(),
+            committed_blocks: 0,
+            committed_bytes: 0,
+            discarded: Counts::default(),
+            retry_at: None,
+            retry_delay: FIRST_RETRY_DELAY,
+            retries: 0,
+        };
+        (actor, sender)
+    }
+
+    /// Runs until the input is closed and everything is sent, or until an error.
+    pub async fn run(&mut self) -> Result<(), String> {
+        log::info!(
+            "ClickHouse actor ready run={} zstd_level={}",
+            self.run,
+            self.config.zstd_level
+        );
+        let mut report = interval(Duration::from_secs(self.config.report_seconds));
+        report.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        loop {
+            tokio::select! {
+                biased;
+                _ = report.tick() => self.report("ACK"),
+                Some(outcome) = self.inserts.join_next() => self.complete(outcome)?,
+                _ = sleep_until(self.deadline), if !self.batches.is_empty() => self.flush().await?,
+                batch = self.input.recv() => match batch {
+                    Some(batch) => self.accept(batch).await?,
+                    None => break,
+                },
+            }
+        }
+        self.flush().await?;
+        // Do not delay a shutdown for a server that is not available.
+        while self.retry_at.is_none() {
+            match self.inserts.join_next().await {
+                Some(outcome) => self.complete(outcome)?,
+                None => break,
+            }
+        }
+        self.inserts.shutdown().await;
+        self.report("drained");
+        Ok(())
+    }
+
+    fn report(&self, event: &str) {
+        let (sent, committed, discarded) = (&self.sent, &self.committed, &self.discarded);
+        log::info!(
+            "ClickHouse {event} run={} inserts={} blocks={} records={} points={} body_bytes={} \
+             unacked_inserts={} unacked_points={} discarded_records={} discarded_points={} \
+             retries={} queue={}",
+            self.run,
+            committed.inserts,
+            self.committed_blocks,
+            committed.records,
+            committed.points,
+            self.committed_bytes,
+            sent.inserts - committed.inserts,
+            sent.points - committed.points,
+            discarded.records,
+            discarded.points,
+            self.retries,
+            self.input.len(),
+        );
+    }
+
+    async fn accept(&mut self, batch: SAIStatsBatchMessage) -> Result<(), String> {
+        let is_due = self.retry_at.is_some_and(|at| at <= Instant::now());
+        if is_due && self.inserts.is_empty() {
+            self.retry_at = None;
+            self.retries += 1;
+            self.catalog.clear();
+            log::info!("ClickHouse retrying run={}", self.run);
+        }
+        let counts = Counts {
+            inserts: 0,
+            records: batch.record_count() as u64,
+            points: batch.counter_count() as u64,
+        };
+        if self.retry_at.is_some() {
+            self.discarded += counts;
+            return Ok(());
+        }
+        if self.batches.is_empty() {
+            self.deadline = Instant::now() + Duration::from_millis(self.config.flush_ms);
+        }
+        self.batches.push(batch);
+        self.size += counts;
+        if 8 * self.size.points >= self.config.batch_bytes {
+            self.flush().await?;
+        }
+        Ok(())
+    }
+
+    async fn flush(&mut self) -> Result<(), String> {
+        if self.inserts.len() as u64 >= self.config.in_flight {
+            if let Some(outcome) = self.inserts.join_next().await {
+                self.complete(outcome)?;
+            }
+        }
+        // A failed INSERT has also discarded the collected batches.
+        if !self.batches.is_empty() {
+            self.send()?;
+        }
+        Ok(())
+    }
+
+    fn send(&mut self) -> Result<(), String> {
+        let batches = std::mem::take(&mut self.batches);
+        let counts = Counts {
+            inserts: 1,
+            ..std::mem::take(&mut self.size)
+        };
+        let (level, run_columns) = (self.config.zstd_level, Arc::clone(&self.run_columns));
+        let layouts = samples::layouts(&batches);
+        let resolved = self.catalog.resolve(&layouts, &run_columns, level);
+        let (ids, registrations): (Vec<_>, Vec<_>) = resolved
+            .map_err(|e| format!("ClickHouse compression: {e}"))?
+            .into_iter()
+            .unzip();
+        // Later INSERTs have higher block numbers, although several are encoded at once.
+        let block_no = self.sent.inserts << 32;
+        self.sent += counts;
+        let endpoint = Arc::clone(&self.endpoint);
+        let insert = async move {
+            let layouts: Vec<_> = layouts.into_iter().zip(ids).collect();
+            let encode = move || samples::encode(&batches, &layouts, block_no, &run_columns, level);
+            let (body, blocks) = spawn_blocking(encode)
+                .await
+                .unwrap_or_else(|panic| Err(io::Error::other(panic)))
+                .map_err(|e| InsertError::Fatal(format!("ClickHouse compression: {e}")))?;
+            for registration in registrations {
+                registration.publish(&endpoint).await?;
+            }
+            let bytes = body.len() as u64;
+            endpoint.insert(&endpoint.samples, body).await?;
+            Ok((blocks, bytes))
+        };
+        self.inserts
+            .spawn_on(async move { (counts, insert.await) }, &self.workers);
+        Ok(())
+    }
+
+    fn complete(&mut self, outcome: Result<Outcome, JoinError>) -> Result<(), String> {
+        let (counts, result) = outcome.map_err(|e| e.to_string())?;
+        let reconnect =
+            self.config.transport_error_policy == TransportErrorPolicy::DropAndReconnect;
+        match result {
+            Ok((blocks, bytes)) => {
+                self.committed += counts;
+                self.committed_blocks += blocks;
+                self.committed_bytes += bytes;
+                self.retry_delay = FIRST_RETRY_DELAY;
+            }
+            Err(InsertError::Unavailable(reason)) if reconnect => {
+                if self.retry_at.is_none() {
+                    self.suspend(&reason);
+                }
+            }
+            Err(InsertError::Unavailable(reason) | InsertError::Fatal(reason)) => {
+                return Err(reason)
+            }
+        }
+        Ok(())
+    }
+
+    fn suspend(&mut self, reason: &str) {
+        self.batches.clear();
+        self.discarded += std::mem::take(&mut self.size);
+        // Spread the retries of switches that lost the same server.
+        let random = RandomState::new().hash_one(0) as f64 / u64::MAX as f64;
+        let delay = self.retry_delay.mul_f64(0.5 + random / 2.0);
+        self.retry_delay = MAX_RETRY_DELAY.min(2 * self.retry_delay);
+        self.retry_at = Some(Instant::now() + delay);
+        log::warn!(
+            "ClickHouse unavailable run={} retry_ms={}: {reason}",
+            self.run,
+            delay.as_millis()
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{native::Reader, samples::Fields, *};
+    use crate::message::saistats::{SAIStatMetadata, SAIStatsBatch};
+    use tokio::{
+        io::{AsyncReadExt, AsyncWriteExt},
+        net::TcpListener,
+        task::JoinHandle,
+    };
+
+    const OK: &str = "200 OK\r\nContent-Length: 0\r\n\r\n";
+    const LOST: &str = "";
+
+    fn config(extra: &str) -> Config {
+        serde_yaml::from_str(&format!(
+            "{{endpoint: 'https://clickhouse:8443', database: hft, table: samples, layout_table: layouts, \
+             source: switch, user: writer, password_file: /dev/null, flush_ms: 5000, {extra}}}"
+        ))
+        .unwrap()
+    }
+
+    type Requests = JoinHandle<Vec<(String, Vec<u8>)>>;
+
+    /// An actor and its server, which gives these replies to consecutive requests.
+    /// `LOST` closes the connection instead. Returns the path and Native body of each.
+    async fn connect(
+        extra: &str,
+        replies: &'static [&'static str],
+    ) -> (ClickHouseActor, Sender<SAIStatsBatchMessage>, Requests) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let config = config(&format!("connect_addr: '{address}', {extra}"));
+        config.validate().unwrap();
+        let mut endpoint = Endpoint::new(&config).unwrap();
+        for url in [&mut endpoint.samples, &mut endpoint.layouts] {
+            url.set_scheme("http").unwrap();
+            url.set_port(Some(address.port())).unwrap();
+        }
+        let (actor, input) =
+            ClickHouseActor::with_endpoint(config, Handle::current(), endpoint, "run");
+        let server = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for reply in replies {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    head.push(socket.read_u8().await.unwrap());
+                }
+                let head = String::from_utf8(head).unwrap();
+                assert!(head.contains("\r\nauthorization: Basic d3JpdGVyOg==\r\n"));
+                assert!(head.contains("\r\ncontent-encoding: zstd\r\n"));
+                let mut lines = head.lines();
+                let path = lines.next().unwrap().split(' ').nth(1).unwrap().to_owned();
+                let size = lines.find_map(|line| line.strip_prefix("content-length: "));
+                let mut body = vec![0; size.unwrap().parse().unwrap()];
+                socket.read_exact(&mut body).await.unwrap();
+                if *reply != LOST {
+                    let reply = format!(
+                        "HTTP/1.1 {}",
+                        reply.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n")
+                    );
+                    socket.write_all(reply.as_bytes()).await.unwrap();
+                }
+                requests.push((path, zstd::decode_all(body.as_slice()).unwrap()));
+            }
+            requests
+        });
+        (actor, input, server)
+    }
+
+    fn layout(name: &str, fields: u32) -> Fields {
+        (0..fields)
+            .map(|id| SAIStatMetadata::new(name, 1, id))
+            .collect()
+    }
+
+    fn batch(records: &[(u64, &Fields, Vec<u64>)]) -> SAIStatsBatchMessage {
+        let mut batch = SAIStatsBatch::default();
+        for (time, fields, values) in records {
+            batch.push_shared_record(*time, Arc::clone(fields), values.iter().copied());
+        }
+        Arc::new(batch)
+    }
+
+    struct Stored {
+        block_no: u64,
+        layout_id: u64,
+        records: Vec<(u64, Vec<u64>)>,
+    }
+
+    /// Restores the counters like the table does.
+    fn samples(body: &[u8]) -> Vec<Stored> {
+        let mut body = Reader(body);
+        let mut blocks = Vec::new();
+        while !body.0.is_empty() {
+            assert_eq!((body.varuint(), body.varuint()), (7, 1));
+            body.expect_column("source", "String");
+            assert_eq!(body.string(), "switch");
+            body.expect_column("run_id", "String");
+            assert_eq!(body.string(), "run");
+            body.expect_column("block_no", "UInt64");
+            let block_no = body.uint64();
+            body.expect_column("layout_id", "UInt64");
+            let layout_id = body.uint64();
+            body.expect_column("timestamps_ns", "Array(UInt64)");
+            let times = body.uint64_array();
+            body.expect_column("origins", "Array(UInt64)");
+            let origins = body.uint64_array();
+            body.expect_column("offsets32", "Array(Array(UInt32))");
+            let ends = body.uint64_array();
+            assert_eq!(ends.len(), times.len());
+            let mut records = Vec::new();
+            for (row, (time, end)) in times.into_iter().zip(ends).enumerate() {
+                assert_eq!(end, ((row + 1) * origins.len()) as u64);
+                let restore = |origin: &u64| origin.wrapping_add(body.uint32().into());
+                records.push((time, origins.iter().map(restore).collect()));
+            }
+            blocks.push(Stored {
+                block_no,
+                layout_id,
+                records,
+            });
+        }
+        blocks
+    }
+
+    #[tokio::test]
+    async fn one_insert_stores_every_value_of_all_layouts() {
+        let (mut actor, input, server) = connect("in_flight: 1", &[OK, OK]).await;
+        let layouts = [layout("port", 5000), layout("queue", 3)];
+        // Counters of any size that wrap, decrease, and once leave the range of a block.
+        let value = |time: u64, i: u64| {
+            let jump = if time >= 37 && i == 1 { 1 << 33 } else { 0 };
+            (i << 40).wrapping_sub(3 * time) ^ jump
+        };
+        let record = |time, fields: &Fields| {
+            (
+                time,
+                (0..fields.len() as u64)
+                    .map(|i| value(time, i))
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let inputs: Vec<_> = (0..40)
+            .map(|time| {
+                let rows = layouts
+                    .each_ref()
+                    .map(|fields| (time, fields, record(time, fields).1));
+                batch(&rows)
+            })
+            .collect();
+        tokio::spawn(async move {
+            for batch in inputs {
+                input.send(batch).await.unwrap();
+            }
+        });
+        actor.run().await.unwrap();
+        let requests = server.await.unwrap();
+
+        let options = "+FORMAT+Native&async_insert=0&wait_end_of_query=1";
+        let query = "/?query=INSERT+INTO+hft.layouts+%28source%2Crun_id%2Clayout_id%2Cfields%29";
+        assert_eq!(requests[0].0, format!("{query}{options}"));
+        assert!(requests[1]
+            .0
+            .starts_with("/?query=INSERT+INTO+hft.samples+%28source"));
+        assert!(requests[1]
+            .0
+            .ends_with(&format!("origins%2Coffsets32%29{options}")));
+        let stored = samples(&requests[1].1);
+        let shape: Vec<_> = stored
+            .iter()
+            .map(|b| (b.block_no, b.layout_id, b.records.len()))
+            .collect();
+        assert_eq!(shape, [(0, 1, 37), (1, 1, 3), (2, 2, 37), (3, 2, 3)]);
+        for (id, fields) in (1..).zip(&layouts) {
+            let of_layout = stored.iter().filter(|block| block.layout_id == id);
+            let records: Vec<_> = of_layout.flat_map(|block| &block.records).collect();
+            assert_eq!(records.len(), 40);
+            assert!(records
+                .into_iter()
+                .zip(0..)
+                .all(|(stored, time)| *stored == record(time, fields)));
+        }
+        let expected = Counts {
+            inserts: 1,
+            records: 80,
+            points: 40 * 5003,
+        };
+        assert_eq!((actor.sent, actor.committed), (expected, expected));
+    }
+
+    #[tokio::test]
+    async fn loses_no_track_of_counters_while_the_server_is_unavailable() {
+        let policy = "transport_error_policy: drop_and_reconnect";
+        let (mut actor, input, server) = connect(policy, &[OK, LOST, OK, OK]).await;
+        let port = layout("port", 1);
+        // The server got the first INSERT, but its reply is lost. Never repeat it.
+        actor.accept(batch(&[(1, &port, vec![1])])).await.unwrap();
+        actor.flush().await.unwrap();
+        actor.accept(batch(&[(2, &port, vec![2])])).await.unwrap();
+        let outcome = actor.inserts.join_next().await.unwrap();
+        actor.complete(outcome).unwrap();
+        actor.accept(batch(&[(3, &port, vec![3])])).await.unwrap();
+        assert_eq!(actor.discarded.points, 2);
+
+        sleep_until(actor.retry_at.unwrap()).await;
+        input.send(batch(&[(4, &port, vec![4])])).await.unwrap();
+        drop(input);
+        actor.run().await.unwrap();
+        let requests = server.await.unwrap();
+        let (first, second) = (samples(&requests[1].1), samples(&requests[3].1));
+        assert_eq!(
+            (first[0].layout_id, &first[0].records[..]),
+            (1, &[(1, vec![1])][..])
+        );
+        assert_eq!(
+            (second[0].layout_id, &second[0].records[..]),
+            (2, &[(4, vec![4])][..])
+        );
+        assert_eq!(
+            (
+                actor.sent.points,
+                actor.committed.points,
+                actor.discarded.points
+            ),
+            (2, 1, 2)
+        );
+        assert_eq!((actor.retries, actor.retry_delay), (1, FIRST_RETRY_DELAY));
+    }
+
+    #[tokio::test]
+    async fn only_an_empty_success_confirms_an_insert() {
+        for (replies, expected) in [
+            (&[OK], "Ok"),
+            (&["200 OK\r\nContent-Length: 5\r\n\r\nerror"], "Fatal"),
+            (
+                &["200 OK\r\nX-ClickHouse-Exception-Code: 60\r\nContent-Length: 0\r\n\r\n"],
+                "Fatal",
+            ),
+            (
+                &["401 No\r\nX-ClickHouse-Exception-Code: 516\r\nContent-Length: 0\r\n\r\n"],
+                "Fatal",
+            ),
+            (
+                &["307 Moved\r\nLocation: /\r\nContent-Length: 0\r\n\r\n"],
+                "Fatal",
+            ),
+            (
+                &["500 No\r\nX-ClickHouse-Exception-Code: 60\r\nContent-Length: 0\r\n\r\n"],
+                "Fatal",
+            ),
+            (
+                &["500 No\r\nX-ClickHouse-Exception-Code: 252\r\nContent-Length: 0\r\n\r\n"],
+                "Unavailable",
+            ),
+            (&["503 No\r\nContent-Length: 0\r\n\r\n"], "Unavailable"),
+            (&[LOST], "Unavailable"),
+        ] {
+            let (actor, _input, server) = connect("in_flight: 1", replies).await;
+            let body = zstd::encode_all(&b"x"[..], 1).unwrap();
+            let result = actor.endpoint.insert(&actor.endpoint.samples, body).await;
+            let name = match result {
+                Ok(()) => "Ok",
+                Err(InsertError::Fatal(_)) => "Fatal",
+                Err(InsertError::Unavailable(_)) => "Unavailable",
+            };
+            assert_eq!(name, expected, "{replies:?}");
+            server.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn stops_on_an_error_unless_configured_to_reconnect() {
+        let (mut actor, input, _server) = connect("in_flight: 1", &[LOST]).await;
+        input
+            .send(batch(&[(1, &layout("port", 1), vec![1])]))
+            .await
+            .unwrap();
+        drop(input);
+        assert!(actor.run().await.is_err());
+        assert_eq!((actor.sent.points, actor.committed.points), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn shutdown_does_not_wait_for_an_unavailable_server() {
+        let policy = "transport_error_policy: drop_and_reconnect";
+        let (mut actor, input, _server) = connect(policy, &[]).await;
+        actor.inserts.spawn(std::future::pending());
+        actor.suspend("test");
+        drop(input);
+        let run = tokio::time::timeout(Duration::from_secs(5), actor.run());
+        run.await.unwrap().unwrap();
+    }
+
+    #[test]
+    fn rejects_invalid_configurations() {
+        config("in_flight: 16").validate().unwrap();
+        for (extra, name) in [
+            ("in_flight: 0", "in_flight"),
+            ("batch_bytes: 1000", "batch_bytes"),
+            ("batch_bytes: 268435456, in_flight: 17", "batch_bytes * in"),
+            ("request_timeout_seconds: 0", "request_timeout_seconds"),
+            ("zstd_level: 99", "zstd_level"),
+        ] {
+            assert!(config(extra).validate().unwrap_err().contains(name));
+        }
+        let mut unsafe_name = config("in_flight: 1");
+        unsafe_name.table = "t; SELECT 1".into();
+        assert!(unsafe_name.validate().unwrap_err().contains("identifier"));
+        for endpoint in [
+            "http://host",
+            "https://user@host",
+            "https://host?a=b",
+            "host",
+        ] {
+            let mut config = config("in_flight: 1");
+            config.endpoint = endpoint.into();
+            assert!(Endpoint::new(&config).is_err());
+        }
+    }
+}
