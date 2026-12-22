@@ -102,6 +102,8 @@ struct PortPfcRxUpdate
 class PortPfcRxSubject : public Subject
 {
 public:
+    bool hasSubscribers() const { return !m_observers.empty(); }
+
     void publish(sai_object_id_t portId, uint8_t oldMask, uint8_t newMask)
     {
         if (oldMask != newMask)

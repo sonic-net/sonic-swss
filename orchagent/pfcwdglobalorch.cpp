@@ -3,7 +3,6 @@
 #include "portsorch.h"
 #include "sai_serialize.h"
 #include "schema.h"
-#include <algorithm>
 #include <array>
 
 extern sai_object_id_t gSwitchId;
@@ -62,78 +61,218 @@ bool PfcQueueMap::read(sai_object_id_t portId, uint8_t required)
 }
 }
 
-void PfcWdHwOrch::detectStorm(sai_object_id_t queueId)
+bool PfcWdHwOrch::hasGlobalStorm() const
 {
-    auto it = m_queueToPortMap.find(queueId);
-    if (it == m_queueToPortMap.end() || m_stormedQueues.count(queueId) || m_pendingPfcChanges.count(queueId))
+    return !m_stormedQueues.empty() || !m_pendingPfcChanges.empty();
+}
+
+uint8_t PfcWdHwOrch::pendingRxMask(sai_object_id_t queueId) const
+{
+    uint8_t mask = 0;
+    auto pending = m_pendingPfcChanges.find(queueId);
+    if (pending != m_pendingPfcChanges.end())
+    {
+        for (const auto& event : pending->second)
+            mask |= event.oldMask | event.newMask;
+    }
+    return mask;
+}
+
+void PfcWdHwOrch::deferPfcEvent(sai_object_id_t queueId, PendingPfcEvent event)
+{
+    auto& events = m_pendingPfcChanges[queueId];
+    if (!events.empty() && events.back().type == event.type &&
+        events.back().oldMask == event.oldMask && events.back().newMask == event.newMask)
         return;
 
-    const auto& info = it->second;
-    if (m_globalMode)
+    // Use the sample at the transition, not the time of the retry.
+    event.sampled = readHwCounters(queueId, event.counters);
+    events.push_back(event);
+    if (event.type == PfcEventType::Detection && !m_stormedQueues.count(queueId))
     {
-        Port port;
-        PfcQueueMap mapping;
-        if (!gPortsOrch->getPort(info.port_id, port) ||
-            (port.m_pfc_rx_mask && !mapping.read(info.port_id, port.m_pfc_rx_mask)))
-        {
-            if (m_pendingDetections.insert(queueId).second)
-                SWSS_LOG_WARN("Cannot verify RX PFC on %s:%u, will retry", info.port_alias.c_str(), info.queue_index);
-            return;
-        }
-        m_pendingDetections.erase(queueId);
-        // DETECTED can arrive after the user has disabled RX PFC.
-        if (!(mapping.priorities(info.queue_index) & port.m_pfc_rx_mask))
-            return;
+        // Guard --check-storm without publishing an unverified detection.
+        getCountersTable()->hset(sai_serialize_object_id(queueId), PFC_WD_QUEUE_STATUS, PFC_WD_QUEUE_STATUS_STORMED);
+    }
+}
+
+void PfcWdHwOrch::startStorm(sai_object_id_t queueId, uint64_t timeUs, const PendingPfcEvent *pending)
+{
+    if (!m_stormedQueues.insert(queueId).second)
+        return;
+
+    const auto& info = m_queueToPortMap.at(queueId);
+    initQueueCounters(sai_serialize_object_id(queueId), queueId, pending);
+    report_pfc_storm(queueId, info.port_id, info.queue_index, info.port_alias, "", timeUs);
+}
+
+void PfcWdHwOrch::detectStorm(sai_object_id_t queueId)
+{
+    if (!m_globalMode)
+    {
+        startStorm(queueId, 0);
+        return;
     }
 
-    if (m_stormedQueues.insert(queueId).second)
+    const auto timeUs = nowMicroseconds();
+    const auto& info = m_queueToPortMap.at(queueId);
+    if (m_stormedQueues.count(queueId) && !m_pendingPfcChanges.count(queueId))
+        return;
+
+    Port port;
+    const bool known = gPortsOrch->getPort(info.port_id, port);
+    if (known && !port.m_pfc_rx_mask)
+        return;
+
+    // Resolve an earlier OFF before testing for a duplicate DETECTED.
+    PfcQueueMap mapping;
+    const uint8_t required = port.m_pfc_rx_mask | pendingRxMask(queueId);
+    if (known && mapping.read(info.port_id, required))
     {
-        initQueueCounters(sai_serialize_object_id(queueId), queueId);
-        report_pfc_storm(queueId, info.port_id, info.queue_index, info.port_alias, "");
+        const auto priorities = mapping.priorities(info.queue_index);
+        resolvePfcEvents(queueId, priorities);
+        if (priorities & port.m_pfc_rx_mask)
+            startStorm(queueId, timeUs);
+        return;
     }
+
+    if (!m_pendingPfcChanges.count(queueId))
+        SWSS_LOG_WARN("Cannot verify RX PFC on %s:%u, will retry", info.port_alias.c_str(), info.queue_index);
+    deferPfcEvent(queueId, {PfcEventType::Detection, 0, port.m_pfc_rx_mask, timeUs});
 }
 
 void PfcWdHwOrch::update(SubjectType type, void *context)
 {
-    if (!m_globalMode || type != SUBJECT_TYPE_PORT_PFC_RX_CHANGE)
+    if (!m_globalMode || type != SUBJECT_TYPE_PORT_PFC_RX_CHANGE || !hasGlobalStorm())
         return;
 
     const auto& change = *static_cast<const PortPfcRxUpdate *>(context);
     if (!(change.oldMask & ~change.newMask))
         return;
 
+    // All queues affected by this RX change share the same timestamp.
+    const auto timeUs = nowMicroseconds();
     // Only look up the binding once for all affected queues on this port.
     vector<sai_object_id_t> affected;
-    for (const auto *queues : {&m_stormedQueues, &m_pendingDetections})
+    uint8_t required = change.oldMask | change.newMask;
+    for (const auto& entry : m_queueToPortMap)
     {
-        for (auto queueId : *queues)
-        {
-            const auto it = m_queueToPortMap.find(queueId);
-            if (it != m_queueToPortMap.end() && it->second.port_id == change.portId)
-                affected.push_back(queueId);
-        }
+        if (entry.second.port_id != change.portId)
+            continue;
+        if (!m_stormedQueues.count(entry.first) && !m_pendingPfcChanges.count(entry.first))
+            continue;
+        required |= pendingRxMask(entry.first);
+        affected.push_back(entry.first);
     }
     if (affected.empty())
         return;
 
     // PORT_QOS_MAP deletion can unbind the map before disabling all PFC.
     PfcQueueMap mapping;
-    if (change.newMask && !mapping.read(change.portId, change.oldMask | change.newMask))
+    if (change.newMask && !mapping.read(change.portId, required))
     {
         SWSS_LOG_WARN("Cannot verify RX PFC change on port 0x%" PRIx64 ", will retry", change.portId);
         for (auto queueId : affected)
-            m_pendingPfcChanges[queueId].emplace(change.oldMask, change.newMask);
+            deferPfcEvent(queueId, {PfcEventType::RxChange, change.oldMask, change.newMask, timeUs});
         return;
     }
 
-    // SAI can end mitigation without RECOVERED when the last priority
-    // for the queue is disabled. Do not change DLDR or the watchdog mask.
     for (auto queueId : affected)
     {
+        if (!change.newMask)
+        {
+            closePendingStorm(queueId, true, timeUs);
+            continue;
+        }
         const auto priorities = mapping.priorities(m_queueToPortMap.at(queueId).queue_index);
-        if (!change.newMask || ((change.oldMask & priorities) && !(change.newMask & priorities)))
-            finishStorm(queueId, true);
+        resolvePfcEvents(queueId, priorities);
+        if ((change.oldMask & priorities) && !(change.newMask & priorities))
+            finishStorm(queueId, true, timeUs);
     }
+}
+
+void PfcWdHwOrch::resolvePfcEvents(sai_object_id_t queueId, uint8_t priorities)
+{
+    auto pending = m_pendingPfcChanges.find(queueId);
+    if (pending == m_pendingPfcChanges.end())
+        return;
+
+    // A zero mask on a deferred detection means the port lookup failed.
+    // Resolve it before replaying any transitions for this queue.
+    for (auto& event : pending->second)
+    {
+        if (event.type == PfcEventType::Detection && !event.newMask)
+        {
+            Port port;
+            if (!gPortsOrch->getPort(m_queueToPortMap.at(queueId).port_id, port))
+                return;
+            event.newMask = port.m_pfc_rx_mask;
+        }
+    }
+    for (const auto& event : pending->second)
+    {
+        if (event.type == PfcEventType::Detection)
+        {
+            if (event.newMask & priorities)
+                startStorm(queueId, event.timeUs, &event);
+        }
+        else if (event.type == PfcEventType::Recovery)
+        {
+            finishStorm(queueId, false, event.timeUs, &event);
+        }
+        else if ((event.oldMask & priorities) && !(event.newMask & priorities))
+        {
+            finishStorm(queueId, true, event.timeUs, &event);
+        }
+    }
+    m_pendingPfcChanges.erase(pending);
+    // A late detection with RX disabled never started a storm.
+    if (!m_stormedQueues.count(queueId))
+        getCountersTable()->hset(sai_serialize_object_id(queueId), PFC_WD_QUEUE_STATUS, PFC_WD_QUEUE_STATUS_OPERATIONAL);
+}
+
+void PfcWdHwOrch::closePendingStorm(sai_object_id_t queueId, bool interrupted, uint64_t timeUs)
+{
+    auto pending = m_pendingPfcChanges.find(queueId);
+    if (pending != m_pendingPfcChanges.end())
+    {
+        // A second detection may follow a deferred OFF. Resolve both
+        // before consuming RECOVERED, even if the timer has not run yet.
+        const auto& info = m_queueToPortMap.at(queueId);
+        PfcQueueMap mapping;
+        if (mapping.read(info.port_id, pendingRxMask(queueId)))
+        {
+            resolvePfcEvents(queueId, mapping.priorities(info.queue_index));
+            pending = m_pendingPfcChanges.find(queueId);
+        }
+        if (pending != m_pendingPfcChanges.end())
+        {
+            // An OFF followed by DETECTED can be a new storm or a
+            // duplicate on a shared queue. Keep RECOVERED in order until
+            // the mapping can distinguish the two cases.
+            bool sawRxChange = false;
+            for (const auto& event : pending->second)
+            {
+                if (event.type == PfcEventType::RxChange)
+                    sawRxChange = true;
+                else if (event.type == PfcEventType::Detection && sawRxChange && !interrupted)
+                {
+                    deferPfcEvent(queueId, {PfcEventType::Recovery, 0, 0, timeUs});
+                    return;
+                }
+            }
+
+            // A single notification pair needs no map to confirm recovery.
+            for (const auto& event : pending->second)
+            {
+                if (event.type == PfcEventType::Detection)
+                    startStorm(queueId, event.timeUs, &event);
+                else if (event.type == PfcEventType::Recovery)
+                    finishStorm(queueId, false, event.timeUs, &event);
+            }
+            m_pendingPfcChanges.erase(pending);
+        }
+    }
+    finishStorm(queueId, interrupted, timeUs);
 }
 
 void PfcWdHwOrch::retryPfcChecks()
@@ -142,29 +281,10 @@ void PfcWdHwOrch::retryPfcChecks()
     {
         const auto queueId = it->first;
         const auto& info = m_queueToPortMap.at(queueId);
-        uint8_t required = 0;
-        for (const auto& change : it->second)
-            required |= change.first | change.second;
+        ++it;
         PfcQueueMap mapping;
-        if (!mapping.read(info.port_id, required))
-        {
-            ++it;
-            continue;
-        }
-        const auto priorities = mapping.priorities(info.queue_index);
-        const bool interrupted = std::any_of(it->second.begin(), it->second.end(),
-            [priorities](const RxTransition& change) {
-                return (change.first & priorities) && !(change.second & priorities);
-            });
-        it = m_pendingPfcChanges.erase(it);
-        if (interrupted)
-            finishStorm(queueId, true);
-    }
-
-    // detectStorm can erase the current entry. A pending OFF takes precedence.
-    for (auto it = m_pendingDetections.begin(); it != m_pendingDetections.end();)
-    {
-        detectStorm(*it++);
+        if (mapping.read(info.port_id, pendingRxMask(queueId)))
+            resolvePfcEvents(queueId, mapping.priorities(info.queue_index));
     }
 }
 
@@ -285,7 +405,7 @@ task_process_status PfcWdHwOrch::applyGlobal(const vector<FieldValueTuple>& data
     // Finish disabling the old queues before processing the latest configuration.
     if (m_globalRemovalPending)
     {
-        if (!m_stormedQueues.empty() || !disableGlobalPorts())
+        if (hasGlobalStorm() || !disableGlobalPorts())
             return task_process_status::task_need_retry;
         m_globalRemovalPending = false;
     }
@@ -338,7 +458,7 @@ task_process_status PfcWdHwOrch::applyGlobal(const vector<FieldValueTuple>& data
     }
     bool changed = next.enabled != m_globalConfig.enabled || next.detection != m_globalConfig.detection ||
                    next.restoration != m_globalConfig.restoration || next.action != m_globalConfig.action;
-    if (changed && !m_stormedQueues.empty()) return task_process_status::task_need_retry;
+    if (changed && hasGlobalStorm()) return task_process_status::task_need_retry;
     if (!next.enabled)
     {
         if (!disableGlobalPorts())
@@ -392,7 +512,7 @@ bool PfcWdHwOrch::reconcileGlobalPorts()
     if (!m_globalConfig.enabled)
     {
         // A failed rollback can leave queues armed even if no new SET arrives.
-        return m_queueToPortMap.empty() || (m_stormedQueues.empty() && disableGlobalPorts());
+        return m_queueToPortMap.empty() || (!hasGlobalStorm() && disableGlobalPorts());
     }
     bool complete = true;
     for (const auto& name : m_globalPorts)
@@ -458,10 +578,10 @@ bool PfcWdHwOrch::disableGlobalPort(const string& name)
 {
     // The PFC mask can change between DETECTED and RECOVERED. Check the
     // tracked queues before disabling any queue on this port.
-    for (const auto queueId : m_stormedQueues)
+    for (const auto& queue : m_queueToPortMap)
     {
-        const auto queue = m_queueToPortMap.find(queueId);
-        if (queue != m_queueToPortMap.end() && queue->second.port_alias == name)
+        if (queue.second.port_alias == name &&
+            (m_stormedQueues.count(queue.first) || m_pendingPfcChanges.count(queue.first)))
             return false;
     }
 
@@ -478,8 +598,6 @@ bool PfcWdHwOrch::disableGlobalPort(const string& name)
             ++it;
             continue;
         }
-        m_pendingDetections.erase(it->first);
-        m_pendingPfcChanges.erase(it->first);
         clearQueueCounterState(it->first);
         it = m_queueToPortMap.erase(it);
     }

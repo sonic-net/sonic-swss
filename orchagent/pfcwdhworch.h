@@ -66,7 +66,6 @@ private:
     PfcWdHwOrch(DBConnector *db, vector<string> &tableNames, const vector<sai_port_stat_t> &portStatIds,
                 std::unique_ptr<DeadlockSubscription> subscription);
 
-    bool m_globalMode = false;
     bool m_globalRemovalPending = false;
     DBConnector *m_configDb = nullptr;
     struct GlobalConfig
@@ -88,13 +87,29 @@ private:
     void cleanupSoftwareState();
 
     Subject *m_pfcRxSubject = nullptr;
+    // Replay RX changes and SAI notifications with the time and TX sample from
+    // each transition, even when recovery precedes a successful map read.
+    enum class PfcEventType : uint8_t { Detection, RxChange, Recovery };
+    struct PendingPfcEvent
+    {
+        PfcEventType type;
+        uint8_t oldMask;
+        uint8_t newMask;
+        uint64_t timeUs;
+        PfcWdHwStats counters{};
+        bool sampled = false;
+    };
+    std::map<sai_object_id_t, std::vector<PendingPfcEvent>> m_pendingPfcChanges;
+    bool hasGlobalStorm() const;
+    uint8_t pendingRxMask(sai_object_id_t queueId) const;
+    void deferPfcEvent(sai_object_id_t queueId, PendingPfcEvent event);
     void detectStorm(sai_object_id_t queueId);
-    void finishStorm(sai_object_id_t queueId, bool interrupted);
+    void startStorm(sai_object_id_t queueId, uint64_t timeUs, const PendingPfcEvent *pending = nullptr);
+    void finishStorm(sai_object_id_t queueId, bool interrupted, uint64_t timeUs,
+                     const PendingPfcEvent *pending = nullptr);
     void retryPfcChecks();
-    // Keep the original RX transitions if a QoS map read fails.
-    using RxTransition = std::pair<uint8_t, uint8_t>;
-    std::map<sai_object_id_t, std::set<RxTransition>> m_pendingPfcChanges;
-    std::set<sai_object_id_t> m_pendingDetections;
+    void resolvePfcEvents(sai_object_id_t queueId, uint8_t priorities);
+    void closePendingStorm(sai_object_id_t queueId, bool interrupted, uint64_t timeUs);
 
     // The counter types and the COUNTERS_DB access are shared with the software
     // watchdog.
@@ -113,10 +128,12 @@ private:
     bool readHwCounters(sai_object_id_t queueId, PfcWdHwStats& counters);
 
     // Baseline the counters when a storm is detected
-    void initQueueCounters(const string& queueIdStr, sai_object_id_t queueId);
+    void initQueueCounters(const string& queueIdStr, sai_object_id_t queueId,
+                           const PendingPfcEvent *pending = nullptr);
 
     // Commit the counters periodically and on recovery
-    void updateQueueCounters(const string& queueIdStr, sai_object_id_t queueId, bool periodic);
+    void updateQueueCounters(const string& queueIdStr, sai_object_id_t queueId, bool periodic,
+                             const PendingPfcEvent *pending = nullptr);
 
     // Hardware-specific methods
     bool configureHwWatchdog(const Port& port, uint32_t detectionTime,

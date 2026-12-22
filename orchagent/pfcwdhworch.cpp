@@ -71,8 +71,7 @@ PfcWdHwOrch::PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
 PfcWdHwOrch::PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
                          const vector<sai_port_stat_t> &portStatIds,
                          std::unique_ptr<DeadlockSubscription> subscription):
-    PfcWdBaseOrch(db, tableNames),
-    m_globalMode(subscription != nullptr),
+    PfcWdBaseOrch(db, tableNames, subscription != nullptr),
     m_configDb(db),
     c_portStatIds(portStatIds),
     m_detectionTimeMin(0),
@@ -293,7 +292,10 @@ void PfcWdHwOrch::onQueuePfcDeadlock(uint32_t count, sai_queue_deadlock_notifica
         }
         else if (notification.event == SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED)
         {
-            finishStorm(queueId, false);
+            if (m_globalMode)
+                closePendingStorm(queueId, false, nowMicroseconds());
+            else
+                finishStorm(queueId, false, 0);
         }
         else
         {
@@ -303,27 +305,26 @@ void PfcWdHwOrch::onQueuePfcDeadlock(uint32_t count, sai_queue_deadlock_notifica
     }
 }
 
-void PfcWdHwOrch::finishStorm(sai_object_id_t queueId, bool interrupted)
+void PfcWdHwOrch::finishStorm(sai_object_id_t queueId, bool interrupted, uint64_t timeUs,
+                                const PendingPfcEvent *pending)
 {
-    m_pendingDetections.erase(queueId);
-    m_pendingPfcChanges.erase(queueId);
     auto it = m_queueToPortMap.find(queueId);
     if (it == m_queueToPortMap.end() || !m_stormedQueues.erase(queueId))
         return;
 
     // Only the first event to end this storm can commit the final sample.
-    updateQueueCounters(sai_serialize_object_id(queueId), queueId, false);
+    updateQueueCounters(sai_serialize_object_id(queueId), queueId, false, pending);
     m_queueBaselineStats.erase(queueId);
     const auto& info = it->second;
     if (interrupted)
     {
-        recordStormEnd(info.port_alias, info.queue_index, queueId, true);
+        recordStormEnd(info.port_alias, info.queue_index, queueId, true, timeUs);
         SWSS_LOG_NOTICE("PFC watchdog storm interrupted on %s:%u by RX PFC disable",
                         info.port_alias.c_str(), info.queue_index);
     }
     else
     {
-        report_pfc_restored(queueId, info.port_id, info.queue_index, info.port_alias);
+        report_pfc_restored(queueId, info.port_id, info.queue_index, info.port_alias, timeUs);
     }
 }
 
@@ -1128,14 +1129,15 @@ bool PfcWdHwOrch::readHwCounters(sai_object_id_t queueId, PfcWdHwStats& counters
     return PfcWdBaseOrch::readQueueSaiStats(queueId, counters);
 }
 
-void PfcWdHwOrch::initQueueCounters(const string& queueIdStr, sai_object_id_t queueId)
+void PfcWdHwOrch::initQueueCounters(const string& queueIdStr, sai_object_id_t queueId,
+                                    const PendingPfcEvent *pending)
 {
     SWSS_LOG_ENTER();
 
     // An unusable sample is not a baseline. The storm is still recorded, and
     // the first sampled pass of the timer seeds the baseline.
-    PfcWdHwStats hwStats = {};
-    const bool sampled = readHwCounters(queueId, hwStats);
+    PfcWdHwStats hwStats = pending ? pending->counters : PfcWdHwStats{};
+    const bool sampled = pending ? pending->sampled : readHwCounters(queueId, hwStats);
 
     PfcWdHwStats discarded = {};
     PfcWdHwStats& baseline = sampled ? m_queueBaselineStats[queueId] : discarded;
@@ -1149,12 +1151,12 @@ void PfcWdHwOrch::initQueueCounters(const string& queueIdStr, sai_object_id_t qu
 }
 
 void PfcWdHwOrch::updateQueueCounters(const string& queueIdStr, sai_object_id_t queueId,
-                                      bool periodic)
+                                      bool periodic, const PendingPfcEvent *pending)
 {
     SWSS_LOG_ENTER();
 
-    PfcWdHwStats hwStats = {};
-    const bool sampled = readHwCounters(queueId, hwStats);
+    PfcWdHwStats hwStats = pending ? pending->counters : PfcWdHwStats{};
+    const bool sampled = pending ? pending->sampled : readHwCounters(queueId, hwStats);
 
     // A periodic pass with nothing to read adds nothing. A recovery closes the
     // storm with or without a sample.
@@ -1222,7 +1224,9 @@ void PfcWdHwOrch::doTask(SelectableTimer &timer)
 
     for (auto queueId : m_stormedQueues)
     {
-        updateQueueCounters(sai_serialize_object_id(queueId), queueId, true);
+        // Do not charge traffic after a possible OFF to the previous storm.
+        if (!m_globalMode || !m_pendingPfcChanges.count(queueId))
+            updateQueueCounters(sai_serialize_object_id(queueId), queueId, true);
     }
 }
 

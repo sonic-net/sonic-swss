@@ -199,7 +199,7 @@ void OrchDaemon::disableRingBuffer() {
     Orch::gRingBuffer = nullptr;
 }
 
-static const vector<sai_port_stat_t> mlnxPfcWdPortStats =
+static const vector<sai_port_stat_t> pfcWdPortStatIds =
 {
     SAI_PORT_STAT_PFC_0_RX_PAUSE_DURATION_US,
     SAI_PORT_STAT_PFC_1_RX_PAUSE_DURATION_US,
@@ -219,7 +219,7 @@ static const vector<sai_port_stat_t> mlnxPfcWdPortStats =
     SAI_PORT_STAT_PFC_7_RX_PKTS,
 };
 
-void OrchDaemon::initMellanoxSwPfcWd(vector<string>& tables)
+void OrchDaemon::initSwPfcWd(vector<string>& tables)
 {
     static const vector<sai_queue_stat_t> queueStatIds = {
         SAI_QUEUE_STAT_PACKETS,
@@ -228,14 +228,14 @@ void OrchDaemon::initMellanoxSwPfcWd(vector<string>& tables)
     static const vector<sai_queue_attr_t> queueAttrIds;
 
     m_orchList.push_back(new PfcWdSwOrch<PfcWdZeroBufferHandler, PfcWdLossyHandler>(
-            m_configDb, tables, mlnxPfcWdPortStats, queueStatIds, queueAttrIds, PFC_WD_POLL_MSECS));
+            m_configDb, tables, pfcWdPortStatIds, queueStatIds, queueAttrIds, PFC_WD_POLL_MSECS));
 }
 
 void OrchDaemon::initMellanoxPfcWd(vector<string>& tables, const string& profilePath)
 {
     if (!pfcWdGlobalProfileFile(profilePath))
     {
-        initMellanoxSwPfcWd(tables);
+        initSwPfcWd(tables);
         // The base constructor clears the previous row. Publish the capability afterwards.
         Table state(m_stateDb, PFC_WD_STATE_TABLE);
         state.hset(PFC_WD_STATE_KEY, "HW_CAPABLE", "NONE");
@@ -244,7 +244,7 @@ void OrchDaemon::initMellanoxPfcWd(vector<string>& tables, const string& profile
 
     if (PfcWdHwOrch::supportsGlobalRecovery())
     {
-        auto orch = PfcWdHwOrch::createGlobal(m_configDb, tables, mlnxPfcWdPortStats);
+        auto orch = PfcWdHwOrch::createGlobal(m_configDb, tables, pfcWdPortStatIds);
         if (orch)
         {
             m_orchList.push_back(orch.release());
@@ -763,7 +763,7 @@ bool OrchDaemon::init()
     }
     else if (platform == VS_PLATFORM_SUBSTRING)
     {
-        initMellanoxSwPfcWd(pfc_wd_tables);
+        initSwPfcWd(pfc_wd_tables);
     }
     else if ((platform == MRVL_TL_PLATFORM_SUBSTRING)
 	     || (platform == MRVL_PRST_PLATFORM_SUBSTRING)

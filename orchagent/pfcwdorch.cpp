@@ -51,8 +51,9 @@ void PfcWdBaseOrch::clearPreviousRunState()
     }
 }
 
-PfcWdBaseOrch::PfcWdBaseOrch(DBConnector *db, vector<string> &tableNames):
+PfcWdBaseOrch::PfcWdBaseOrch(DBConnector *db, vector<string> &tableNames, bool globalMode):
     Orch(db, tableNames),
+    m_globalMode(globalMode),
     m_countersDb(new DBConnector("COUNTERS_DB", 0, false, "", true)),
     m_countersTable(new Table(m_countersDb.get(), COUNTERS_TABLE)),
     m_stateDb(new DBConnector("STATE_DB", 0, false, "", true)),
@@ -67,7 +68,10 @@ PfcWdBaseOrch::PfcWdBaseOrch(DBConnector *db, vector<string> &tableNames):
     // previous run wrote, such as HARDWARE after a restart into software mode.
     // The derived constructor writes this run's recovery mechanism.
     // GLOBAL recovery needs the previous mode to distinguish an upgrade from a restart.
-    m_stateTable->hget(PFC_WD_STATE_KEY, PFC_WD_RECOVERY_MECHANISM, m_previousRecoveryMechanism);
+    if (m_globalMode)
+    {
+        m_stateTable->hget(PFC_WD_STATE_KEY, PFC_WD_RECOVERY_MECHANISM, m_previousRecoveryMechanism);
+    }
     m_stateTable->del(PFC_WD_STATE_KEY);
 
     clearPreviousRunState();
@@ -211,8 +215,8 @@ void PfcWdBaseOrch::doTask(Consumer& consumer)
                     break;
                 case task_process_status::task_need_retry:
                     SWSS_LOG_INFO("Failed to process PFC watchdog %s task, retry it", op.c_str());
-                    // A newer SET for this key must wait for its DEL to finish.
-                    if (op == DEL_COMMAND)
+                    // Only GLOBAL mode defers a newer SET behind a pending DEL.
+                    if (m_globalMode && op == DEL_COMMAND)
                         it = consumer.m_toSync.upper_bound(key);
                     else
                         ++it;
@@ -458,7 +462,7 @@ task_process_status PfcWdBaseOrch::deleteEntry(const string& name)
 
 void PfcWdBaseOrch::report_pfc_storm(sai_object_id_t queueId, sai_object_id_t portId,
                                      uint8_t queueIndex, const string& portAlias,
-                                     const string& info)
+                                     const string& info, uint64_t eventTimeUs)
 {
     event_params_t params = {
         { "ifname", portAlias },
@@ -489,11 +493,11 @@ void PfcWdBaseOrch::report_pfc_storm(sai_object_id_t queueId, sai_object_id_t po
 
     event_publish(g_events_handle, "pfc-storm", &params);
 
-    recordStormDetected(portAlias, queueIndex);
+    recordStormDetected(portAlias, queueIndex, eventTimeUs);
 }
 
 void PfcWdBaseOrch::report_pfc_restored(sai_object_id_t queueId, sai_object_id_t portId,
-                                        uint8_t queueIndex, const string& portAlias)
+                                        uint8_t queueIndex, const string& portAlias, uint64_t eventTimeUs)
 {
     SWSS_LOG_NOTICE(
         "PFC Watchdog storm restored on port %s, queue index %d, queue id 0x%" PRIx64 " and port id 0x%" PRIx64 ".",
@@ -502,7 +506,7 @@ void PfcWdBaseOrch::report_pfc_restored(sai_object_id_t queueId, sai_object_id_t
         queueId,
         portId);
 
-    recordStormEnd(portAlias, queueIndex, queueId, false);
+    recordStormEnd(portAlias, queueIndex, queueId, false, eventTimeUs);
 }
 
 // A malformed value reads as zero instead of throwing out of the watchdog
@@ -665,7 +669,7 @@ static string stormField(uint64_t number, const char* suffix)
     return "storm_" + to_string(number) + "_" + suffix;
 }
 
-static uint64_t nowMicroseconds()
+uint64_t PfcWdBaseOrch::nowMicroseconds()
 {
     struct timeval tv;
     gettimeofday(&tv, nullptr);
@@ -768,7 +772,7 @@ void PfcWdBaseOrch::interruptStorm(const string& portAlias, uint8_t queueIndex)
     }
 }
 
-void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIndex)
+void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIndex, uint64_t eventTimeUs)
 {
     SWSS_LOG_ENTER();
 
@@ -783,7 +787,7 @@ void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIn
             return;
         }
 
-        const string now = to_string(nowMicroseconds());
+        const string now = to_string(eventTimeUs ? eventTimeUs : nowMicroseconds());
 
         m_queueStateTable->set(key, {
             {PFC_WD_QUEUE_STATE_STATUS, PFC_WD_QUEUE_STATE_STATUS_DETECTED},
@@ -829,14 +833,14 @@ void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIn
 }
 
 void PfcWdBaseOrch::recordStormEnd(const string& portAlias, uint8_t queueIndex,
-                                  sai_object_id_t queueId, bool interrupted)
+                                  sai_object_id_t queueId, bool interrupted, uint64_t eventTimeUs)
 {
     SWSS_LOG_ENTER();
 
     const string key = stormKey(portAlias, queueIndex);
     try
     {
-        const uint64_t nowUs = nowMicroseconds();
+        const uint64_t nowUs = eventTimeUs ? eventTimeUs : nowMicroseconds();
         const string now = to_string(nowUs);
 
         vector<FieldValueTuple> state = {
@@ -855,7 +859,7 @@ void PfcWdBaseOrch::recordStormEnd(const string& portAlias, uint8_t queueIndex,
                                                 ? (nowUs - detectUs) / 1000 : 0);
             if (interrupted)
             {
-                interruptStorm(portAlias, queueIndex);
+                m_stormHistoryTable->hset(key, stormField(n, PFC_WD_STORM_HISTORY_INTERRUPTED), now);
             }
             else
             {

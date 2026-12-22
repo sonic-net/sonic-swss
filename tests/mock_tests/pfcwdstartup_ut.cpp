@@ -84,6 +84,7 @@ namespace pfcwd_startup_test
         EXPECT_EQ(0u, capabilityQueries);
         ASSERT_EQ(1u, daemon->m_orchList.size());
         EXPECT_NE(nullptr, dynamic_cast<SoftwareOrch*>(daemon->m_orchList.front()));
+        EXPECT_FALSE(gPortsOrch->pfcRxChanges.hasSubscribers());
         expectState("HW_CAPABLE", "NONE");
         expectState(PFC_WD_RECOVERY_MECHANISM, "SOFTWARE");
     }
@@ -178,14 +179,15 @@ namespace pfcwd_startup_test
         EXPECT_EQ(1u, consumer->m_toSync.count("Ethernet0"));
     }
 
-    TEST_F(PfcWdStartupTest, SoftwareStartupUsedByVsDoesNotPublishMellanoxMode)
+    TEST_F(PfcWdStartupTest, VsSoftwareStartupDoesNotPublishHwCapability)
     {
         sai_cap_ut::AttrCapabilityOverrideGuard guard([](sai_object_type_t type, sai_attr_id_t attr,
                 sai_attr_capability_t*, sai_status_t*) {
             EXPECT_FALSE(type == SAI_OBJECT_TYPE_QUEUE && attr == SAI_QUEUE_ATTR_ENABLE_PFC_DLDR);
             return false;
         });
-        daemon->initMellanoxSwPfcWd(tables);
+        daemon->initSwPfcWd(tables);
+        EXPECT_FALSE(gPortsOrch->pfcRxChanges.hasSubscribers());
         ASSERT_EQ(1u, daemon->m_orchList.size());
         EXPECT_NE(nullptr, dynamic_cast<SoftwareOrch*>(daemon->m_orchList.front()));
         string value;
