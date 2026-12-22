@@ -754,6 +754,50 @@ namespace intfsorch_test
         ASSERT_EQ(port.m_nat_zone_id, 7u);
     }
 
+    TEST_F(IntfsOrchTest, IntfsOrchProxyArpKeptOnIpRemoval)
+    {
+        Table vlan_table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+        vlan_table.set("Vlan1000", {{"admin_status", "up"}, {"mtu", "9100"}});
+        gPortsOrch->addExistingData(&vlan_table);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan1000", vlan));
+
+        auto floodType = [&vlan]()
+        {
+            sai_attribute_t attr;
+            attr.id = SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE;
+            EXPECT_EQ(sai_vlan_api->get_vlan_attribute(vlan.m_vlan_info.vlan_oid, 1, &attr), SAI_STATUS_SUCCESS);
+            return attr.value.s32;
+        };
+
+        auto consumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+        std::deque<KeyOpFieldsValuesTuple> entries = {
+            {"Vlan1000", "SET", {{"proxy_arp", "enabled"}}},
+            {"Vlan1000:192.168.0.1/21", "SET", {{"scope", "global"}, {"family", "IPv4"}}}
+        };
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        ASSERT_EQ(floodType(), SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+
+        // Removing an address leaves proxy ARP enabled on the interface.
+        entries = {{"Vlan1000:192.168.0.1/21", "DEL", {}}};
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        ASSERT_TRUE(gIntfsOrch->getSyncdIntfses().at("Vlan1000").proxy_arp);
+        ASSERT_EQ(floodType(), SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+
+        // Removing the interface disables it.
+        entries = {{"Vlan1000", "DEL", {}}};
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        ASSERT_EQ(floodType(), SAI_VLAN_FLOOD_CONTROL_TYPE_ALL);
+    }
+
     /*
      * vlanmgrd writes the VLAN_MEMBER DEL and intfmgrd writes the INTF SET
      * independently, so orchagent can see the router interface request for a

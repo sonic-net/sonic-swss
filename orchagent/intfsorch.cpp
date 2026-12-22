@@ -1197,7 +1197,7 @@ void IntfsOrch::doTask(Consumer &consumer)
                 vnet_name = m_vnetInfses.at(alias);
             }
 
-            if (m_syncdIntfses[alias].proxy_arp)
+            if (!ip_prefix_in_key && m_syncdIntfses[alias].proxy_arp)
             {
                 setIntfProxyArp(alias, "disabled");
             }
