@@ -1,3 +1,5 @@
+#[cfg(feature = "benchmark")]
+pub mod benchmark;
 #[cfg(feature = "clickhouse")]
 pub mod clickhouse;
 pub mod control_netlink;

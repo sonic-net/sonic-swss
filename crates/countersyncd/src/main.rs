@@ -250,6 +250,10 @@ struct Args {
     #[arg(long)]
     clickhouse_config: Option<std::path::PathBuf>,
 
+    #[cfg(feature = "benchmark")]
+    #[command(flatten)]
+    benchmark: actor::benchmark::BenchmarkArgs,
+
     /// Enable stats reporting to console
     #[arg(short, long, default_value = "false")]
     enable_stats: bool,
@@ -489,6 +493,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         command_receiver,
         args.netlink_rcvbuf,
     );
+    // The benchmark's socket receives no commands. Keep both channels open.
+    #[cfg(all(feature = "benchmark", not(test)))]
+    let (_no_commands, no_commands) = channel(1);
+    #[cfg(all(feature = "benchmark", not(test)))]
+    let _replaced = args.benchmark.open(args.netlink_rcvbuf)?.map(|socket| {
+        let input = DataNetlinkActor::new_benchmark(socket, no_commands, 0x20);
+        std::mem::replace(&mut data_netlink, input)
+    });
     data_netlink.add_recipient(ipfix_record_sender);
 
     let control_netlink = ControlNetlinkActor::new(family.as_str(), group.as_str(), command_sender);

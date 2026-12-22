@@ -562,6 +562,13 @@ impl ClickHouseActor {
             self.config.transport_error_policy == TransportErrorPolicy::DropAndReconnect;
         match result {
             Ok((blocks, bytes)) => {
+                #[cfg(feature = "benchmark")]
+                log::info!(
+                    "Benchmark INSERT ACK run={} blocks={blocks} records={} points={} body_bytes={bytes}",
+                    self.run,
+                    counts.records,
+                    counts.points,
+                );
                 self.committed += counts;
                 self.committed_blocks += blocks;
                 self.committed_bytes += bytes;
