@@ -2,6 +2,7 @@
 #define PFC_WATCHDOG_HW_H
 
 #include "pfcwdorch.h"
+#include "observer.h"
 #include "timer.h"
 #include "dbconnector.h"
 #include <memory>
@@ -26,7 +27,7 @@ enum class PfcWdRecoveryMode
 // Both DLDR and DLR_INIT select hardware; DLR_INIT alone selects hybrid.
 PfcWdRecoveryMode selectPfcWdRecoveryMode(bool dldrCapable, bool dlrInitCapable);
 
-class PfcWdHwOrch: public PfcWdBaseOrch
+class PfcWdHwOrch: public PfcWdBaseOrch, public Observer
 {
 public:
     PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
@@ -35,6 +36,8 @@ public:
                                                      const vector<sai_port_stat_t> &portStatIds);
     virtual ~PfcWdHwOrch(void);
     static bool supportsGlobalRecovery();
+    void detachObservers() override;
+    void update(SubjectType type, void *context) override;
 
     // Implementation-specific methods
     virtual bool startWdOnPort(const Port& port, uint32_t detectionTime,
@@ -83,6 +86,15 @@ private:
     bool disableGlobalPorts();
     bool disableGlobalPort(const string& name);
     void cleanupSoftwareState();
+
+    Subject *m_pfcRxSubject = nullptr;
+    void detectStorm(sai_object_id_t queueId);
+    void finishStorm(sai_object_id_t queueId, bool interrupted);
+    void retryPfcChecks();
+    // Keep the original RX transitions if a QoS map read fails.
+    using RxTransition = std::pair<uint8_t, uint8_t>;
+    std::map<sai_object_id_t, std::set<RxTransition>> m_pendingPfcChanges;
+    std::set<sai_object_id_t> m_pendingDetections;
 
     // The counter types and the COUNTERS_DB access are shared with the software
     // watchdog.

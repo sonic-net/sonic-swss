@@ -192,6 +192,9 @@ protected:
     void report_pfc_restored(sai_object_id_t queueId, sai_object_id_t portId,
                             uint8_t queueIndex, const string& portAlias);
 
+    // Update current state for both normal and interrupted recoveries.
+    void recordStormEnd(const string& portAlias, uint8_t queueIndex, sai_object_id_t queueId, bool interrupted);
+
     // Mark the queue's open storm interrupted: handling ended without a restore.
     void interruptStorm(const string& portAlias, uint8_t queueIndex);
 
@@ -220,7 +223,6 @@ private:
 
     // PFC_WD_STATE / PFC_WD_STORM_HISTORY writers; none of them throw.
     void recordStormDetected(const string& portAlias, uint8_t queueIndex);
-    void recordStormRestored(const string& portAlias, uint8_t queueIndex, sai_object_id_t queueId);
     void clearStormLog(const string& portAlias);
     // Cold start: mark open storms interrupted and reset PFC_WD_STATE.
     void closeStormsOnColdStart();

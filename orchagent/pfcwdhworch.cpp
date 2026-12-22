@@ -101,6 +101,11 @@ PfcWdHwOrch::PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
     initializeTimerRanges();
     setupNotifications(std::move(subscription));
     recoverWarmReboot(db);
+    if (m_globalMode)
+    {
+        m_pfcRxSubject = &gPortsOrch->pfcRxChanges;
+        m_pfcRxSubject->attach(this);
+    }
 
     SWSS_LOG_NOTICE("Hardware-based PFC watchdog initialization complete");
 }
@@ -122,8 +127,16 @@ PfcWdRecoveryMode selectPfcWdRecoveryMode(bool dldrCapable, bool dlrInitCapable)
 
 PfcWdHwOrch::~PfcWdHwOrch(void)
 {
-    SWSS_LOG_ENTER();
+    detachObservers();
+}
 
+void PfcWdHwOrch::detachObservers()
+{
+    if (m_pfcRxSubject)
+    {
+        m_pfcRxSubject->detach(this);
+        m_pfcRxSubject = nullptr;
+    }
 }
 
 void PfcWdHwOrch::initializeTimerRanges()
@@ -264,87 +277,53 @@ void PfcWdHwOrch::onQueuePfcDeadlock(uint32_t count, sai_queue_deadlock_notifica
 
     for (uint32_t i = 0; i < count; i++)
     {
-        auto& notification = data[i];
-        if (m_globalMode && m_queueToPortMap.count(notification.queue_id) == 0)
+        const auto& notification = data[i];
+        const auto queueId = notification.queue_id;
+        if (!m_queueToPortMap.count(queueId))
         {
+            if (!m_globalMode)
+                SWSS_LOG_WARN("PFC watchdog event on unknown queue 0x%" PRIx64, queueId);
             continue;
         }
 
-        // Look up port information for this queue
-        sai_object_id_t port_id = 0;
-        string port_alias;
-        uint8_t queue_index = 0;
-        bool port_found = false;
-
-        auto it = m_queueToPortMap.find(notification.queue_id);
-        if (it != m_queueToPortMap.end())
-        {
-            port_id = it->second.port_id;
-            port_alias = it->second.port_alias;
-            queue_index = it->second.queue_index;
-            port_found = true;
-        }
-
+        // SAI manages recovery. These notifications are copies from ASIC_DB.
         if (notification.event == SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED)
         {
-            if (port_found)
-            {
-                // Report the storm only on the transition into it. The hardware
-                // repeats DETECTED while the queue stays deadlocked, and each
-                // report publishes a pfc-storm event, which would otherwise
-                // inflate anything counting storms downstream.
-                if (m_stormedQueues.insert(notification.queue_id).second)
-                {
-                    SWSS_LOG_DEBUG("PfcWdHwOrch: Queue 0x%" PRIx64 " entered storm", notification.queue_id);
-
-                    initQueueCounters(sai_serialize_object_id(notification.queue_id),
-                                      notification.queue_id);
-
-                    this->report_pfc_storm(notification.queue_id, port_id,
-                                          queue_index, port_alias, "");
-                }
-            }
-            else
-            {
-                SWSS_LOG_WARN("PFC Watchdog detected PFC storm on queue id 0x%" PRIx64 ", port unknown", notification.queue_id);
-            }
-
-            // Recovery mode is not selectable from here. This notification reached us over
-            // the ASIC_DB NOTIFICATIONS channel, so `notification` is a local copy that
-            // sai_deserialize_free_queue_deadlock_ntf releases once this handler returns;
-            // writing app_managed_recovery would set a field nothing reads and could not
-            // travel back to SAI. Hardware-managed recovery is what the ASIC already does
-            // for a port configured through configureHwWatchdog.
+            detectStorm(queueId);
         }
         else if (notification.event == SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED)
         {
-            if (port_found)
-            {
-                // Same as the detection side: report only the transition, so a
-                // repeated RECOVERED does not publish a restore for a queue that
-                // is not in storm.
-                if (m_stormedQueues.erase(notification.queue_id) != 0)
-                {
-                    SWSS_LOG_DEBUG("PfcWdHwOrch: Queue 0x%" PRIx64 " left storm", notification.queue_id);
-
-                    updateQueueCounters(sai_serialize_object_id(notification.queue_id),
-                                        notification.queue_id, false);
-                    m_queueBaselineStats.erase(notification.queue_id);
-
-                    this->report_pfc_restored(notification.queue_id, port_id,
-                                             queue_index, port_alias);
-                }
-            }
-            else
-            {
-                SWSS_LOG_WARN("PFC Watchdog storm restored on queue id 0x%" PRIx64 ", port unknown", notification.queue_id);
-            }
+            finishStorm(queueId, false);
         }
         else
         {
             SWSS_LOG_ERROR("Unknown PFC deadlock event type %d on queue 0x%" PRIx64,
-                          notification.event, notification.queue_id);
+                           notification.event, queueId);
         }
+    }
+}
+
+void PfcWdHwOrch::finishStorm(sai_object_id_t queueId, bool interrupted)
+{
+    m_pendingDetections.erase(queueId);
+    m_pendingPfcChanges.erase(queueId);
+    auto it = m_queueToPortMap.find(queueId);
+    if (it == m_queueToPortMap.end() || !m_stormedQueues.erase(queueId))
+        return;
+
+    // Only the first event to end this storm can commit the final sample.
+    updateQueueCounters(sai_serialize_object_id(queueId), queueId, false);
+    m_queueBaselineStats.erase(queueId);
+    const auto& info = it->second;
+    if (interrupted)
+    {
+        recordStormEnd(info.port_alias, info.queue_index, queueId, true);
+        SWSS_LOG_NOTICE("PFC watchdog storm interrupted on %s:%u by RX PFC disable",
+                        info.port_alias.c_str(), info.queue_index);
+    }
+    else
+    {
+        report_pfc_restored(queueId, info.port_id, info.queue_index, info.port_alias);
     }
 }
 
@@ -1237,6 +1216,7 @@ void PfcWdHwOrch::doTask(SelectableTimer &timer)
 
     if (m_globalMode)
     {
+        retryPfcChecks();
         reconcileGlobalPorts();
     }
 

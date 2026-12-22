@@ -502,7 +502,7 @@ void PfcWdBaseOrch::report_pfc_restored(sai_object_id_t queueId, sai_object_id_t
         queueId,
         portId);
 
-    recordStormRestored(portAlias, queueIndex, queueId);
+    recordStormEnd(portAlias, queueIndex, queueId, false);
 }
 
 // A malformed value reads as zero instead of throwing out of the watchdog
@@ -828,8 +828,8 @@ void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIn
     }
 }
 
-void PfcWdBaseOrch::recordStormRestored(const string& portAlias, uint8_t queueIndex,
-                                        sai_object_id_t queueId)
+void PfcWdBaseOrch::recordStormEnd(const string& portAlias, uint8_t queueIndex,
+                                  sai_object_id_t queueId, bool interrupted)
 {
     SWSS_LOG_ENTER();
 
@@ -853,16 +853,23 @@ void PfcWdBaseOrch::recordStormRestored(const string& portAlias, uint8_t queueIn
             uint64_t detectUs = 0;
             const string durationMs = to_string((parseDecimal(detected, detectUs) && nowUs >= detectUs)
                                                 ? (nowUs - detectUs) / 1000 : 0);
-            const auto stats = getQueueStats(m_countersTable, sai_serialize_object_id(queueId));
+            if (interrupted)
+            {
+                interruptStorm(portAlias, queueIndex);
+            }
+            else
+            {
+                const auto stats = getQueueStats(m_countersTable, sai_serialize_object_id(queueId));
 
-            m_stormHistoryTable->set(key, {
-                {stormField(n, PFC_WD_STORM_HISTORY_RESTORED), now},
-                {stormField(n, PFC_WD_STORM_HISTORY_DURATION_MS), durationMs},
-                {stormField(n, PFC_WD_STORM_HISTORY_TX_PACKETS), to_string(stats.txPktLast)},
-                {stormField(n, PFC_WD_STORM_HISTORY_TX_DROPPED), to_string(stats.txDropPktLast)},
-                {stormField(n, PFC_WD_STORM_HISTORY_RX_PACKETS), to_string(stats.rxPktLast)},
-                {stormField(n, PFC_WD_STORM_HISTORY_RX_DROPPED), to_string(stats.rxDropPktLast)},
-            });
+                m_stormHistoryTable->set(key, {
+                    {stormField(n, PFC_WD_STORM_HISTORY_RESTORED), now},
+                    {stormField(n, PFC_WD_STORM_HISTORY_DURATION_MS), durationMs},
+                    {stormField(n, PFC_WD_STORM_HISTORY_TX_PACKETS), to_string(stats.txPktLast)},
+                    {stormField(n, PFC_WD_STORM_HISTORY_TX_DROPPED), to_string(stats.txDropPktLast)},
+                    {stormField(n, PFC_WD_STORM_HISTORY_RX_PACKETS), to_string(stats.rxPktLast)},
+                    {stormField(n, PFC_WD_STORM_HISTORY_RX_DROPPED), to_string(stats.rxDropPktLast)},
+                });
+            }
             state.emplace_back(PFC_WD_QUEUE_STATE_STORM_DURATION_MS, durationMs);
         }
 
