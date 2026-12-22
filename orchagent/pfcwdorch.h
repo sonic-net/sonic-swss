@@ -183,22 +183,17 @@ protected:
     // Get lossless TCs for a port based on PFC mask
     bool getLosslessTcsForPort(const Port& port, set<uint8_t>& losslessTc, bool logEmpty = true);
 
-    // STATE_DB stores epoch microseconds. A zero event time keeps the
-    // existing write-time behavior for software and per-port recovery.
-    static uint64_t nowMicroseconds();
-
     // Report PFC storm event
     void report_pfc_storm(sai_object_id_t queueId, sai_object_id_t portId,
                          uint8_t queueIndex, const string& portAlias,
-                         const string& info = "", uint64_t eventTimeUs = 0);
+                         const string& info = "");
 
     // Report PFC storm restored event
     void report_pfc_restored(sai_object_id_t queueId, sai_object_id_t portId,
-                            uint8_t queueIndex, const string& portAlias, uint64_t eventTimeUs = 0);
+                            uint8_t queueIndex, const string& portAlias);
 
     // Update current state for both normal and interrupted recoveries.
-    void recordStormEnd(const string& portAlias, uint8_t queueIndex, sai_object_id_t queueId,
-                        bool interrupted, uint64_t eventTimeUs);
+    void recordStormEnd(const string& portAlias, uint8_t queueIndex, sai_object_id_t queueId, bool interrupted);
 
     // Mark the queue's open storm interrupted: handling ended without a restore.
     void interruptStorm(const string& portAlias, uint8_t queueIndex);
@@ -228,7 +223,7 @@ private:
     void clearPreviousRunState();
 
     // PFC_WD_STATE / PFC_WD_STORM_HISTORY writers; none of them throw.
-    void recordStormDetected(const string& portAlias, uint8_t queueIndex, uint64_t eventTimeUs);
+    void recordStormDetected(const string& portAlias, uint8_t queueIndex);
     void clearStormLog(const string& portAlias);
     // Cold start: mark open storms interrupted and reset PFC_WD_STATE.
     void closeStormsOnColdStart();

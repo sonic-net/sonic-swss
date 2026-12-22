@@ -462,7 +462,7 @@ task_process_status PfcWdBaseOrch::deleteEntry(const string& name)
 
 void PfcWdBaseOrch::report_pfc_storm(sai_object_id_t queueId, sai_object_id_t portId,
                                      uint8_t queueIndex, const string& portAlias,
-                                     const string& info, uint64_t eventTimeUs)
+                                     const string& info)
 {
     event_params_t params = {
         { "ifname", portAlias },
@@ -493,11 +493,11 @@ void PfcWdBaseOrch::report_pfc_storm(sai_object_id_t queueId, sai_object_id_t po
 
     event_publish(g_events_handle, "pfc-storm", &params);
 
-    recordStormDetected(portAlias, queueIndex, eventTimeUs);
+    recordStormDetected(portAlias, queueIndex);
 }
 
 void PfcWdBaseOrch::report_pfc_restored(sai_object_id_t queueId, sai_object_id_t portId,
-                                        uint8_t queueIndex, const string& portAlias, uint64_t eventTimeUs)
+                                        uint8_t queueIndex, const string& portAlias)
 {
     SWSS_LOG_NOTICE(
         "PFC Watchdog storm restored on port %s, queue index %d, queue id 0x%" PRIx64 " and port id 0x%" PRIx64 ".",
@@ -506,7 +506,7 @@ void PfcWdBaseOrch::report_pfc_restored(sai_object_id_t queueId, sai_object_id_t
         queueId,
         portId);
 
-    recordStormEnd(portAlias, queueIndex, queueId, false, eventTimeUs);
+    recordStormEnd(portAlias, queueIndex, queueId, false);
 }
 
 // A malformed value reads as zero instead of throwing out of the watchdog
@@ -669,7 +669,7 @@ static string stormField(uint64_t number, const char* suffix)
     return "storm_" + to_string(number) + "_" + suffix;
 }
 
-uint64_t PfcWdBaseOrch::nowMicroseconds()
+static uint64_t nowMicroseconds()
 {
     struct timeval tv;
     gettimeofday(&tv, nullptr);
@@ -772,7 +772,7 @@ void PfcWdBaseOrch::interruptStorm(const string& portAlias, uint8_t queueIndex)
     }
 }
 
-void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIndex, uint64_t eventTimeUs)
+void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIndex)
 {
     SWSS_LOG_ENTER();
 
@@ -787,7 +787,7 @@ void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIn
             return;
         }
 
-        const string now = to_string(eventTimeUs ? eventTimeUs : nowMicroseconds());
+        const string now = to_string(nowMicroseconds());
 
         m_queueStateTable->set(key, {
             {PFC_WD_QUEUE_STATE_STATUS, PFC_WD_QUEUE_STATE_STATUS_DETECTED},
@@ -833,14 +833,14 @@ void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIn
 }
 
 void PfcWdBaseOrch::recordStormEnd(const string& portAlias, uint8_t queueIndex,
-                                  sai_object_id_t queueId, bool interrupted, uint64_t eventTimeUs)
+                                  sai_object_id_t queueId, bool interrupted)
 {
     SWSS_LOG_ENTER();
 
     const string key = stormKey(portAlias, queueIndex);
     try
     {
-        const uint64_t nowUs = eventTimeUs ? eventTimeUs : nowMicroseconds();
+        const uint64_t nowUs = nowMicroseconds();
         const string now = to_string(nowUs);
 
         vector<FieldValueTuple> state = {
