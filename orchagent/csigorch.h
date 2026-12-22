@@ -155,6 +155,7 @@ private:
     uint8_t m_maxTimers = 0;
     std::vector<uint32_t> m_intervals;
     sai_object_id_t m_tamOid = SAI_NULL_OBJECT_ID;
+    bool m_tamRegistered = false;
     std::map<std::string, Profile> m_profiles;
     std::set<std::string> m_activeProfiles;
     std::map<std::string, PortConfig> m_portConfigs;

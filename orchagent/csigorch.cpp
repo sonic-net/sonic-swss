@@ -831,7 +831,6 @@ task_process_status CsigOrch::activateProfiles(const vector<string> &names)
     }
 
     vector<sai_object_id_t> profileOids;
-    vector<sai_object_id_t> previousProfileOids;
     set<pair<sai_tam_int_type_t, sai_csig_signal_type_t>> signals;
     for (const auto &name : names)
     {
@@ -845,15 +844,6 @@ task_process_status CsigOrch::activateProfiles(const vector<string> &names)
             throw invalid_argument("Only one active profile per tag type and signal is supported");
         }
         profileOids.push_back(profile->second.oid);
-    }
-
-    for (const auto &name : m_activeProfiles)
-    {
-        const auto profile = m_profiles.find(name);
-        if (profile != m_profiles.end())
-        {
-            previousProfileOids.push_back(profile->second.oid);
-        }
     }
 
     bool created = false;
@@ -891,23 +881,18 @@ task_process_status CsigOrch::activateProfiles(const vector<string> &names)
         }
     }
 
-    if (!m_switchOrch->registerTamObject(TAM_OWNER, m_tamOid))
+    if (!m_tamRegistered)
     {
-        if (created)
+        if (!m_switchOrch->registerTamObject(TAM_OWNER, m_tamOid))
         {
-            sai_tam_api->remove_tam(m_tamOid);
-            m_tamOid = SAI_NULL_OBJECT_ID;
+            if (created)
+            {
+                sai_tam_api->remove_tam(m_tamOid);
+                m_tamOid = SAI_NULL_OBJECT_ID;
+            }
+            return task_process_status::task_need_retry;
         }
-        else
-        {
-            sai_attribute_t attr = {};
-            attr.id = SAI_TAM_ATTR_INT_OBJECTS_LIST;
-            attr.value.objlist.count = static_cast<uint32_t>(previousProfileOids.size());
-            attr.value.objlist.list = previousProfileOids.empty()
-                ? nullptr : previousProfileOids.data();
-            sai_tam_api->set_tam_attribute(m_tamOid, &attr);
-        }
-        return task_process_status::task_need_retry;
+        m_tamRegistered = true;
     }
 
     m_activeProfiles = set<string>(names.begin(), names.end());
@@ -926,11 +911,12 @@ task_process_status CsigOrch::deactivateProfiles()
     {
         return task_process_status::task_need_retry;
     }
+    m_tamRegistered = false;
 
     const auto status = sai_tam_api->remove_tam(m_tamOid);
     if (status != SAI_STATUS_SUCCESS)
     {
-        m_switchOrch->registerTamObject(TAM_OWNER, m_tamOid);
+        m_tamRegistered = m_switchOrch->registerTamObject(TAM_OWNER, m_tamOid);
         return task_process_status::task_need_retry;
     }
 

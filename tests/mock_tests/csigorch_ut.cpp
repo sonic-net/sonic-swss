@@ -663,9 +663,13 @@ namespace csigorch_test
         EXPECT_EQ(set<sai_object_id_t>(g_sai.switchTamList.begin(), g_sai.switchTamList.end()),
                   set<sai_object_id_t>({0x10, tam}));
 
-        // Updating the selection reuses the CSIG TAM object.
+        // Updating the selection reuses the registered CSIG TAM object
+        // without rewriting the switch TAM object list.
+        g_sai.switchTamListStatus = SAI_STATUS_INSUFFICIENT_RESOURCES;
         apply(CFG_CSIG_GLOBAL_TABLE_NAME, "GLOBAL", SET_COMMAND,
               {{"admin_status", "enabled"}, {"profiles@", "ABWC,ABW"}});
+        g_sai.switchTamListStatus = SAI_STATUS_SUCCESS;
+        EXPECT_EQ(stateField(STATE_CSIG_GLOBAL_TABLE_NAME, "GLOBAL", "status"), "active");
         EXPECT_EQ(m_csig->m_tamOid, tam);
         EXPECT_EQ(g_sai.tamIntLists[tam], vector<sai_object_id_t>({profileOid("ABWC"), profileOid("ABW")}));
 
