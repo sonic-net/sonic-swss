@@ -233,6 +233,8 @@ class TestBfd(object):
             "SAI_BFD_SESSION_ATTR_DST_MAC_ADDRESS": "00:02:03:04:05:06"
         }
         self.check_asic_bfd_session_value(session, expected_adb_values)
+        fvs = self.adb.get_entry("ASIC_STATE:SAI_OBJECT_TYPE_BFD_SESSION", session)
+        assert fvs["SAI_BFD_SESSION_ATTR_SRC_MAC_ADDRESS"] != "00:00:00:00:00:00"
 
         # Check STATE_DB entry related to the BFD session
         expected_sdb_values = {"state": "Down", "type": "async_active", "local_addr" : "10.0.0.1", "tx_interval" :"1000",
