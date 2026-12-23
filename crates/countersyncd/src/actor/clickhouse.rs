@@ -151,14 +151,16 @@ pub struct ClickHouseArgs {
     )]
     flush_ms: u64,
 
-    /// Concurrent INSERTs, each on its own connection
+    /// Limit of concurrent INSERTs, each on its own connection
     ///
-    /// A connection sends at most the maximum of net.ipv4.tcp_wmem per round trip, so a
-    /// distant server needs more.
+    /// The default is for a server at a round-trip time of 200 ms, where new connections
+    /// need seconds to become fast. A near server only gets a few INSERTs at a time. The
+    /// server has to allow as many queries for each switch (max_concurrent_queries). All
+    /// INSERTs together hold at most 4 GiB of counters, before encoding.
     #[arg(
         long = "clickhouse-in-flight",
-        default_value = "16",
-        value_parser = clap::value_parser!(u64).range(1..=64)
+        default_value = "128",
+        value_parser = clap::value_parser!(u64).range(1..=256)
     )]
     in_flight: u64,
 
@@ -405,12 +407,8 @@ pub struct ClickHouseActor {
 
 impl ClickHouseActor {
     /// Returns the actor and the channel for its input.
-    pub fn new(config: ClickHouseArgs) -> Result<(Self, Sender<SAIStatsBatchMessage>), String> {
-        if config.batch_bytes * config.in_flight > 4096 * MIB {
-            return Err(
-                "--clickhouse-batch-bytes times --clickhouse-in-flight exceeds 4 GiB".into(),
-            );
-        }
+    pub fn new(mut config: ClickHouseArgs) -> Result<(Self, Sender<SAIStatsBatchMessage>), String> {
+        config.in_flight = config.in_flight.min(4096 * MIB / config.batch_bytes);
         let endpoint = Endpoint::new(&config)?;
         let workers = start_workers(&config.cpus)?;
         let run = read(Path::new("/proc/sys/kernel/random/uuid"))?;
@@ -960,6 +958,15 @@ mod tests {
         assert_eq!((config.cpus, config.zstd_level), (vec![0, 1, 8], -5));
     }
 
+    #[tokio::test]
+    async fn large_batches_reduce_the_inserts_in_flight() {
+        for (bytes, in_flight) in [("33554432", 128), ("268435456", 16)] {
+            let config = parse(&["--clickhouse-batch-bytes", bytes]).unwrap();
+            let (actor, _input) = ClickHouseActor::new(config).unwrap();
+            assert_eq!(actor.config.in_flight, in_flight);
+        }
+    }
+
     #[test]
     fn rejects_invalid_options() {
         for option in [
@@ -976,11 +983,6 @@ mod tests {
                 "{option}"
             );
         }
-        let memory = [
-            "--clickhouse-batch-bytes=268435456",
-            "--clickhouse-in-flight=17",
-        ];
-        assert!(ClickHouseActor::new(parse(&memory).unwrap()).is_err());
         for endpoint in [
             "http://host",
             "https://user@host",
