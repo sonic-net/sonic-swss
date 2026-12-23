@@ -835,12 +835,13 @@ PortsOrch::PortsOrch(DBConnector *db, DBConnector *stateDb, vector<table_name_wi
 
     initGearbox();
 
-    string queueWmSha, pgWmSha, portRateSha, nvdaPortTrimSha, portFlrSha, gbPortRateSha;
+    string queueWmSha, pgWmSha, portRateSha, nvdaPortTrimSha, portFlrSha, gbPortRateSha, queueRateSha;
     string queueWmPluginName = "watermark_queue.lua";
     string pgWmPluginName = "watermark_pg.lua";
     string portRatePluginName = "port_rates.lua";
     string nvdaPortTrimPluginName = "nvda_port_trim_drop.lua";
     string portFlrPluginName = "port_flr.lua";
+    string queueRatePluginName = "queue_ctr_rates.lua";
 
     try
     {
@@ -852,6 +853,9 @@ PortsOrch::PortsOrch(DBConnector *db, DBConnector *stateDb, vector<table_name_wi
 
         string portRateLuaScript = swss::loadLuaScript(portRatePluginName);
         portRateSha = swss::loadRedisScript(m_counter_db.get(), portRateLuaScript);
+
+        string queueCtrLuaScript = swss::loadLuaScript(queueRatePluginName);
+        queueRateSha = swss::loadRedisScript(m_counter_db.get(), queueCtrLuaScript);
 
         string nvdaPortTrimLuaScript = swss::loadLuaScript(nvdaPortTrimPluginName);
         nvdaPortTrimSha = swss::loadRedisScript(m_counter_db.get(), nvdaPortTrimLuaScript);
@@ -908,6 +912,12 @@ PortsOrch::PortsOrch(DBConnector *db, DBConnector *stateDb, vector<table_name_wi
                                  STATS_MODE_READ_AND_CLEAR,
                                  QUEUE_PLUGIN_FIELD,
                                  queueWmSha);
+
+    setFlexCounterGroupParameter(QUEUE_STAT_COUNTER_FLEX_COUNTER_GROUP,
+                                 QUEUE_RATE_FLEX_COUNTER_POLLING_INTERVAL_MS,
+                                 STATS_MODE_READ,
+                                 QUEUE_PLUGIN_FIELD,
+                                 queueRateSha);
 
     setFlexCounterGroupParameter(PG_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP,
                                  PG_WATERMARK_FLEX_STAT_COUNTER_POLL_MSECS,
