@@ -1,4 +1,5 @@
 #pragma once
+#include "logger.h"
 #include <fstream>
 #include <string>
 
@@ -26,5 +27,10 @@ inline bool pfcWdGlobalProfile(std::istream& input)
 inline bool pfcWdGlobalProfileFile(const std::string& path)
 {
     std::ifstream input(path);
+    if (!input.is_open())
+    {
+        SWSS_LOG_WARN("Failed to open %s. Using software PFC watchdog.", path.c_str());
+        return false;
+    }
     return pfcWdGlobalProfile(input);
 }

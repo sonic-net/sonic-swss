@@ -1,8 +1,8 @@
 #include <array>
 #include <deque>
 #include <sstream>
-#include "pfcwdprofile.h"
 #include "ut_helper.h"
+#include "pfcwdprofile.h"
 #include "mock_orchagent_main.h"
 #include "mock_orch_test.h"
 #include "mock_table.h"
@@ -1231,6 +1231,30 @@ namespace pfcwdhworch_test
         }
     }
 
+    static string capturePfcWdLogs(swss::Logger::Priority priority, const function<void()>& action)
+    {
+        auto& logger = swss::Logger::getInstance();
+        const auto oldOutput = logger.m_output.exchange(swss::Logger::SWSS_STDERR);
+        const auto oldPriority = swss::Logger::getMinPrio();
+        swss::Logger::setMinPrio(priority);
+        testing::internal::CaptureStderr();
+        action();
+        auto logs = testing::internal::GetCapturedStderr();
+        swss::Logger::setMinPrio(oldPriority);
+        logger.m_output = oldOutput;
+        return logs;
+    }
+
+    TEST(PfcWdProfileTest, WarnOnlyWhenProfileCannotBeOpened)
+    {
+        const auto logs = capturePfcWdLogs(swss::Logger::SWSS_WARN, [] {
+            EXPECT_FALSE(pfcWdGlobalProfileFile("/nonexistent/pfcwd-profile"));
+            EXPECT_FALSE(pfcWdGlobalProfileFile("/dev/null"));
+        });
+        EXPECT_NE(logs.find("Failed to open /nonexistent/pfcwd-profile. Using software PFC watchdog."), string::npos);
+        EXPECT_EQ(logs.find("/dev/null"), string::npos);
+    }
+
     TEST(PfcWdProfileTest, KeyIsExplicitAndIndependentOfModelName)
     {
         std::istringstream enabled("# ignored\n SONIC_PFC_WD_FW_OFFLOAD = 1 \r\n");
@@ -1241,7 +1265,6 @@ namespace pfcwdhworch_test
             std::istringstream disabled(text);
             EXPECT_FALSE(pfcWdGlobalProfile(disabled));
         }
-        EXPECT_FALSE(pfcWdGlobalProfileFile("/nonexistent/pfcwd-profile"));
     }
 
     TEST_F(PfcWdHwCountersTest, GlobalUnconfiguredPortDoesNotArmQueues)
@@ -1759,6 +1782,35 @@ namespace pfcwdhworch_test
         EXPECT_TRUE(orch->m_queueToPortMap.empty());
         EXPECT_FALSE(orch->m_globalConfig.enabled);
         EXPECT_EQ(orch->m_globalPorts.count(port.m_alias), 1u);
+    }
+
+    TEST_F(PfcWdGlobalTest, LogDldrFailureOnceUntilTheSameOperationSucceeds)
+    {
+        arm();
+        failGlobalQueue = port.m_queue_ids[3];
+        auto orch = m_pfcwd_hw_orch;
+        auto attempt = [&](bool enable, bool expected) {
+            return capturePfcWdLogs(swss::Logger::SWSS_ERROR, [&] {
+                // Keep the port entry so only a successful SET resets the failure.
+                EXPECT_EQ(enable ? orch->reconcileGlobalPorts() : orch->disableGlobalPort(port.m_alias), expected);
+            });
+        };
+
+        ostringstream detail;
+        detail << " PFC DLDR on port " << port.m_alias << " queue 3 (0x" << hex << failGlobalQueue
+               << "): " << dec << SAI_STATUS_FAILURE;
+        for (int cycle = 0; cycle < 2; ++cycle)
+        {
+            for (bool enable : {false, true})
+            {
+                failQueueEnable = enable;
+                failQueueCount = 2;
+                const string message = (enable ? "Failed to enable" : "Failed to disable") + detail.str();
+                EXPECT_NE(attempt(enable, false).find(message), string::npos);
+                EXPECT_EQ(attempt(enable, false).find(message), string::npos);
+                EXPECT_EQ(attempt(enable, true).find(message), string::npos);
+            }
+        }
     }
 
     TEST_F(PfcWdGlobalTest, FailedQueueArmIsCleanedAndPeriodicRetrySucceeds)

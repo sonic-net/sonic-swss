@@ -81,6 +81,7 @@ private:
     task_process_status addGlobalPort(const string& name);
     task_process_status removeGlobalPort(const string& name);
     bool programGlobal(const GlobalConfig& config);
+    bool setGlobalDldr(sai_object_id_t queueId, bool enable);
     bool reconcileGlobalPorts();
     bool disableGlobalPorts();
     bool disableGlobalPort(const string& name);
@@ -187,6 +188,9 @@ private:
 
     // Queue ID to the hardware counters sampled when its storm began
     std::unordered_map<sai_object_id_t, PfcWdHwStats> m_queueBaselineStats;
+
+    // A successful rollback must not reset logging for a failed enable.
+    std::map<std::string, std::set<std::pair<sai_object_id_t, bool>>> m_loggedDldrFailures;
 };
 
 #endif

@@ -300,6 +300,7 @@ task_process_status PfcWdHwOrch::applyGlobal(const vector<FieldValueTuple>& data
             m_globalRemovalPending = true;
             return task_process_status::task_need_retry;
         }
+        m_loggedDldrFailures.clear();
         m_globalConfig = next;
         return task_process_status::task_success;
     }
@@ -325,6 +326,34 @@ task_process_status PfcWdHwOrch::addGlobalPort(const string& name)
     m_globalPorts.insert(name);
     // Per-port timers/action intentionally do not participate in HW configuration.
     return reconcileGlobalPorts() ? task_process_status::task_success : task_process_status::task_need_retry;
+}
+
+bool PfcWdHwOrch::setGlobalDldr(sai_object_id_t queueId, bool enable)
+{
+    sai_attribute_t attr{};
+    attr.id = SAI_QUEUE_ATTR_ENABLE_PFC_DLDR;
+    attr.value.booldata = enable;
+    const auto status = sai_queue_api->set_queue_attribute(queueId, &attr);
+    const auto& info = m_queueToPortMap.at(queueId);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        if (m_loggedDldrFailures[info.port_alias].emplace(queueId, enable).second)
+        {
+            SWSS_LOG_ERROR("Failed to %s PFC DLDR on port %s queue %u (0x%" PRIx64 "): %d",
+                           enable ? "enable" : "disable", info.port_alias.c_str(),
+                           static_cast<unsigned int>(info.queue_index), queueId, status);
+        }
+        return false;
+    }
+
+    auto failures = m_loggedDldrFailures.find(info.port_alias);
+    if (failures != m_loggedDldrFailures.end())
+    {
+        failures->second.erase({queueId, enable});
+        if (failures->second.empty())
+            m_loggedDldrFailures.erase(failures);
+    }
+    return true;
 }
 
 bool PfcWdHwOrch::reconcileGlobalPorts()
@@ -361,11 +390,7 @@ bool PfcWdHwOrch::reconcileGlobalPorts()
         bool armed = true;
         for (auto tc : tcs)
         {
-            if (tc >= port.m_queue_ids.size()) { armed = false; continue; }
-            sai_attribute_t attr{};
-            attr.id = SAI_QUEUE_ATTR_ENABLE_PFC_DLDR;
-            attr.value.booldata = true;
-            if (sai_queue_api->set_queue_attribute(port.m_queue_ids[tc], &attr) != SAI_STATUS_SUCCESS)
+            if (tc >= port.m_queue_ids.size() || !setGlobalDldr(port.m_queue_ids[tc], true))
                 armed = false;
         }
         if (!armed)
@@ -411,10 +436,7 @@ bool PfcWdHwOrch::disableGlobalPort(const string& name)
     for (auto it = m_queueToPortMap.begin(); it != m_queueToPortMap.end();)
     {
         if (it->second.port_alias != name) { ++it; continue; }
-        sai_attribute_t attr{};
-        attr.id = SAI_QUEUE_ATTR_ENABLE_PFC_DLDR;
-        attr.value.booldata = false;
-        if (sai_queue_api->set_queue_attribute(it->first, &attr) != SAI_STATUS_SUCCESS)
+        if (!setGlobalDldr(it->first, false))
         {
             complete = false;
             ++it;
@@ -431,6 +453,7 @@ task_process_status PfcWdHwOrch::removeGlobalPort(const string& name)
 {
     if (!disableGlobalPort(name)) return task_process_status::task_need_retry;
     m_pfcwdPendingPorts.erase(name);
+    m_loggedDldrFailures.erase(name);
     m_globalPorts.erase(name);
     return task_process_status::task_success;
 }
