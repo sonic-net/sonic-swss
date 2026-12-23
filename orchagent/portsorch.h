@@ -167,6 +167,7 @@ public:
     bool setBridgePortLearningFDB(Port &port, sai_bridge_port_fdb_learning_mode_t mode);
     bool getPort(string alias, Port &port);
     bool getPort(sai_object_id_t id, Port &port);
+    bool setVlanProxyArpFloodType(Port &vlan, bool enabled);
     void increasePortRefCount(const string &alias);
     void decreasePortRefCount(const string &alias);
     bool getPortByBridgePortId(sai_object_id_t bridge_port_id, Port &port);
@@ -410,6 +411,12 @@ private:
     const uint32_t max_flood_control_types = 4;
     set<sai_vlan_flood_control_type_t> uuc_sup_flood_control_type;
     set<sai_vlan_flood_control_type_t> bc_sup_flood_control_type;
+    set<sai_vlan_flood_control_type_t> umc_sup_flood_control_type;
+    // Set only when the capability query answered, so an unsupported query never blocks config.
+    bool uuc_flood_caps_known = false;
+    bool umc_flood_caps_known = false;
+    bool bc_flood_caps_known = false;
+    bool vlan_learn_disable_unsupported = false;
     map<string, uint32_t> m_bridge_port_ref_count;
 
     NotificationConsumer* m_portStatusNotificationConsumer;
@@ -463,6 +470,11 @@ private:
 
     bool addVlan(string vlan);
     bool removeVlan(Port vlan);
+    bool setVlanMacLearn(Port &vlan, const string &mac_learning);
+    bool setVlanFloodControl(Port &vlan, const std::string &uuc_flood, const std::string &umc_flood, const std::string &bc_flood);
+    bool isVlanFloodNoneSupported(sai_vlan_attr_t attr_id) const;
+    bool vlanHasP2pTunnelMember(const Port &vlan);
+    bool applyP2pOverlayFlood(Port &vlan, bool overlay_active);
 
     bool addLag(string lag, uint32_t spa_id, int32_t switch_id);
     bool removeLag(Port lag);
