@@ -25,7 +25,7 @@ struct PfcQueueMap
         uint8_t mask = 0;
         for (uint32_t i = 0; i < count; ++i)
             if (entries[i].value.queue_index == queueIndex)
-                mask |= 1u << entries[i].key.prio;
+                mask |= static_cast<uint8_t>(1u << entries[i].key.prio);
         return mask;
     }
 
