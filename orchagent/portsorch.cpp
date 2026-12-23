@@ -7730,7 +7730,7 @@ bool PortsOrch::setVlanProxyArpFloodType(Port &vlan, bool enabled)
             {
                 return parseHandleSaiStatusFailure(handle_status);
             }
-            // Handled/retryable failure: don't cache a value the ASIC may not have (see applyFlood).
+            // Handled failure: don't cache a value the ASIC may not have.
             continue;
         }
         *item.live = item.type;
@@ -7984,23 +7984,16 @@ bool PortsOrch::setVlanFloodControl(Port &vlan, const string &uuc_flood_cfg,
         {
             continue;
         }
-        if (item.live == SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED || (item.overlay_owned && p2p_overlay))
+        bool combined = (item.live == SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED);
+        bool overlay = combined || (item.overlay_owned && p2p_overlay);
+        // Proxy ARP never overwrites COMBINED, so it holds the attribute only outside a P2MP group.
+        bool proxy_arp = !combined && item.proxy_arp_owned && vlan.m_vlan_info.proxy_arp_flood;
+        if (overlay || proxy_arp)
         {
             if (item.cfg_changed)
             {
-                SWSS_LOG_NOTICE("VLAN %s flood attr %d is owned by a VXLAN/EVPN overlay; "
-                                "deferring the configured value until the remote VTEPs are removed",
-                                vlan.m_alias.c_str(), item.attr_id);
-            }
-            continue;
-        }
-        if (item.proxy_arp_owned && vlan.m_vlan_info.proxy_arp_flood)
-        {
-            if (item.cfg_changed)
-            {
-                SWSS_LOG_INFO("VLAN %s flood attr %d is suppressed by proxy ARP; "
-                              "deferring the configured value until proxy ARP is disabled",
-                              vlan.m_alias.c_str(), item.attr_id);
+                SWSS_LOG_NOTICE("VLAN %s flood attr %d is held by %s; deferring the configured value until it is released",
+                                vlan.m_alias.c_str(), item.attr_id, proxy_arp ? "proxy ARP" : "a VXLAN/EVPN overlay");
             }
             continue;
         }
