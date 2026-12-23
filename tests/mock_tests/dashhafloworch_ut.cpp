@@ -4,6 +4,7 @@
 #include "gtest/gtest.h"
 #include "gmock/gmock.h"
 #include "dash/dashhafloworch.h"
+#include "notifications_orch_test_helper.h"
 using namespace ::testing;
 using ::testing::DoAll;
 using ::testing::SetArgPointee;
@@ -863,5 +864,73 @@ namespace dashhafloworch_ut
         ASSERT_TRUE(found_sync_created) << "Bulk sync session should have state=created";
         ASSERT_TRUE(found_sync_type) << "Bulk sync session should have type=bulk_sync";
     }
-}
 
+    /*
+     * DashHaFlowOrch in ZMQ mode: the flow_bulk_get_session_event notification
+     * reaches DashHaFlowOrch through its in-process consumer, fed by
+     * on_flow_bulk_get_session_event().  The mode is set before the orch is
+     * constructed, because that is when the consumer type is chosen.
+     */
+    class DashHaFlowOrchZmqTest : public DashHaFlowOrchTest
+    {
+    protected:
+        std::unique_ptr<notifications_orch_test::ScopedZmqMode> m_zmq;
+
+        void SetUp() override
+        {
+            m_zmq.reset(new notifications_orch_test::ScopedZmqMode());
+            DashHaFlowOrchTest::SetUp();
+        }
+
+        void TearDown() override
+        {
+            DashHaFlowOrchTest::TearDown();
+            m_zmq.reset();
+        }
+    };
+
+    TEST_F(DashHaFlowOrchZmqTest, FinishedBulkSyncSessionEventDeliveredInProcess)
+    {
+        sai_object_id_t session_id = 0x1000000000000001;
+        EXPECT_CALL(*mock_sai_dash_flow_api, create_flow_entry_bulk_get_session)
+            .Times(1)
+            .WillOnce(DoAll(SetArgPointee<0>(session_id), Return(SAI_STATUS_SUCCESS)));
+
+        CreateFlowSyncSession("SYNC_SESSION_1", "", "192.168.1.1", "8080");
+
+        swss::Table state_table(m_dpu_state_db.get(), STATE_DASH_FLOW_SYNC_SESSION_STATE_TABLE_NAME);
+        vector<FieldValueTuple> fvs;
+        ASSERT_TRUE(state_table.get("SYNC_SESSION_1", fvs));
+
+        const string notifierName = SAI_SWITCH_NOTIFICATION_NAME_FLOW_BULK_GET_SESSION_EVENT;
+        auto *consumer = notifications_orch_test::getNotifierConsumer(m_dashHaFlowOrch, notifierName);
+        ASSERT_NE(consumer, nullptr);
+        ASSERT_TRUE(consumer->isInProcessDelivery());
+
+        // The finished event removes the SAI session and marks it completed.
+        EXPECT_CALL(*mock_sai_dash_flow_api, remove_flow_entry_bulk_get_session)
+            .Times(1)
+            .WillOnce(Return(SAI_STATUS_SUCCESS));
+
+        sai_flow_bulk_get_session_event_data_t event;
+        memset(&event, 0, sizeof(event));
+        event.event_type = SAI_FLOW_BULK_GET_SESSION_EVENT_FINISHED;
+
+        on_flow_bulk_get_session_event(session_id, 1, &event);
+
+        ASSERT_TRUE(consumer->hasData());
+        ASSERT_TRUE(notifications_orch_test::runNotifier(m_dashHaFlowOrch, notifierName));
+        ASSERT_FALSE(consumer->hasData());
+
+        ASSERT_TRUE(state_table.get("SYNC_SESSION_1", fvs));
+        bool found_completed = false;
+        for (const auto &fv : fvs)
+        {
+            if (fvField(fv) == "state" && fvValue(fv) == "completed")
+            {
+                found_completed = true;
+            }
+        }
+        ASSERT_TRUE(found_completed) << "STATE_DB should have state=completed after the finished event";
+    }
+}
