@@ -166,17 +166,6 @@ void PfcWdBaseOrch::doTask(Consumer& consumer)
 
     if ((consumer.getDbName() == "CONFIG_DB") && (consumer.getTableName() == CFG_PFC_WD_TABLE_NAME))
     {
-        // m_toSync is ordered by key, not arrival, so a SET can be processed
-        // before DELs queued ahead of it for other ports.
-        m_pendingDeletes.clear();
-        for (const auto& entry : consumer.m_toSync)
-        {
-            if (kfvOp(entry.second) == DEL_COMMAND)
-            {
-                m_pendingDeletes.insert(entry.first);
-            }
-        }
-
         auto it = consumer.m_toSync.begin();
         while (it != consumer.m_toSync.end())
         {
@@ -212,13 +201,16 @@ void PfcWdBaseOrch::doTask(Consumer& consumer)
                     SWSS_LOG_ERROR("Failed to process PFC watchdog %s task, invalid entry", op.c_str());
                     consumer.m_toSync.erase(it++);
                     break;
+                case task_process_status::task_ignore:
+                    // Dropped on purpose and already logged: neither applied nor an error
+                    consumer.m_toSync.erase(it++);
+                    break;
                 default:
                     SWSS_LOG_ERROR("Invalid task status %d", task_status);
                     consumer.m_toSync.erase(it++);
                     break;
             }
         }
-        m_pendingDeletes.clear();
 
         if (m_pfcwdFlexCounterManager != nullptr)
         {

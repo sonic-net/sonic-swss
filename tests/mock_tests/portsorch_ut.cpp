@@ -109,6 +109,7 @@ namespace portsorch_test
     bool _sai_fail_port_dld_interval = false;
     bool _sai_fail_port_dlr_interval = false;
     bool _sai_fail_queue_dldr_enable = false;
+    bool _sai_fail_queue_dldr_disable = false;
 
     sai_status_t _ut_stub_sai_get_port_attribute(
         _In_ sai_object_id_t port_id,
@@ -591,7 +592,7 @@ namespace portsorch_test
         }
         else if (attr->id == SAI_QUEUE_ATTR_ENABLE_PFC_DLDR)
         {
-            if (_sai_fail_queue_dldr_enable)
+            if (_sai_fail_queue_dldr_enable || (_sai_fail_queue_dldr_disable && !attr->value.booldata))
             {
                 return SAI_STATUS_FAILURE;
             }
@@ -6652,6 +6653,7 @@ struct PfcWdHwOrchTest : public PortsOrchTest
         _sai_fail_port_dld_interval = false;
         _sai_fail_port_dlr_interval = false;
         _sai_fail_queue_dldr_enable = false;
+        _sai_fail_queue_dldr_disable = false;
     }
 
     // Populate APP_PORT_TABLE, run portsorch, assert allPortsReady.
@@ -6929,7 +6931,7 @@ TEST_F(PfcWdHwOrchTest, FirstPortAction)
     ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 1u);
 }
 
-TEST_F(PfcWdHwOrchTest, ActionMismatchRejected)
+TEST_F(PfcWdHwOrchTest, ActionMismatchNotApplied)
 {
     bringUpPorts();
     enablePfcOnPort("Ethernet0");
@@ -6937,16 +6939,20 @@ TEST_F(PfcWdHwOrchTest, ActionMismatchRejected)
 
     gPfcWdHwOrch->createEntry("Ethernet0", { { "action", "drop" }, { "detection_time", "200" }, { "restoration_time", "200" } });
 
-    // Attempt forward on second port while first is drop — must be rejected
+    // Forward on a second port while the first runs drop is parked, not applied
     auto status = gPfcWdHwOrch->createEntry("Ethernet8", { { "action", "forward" }, { "detection_time", "200" }, { "restoration_time", "200" } });
 
-    ASSERT_EQ(status, task_process_status::task_invalid_entry);
+    ASSERT_EQ(status, task_process_status::task_ignore);
     ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet8"), 0u);
+    ASSERT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet8"), 1u);
+    string hwStatus;
+    gPfcWdHwOrch->m_pfcWdHwStateTable->hget("Ethernet8", "status", hwStatus);
+    ASSERT_EQ(hwStatus, "failed");
 }
 
 // A stop followed by a start with a new action. The start's SET sorts before
 // the stop's DEL, so it is processed while the old action is still held; it
-// must be kept for the next pass.
+// is retried, and applies in the same pass once the stop has run.
 TEST_F(PfcWdHwOrchTest, StartWithNewActionWaitsForStop)
 {
     bringUpPorts();
@@ -6963,14 +6969,14 @@ TEST_F(PfcWdHwOrchTest, StartWithNewActionWaitsForStop)
             { { "action", "forward" }, { "detection_time", "200" }, { "restoration_time", "200" } } } });
     static_cast<Orch *>(gPfcWdHwOrch)->doTask();
 
-    ASSERT_TRUE(gPfcWdHwOrch->m_pfcwd_ports.empty());
-    ASSERT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), PfcWdAction::PFC_WD_ACTION_UNKNOWN);
-    ASSERT_EQ(consumer->m_toSync.size(), 1u);
-    ASSERT_EQ(kfvOp(consumer->m_toSync.begin()->second), SET_COMMAND);
-    ASSERT_EQ(consumer->m_toSync.begin()->first, "Ethernet0");
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports, set<string>({ "Ethernet0" }));
+    ASSERT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), PfcWdAction::PFC_WD_ACTION_FORWARD);
+    ASSERT_TRUE(consumer->m_toSync.empty());
 }
 
-TEST_F(PfcWdHwOrchTest, StartWithNewActionRejectedWithoutStop)
+// A port keeps the old action: the entry is parked, reported failed, and the
+// running port is left alone. Nothing stays queued to hold up a warm restart.
+TEST_F(PfcWdHwOrchTest, StartWithNewActionParkedWithoutStop)
 {
     bringUpPorts();
     enablePfcOnPort("Ethernet0");
@@ -6986,13 +6992,20 @@ TEST_F(PfcWdHwOrchTest, StartWithNewActionRejectedWithoutStop)
     static_cast<Orch *>(gPfcWdHwOrch)->doTask();
 
     ASSERT_TRUE(consumer->m_toSync.empty());
+    vector<string> pending;
+    gPfcWdHwOrch->dumpPendingTasks(pending);
+    ASSERT_TRUE(pending.empty());
     ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports, set<string>({ "Ethernet8" }));
     ASSERT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), PfcWdAction::PFC_WD_ACTION_DROP);
+    ASSERT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet0"), 1u);
+    string hwStatus;
+    gPfcWdHwOrch->m_pfcWdHwStateTable->hget("Ethernet0", "status", hwStatus);
+    ASSERT_EQ(hwStatus, "failed");
 }
 
-// A port that keeps the old action makes the mismatch permanent, so the entry
-// must not be retried forever.
-TEST_F(PfcWdHwOrchTest, StartWithNewActionRejectedWhenAPortKeepsOldAction)
+// Only some ports stop: one keeps the old action, so the entry is parked rather
+// than retried on every pass.
+TEST_F(PfcWdHwOrchTest, StartWithNewActionParkedWhenAPortKeepsOldAction)
 {
     bringUpPorts();
     enablePfcOnPort("Ethernet0");
@@ -7015,6 +7028,747 @@ TEST_F(PfcWdHwOrchTest, StartWithNewActionRejectedWhenAPortKeepsOldAction)
     ASSERT_TRUE(consumer->m_toSync.empty());
     ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports, set<string>({ "Ethernet8" }));
     ASSERT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), PfcWdAction::PFC_WD_ACTION_DROP);
+    ASSERT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet0"), 1u);
+}
+
+// Action changes through the CONFIG_DB PFC_WD consumer, as GCU or a direct write
+// makes them; rows go to CONFIG_DB too, as parked entries are queued again from there
+struct PfcWdHwActionTest : public PfcWdHwOrchTest
+{
+    Consumer *consumer()
+    {
+        return dynamic_cast<Consumer *>(gPfcWdHwOrch->getExecutor(CFG_PFC_WD_TABLE_NAME));
+    }
+
+    static KeyOpFieldsValuesTuple task(const string &port, const string &action)
+    {
+        return { port, SET_COMMAND,
+                 { { "action", action }, { "detection_time", "200" }, { "restoration_time", "200" } } };
+    }
+
+    static KeyOpFieldsValuesTuple stop(const string &port)
+    {
+        return { port, DEL_COMMAND, {} };
+    }
+
+    // CONFIG_DB row and the matching task
+    KeyOpFieldsValuesTuple write(const string &port, const string &action)
+    {
+        auto t = task(port, action);
+        Table(m_config_db.get(), CFG_PFC_WD_TABLE_NAME).set(port, kfvFieldsValues(t));
+        return t;
+    }
+
+    void queue(const deque<KeyOpFieldsValuesTuple> &tasks)
+    {
+        consumer()->addToSync(tasks);
+    }
+
+    void pass()
+    {
+        gPfcWdHwOrch->doTask(*consumer());
+    }
+
+    // Run passes until nothing is left to retry, as orchagent's loop would
+    void drain()
+    {
+        for (int i = 0; i < 10 && !consumer()->m_toSync.empty(); ++i)
+        {
+            pass();
+        }
+    }
+
+    // Ports started with the action through the consumer
+    void startPorts(const set<string> &ports, const string &action)
+    {
+        deque<KeyOpFieldsValuesTuple> tasks;
+        for (const auto &alias : ports)
+        {
+            enablePfcOnPort(alias);
+            tasks.push_back(write(alias, action));
+        }
+        queue(tasks);
+        drain();
+        ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    }
+
+    string hwState(const string &port, const string &field)
+    {
+        string value;
+        gPfcWdHwOrch->m_pfcWdHwStateTable->hget(port, field, value);
+        return value;
+    }
+
+    void expectAllRun(const set<string> &ports, PfcWdAction action)
+    {
+        EXPECT_TRUE(consumer()->m_toSync.empty());
+        EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+        EXPECT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), action);
+        EXPECT_TRUE(gPfcWdHwOrch->m_actionParked.empty());
+        for (const auto &alias : ports)
+        {
+            EXPECT_EQ(hwState(alias, "status"), "configured") << alias;
+            EXPECT_EQ(hwState(alias, "action"), PfcWdBaseOrch::serializeAction(action)) << alias;
+        }
+    }
+
+    // A deadlock reported on the port's queue 3, which the watchdog arms
+    sai_object_id_t storm(const string &alias)
+    {
+        Port port;
+        EXPECT_TRUE(gPortsOrch->getPort(alias, port));
+        sai_object_id_t queueId = port.m_queue_ids[3];
+        EXPECT_EQ(gPfcWdHwOrch->m_queueToPortMap.count(queueId), 1u);
+        gPfcWdHwOrch->m_stormedQueues.insert(queueId);
+        return queueId;
+    }
+
+    bool setQueued(const string &port)
+    {
+        auto range = consumer()->m_toSync.equal_range(port);
+        return std::any_of(range.first, range.second,
+                           [](const auto &t) { return kfvOp(t.second) == SET_COMMAND; });
+    }
+};
+
+// A change that rewrites every row as a DEL and a SET, all read in one pass
+TEST_F(PfcWdHwActionTest, DelSetChangeOnAllPortsInOneBatch)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+
+    queue({ stop("Ethernet0"), write("Ethernet0", "forward"), stop("Ethernet4"), write("Ethernet4", "forward"),
+            stop("Ethernet8"), write("Ethernet8", "forward") });
+    drain();
+
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// The pairs read one batch at a time, the port that sorts first last: each SET
+// before it finds others on the old action and runs its entry again
+TEST_F(PfcWdHwActionTest, DelSetChangeOneBatchPerPortFirstKeyLast)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+
+    queue({ stop("Ethernet8"), write("Ethernet8", "forward") });
+    pass();
+    EXPECT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet8"), 1u);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    EXPECT_EQ(hwState("Ethernet8", "status"), "pending");
+
+    queue({ stop("Ethernet4"), write("Ethernet4", "forward") });
+    pass();
+    EXPECT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet4"), 1u);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+
+    queue({ stop("Ethernet0"), write("Ethernet0", "forward") });
+    drain();
+
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// A batch ends between a port's DEL and its SET
+TEST_F(PfcWdHwActionTest, DelSetChangeSplitBetweenBatches)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+
+    queue({ stop("Ethernet0"), write("Ethernet0", "forward"), stop("Ethernet4") });
+    pass();
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet4"), 0u);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet8"), 1u);
+
+    queue({ write("Ethernet4", "forward"), stop("Ethernet8"), write("Ethernet8", "forward") });
+    drain();
+
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// A rewrite of every row with no DEL (GCU replace): each port stops its own
+// watchdog, and all start with the new action in the same pass.
+TEST_F(PfcWdHwActionTest, ActionChangeWithoutStopAppliesToAllPorts)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+
+    queue({ write("Ethernet0", "forward"), write("Ethernet4", "forward"), write("Ethernet8", "forward") });
+    pass();
+
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_FORWARD);
+
+    // And back again
+    queue({ write("Ethernet0", "drop"), write("Ethernet4", "drop"), write("Ethernet8", "drop") });
+    pass();
+
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_DROP);
+}
+
+// The same rewrite read one row per batch: the first rows are parked on the old
+// action until the last arrives, then all are queued in that pass
+TEST_F(PfcWdHwActionTest, ActionChangeWithoutStopOneRowAtATime)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8", "Ethernet12" };
+    startPorts(ports, "drop");
+
+    for (const auto &alias : { "Ethernet0", "Ethernet4", "Ethernet8" })
+    {
+        queue({ write(alias, "forward") });
+        pass();
+    }
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    EXPECT_EQ(gPfcWdHwOrch->m_actionParked.size(), 3u);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+    EXPECT_EQ(hwState("Ethernet0", "action"), "drop");
+
+    queue({ write("Ethernet12", "forward") });
+    pass();
+    EXPECT_TRUE(gPfcWdHwOrch->m_actionParked.empty());
+    EXPECT_EQ(consumer()->m_toSync.size(), 4u);
+
+    drain();
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// A row without an action asks for drop, the default.
+TEST_F(PfcWdHwActionTest, ActionChangeToDefaultAction)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4" };
+    startPorts(ports, "forward");
+
+    deque<KeyOpFieldsValuesTuple> tasks;
+    for (const auto &alias : ports)
+    {
+        vector<FieldValueTuple> fvs = { { "detection_time", "200" }, { "restoration_time", "200" } };
+        Table(m_config_db.get(), CFG_PFC_WD_TABLE_NAME).set(alias, fvs);
+        tasks.push_back({ alias, SET_COMMAND, fvs });
+    }
+    queue(tasks);
+    drain();
+
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_DROP);
+}
+
+// A parked entry applies once no port holds the old action any more, and one
+// whose row is removed ends with it.
+TEST_F(PfcWdHwActionTest, ParkedEntryAppliesOnceTheOldActionIsGone)
+{
+    bringUpPorts();
+    startPorts({ "Ethernet4" }, "drop");
+    enablePfcOnPort("Ethernet0");
+
+    queue({ write("Ethernet0", "forward") });
+    pass();
+    ASSERT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet0"), 1u);
+
+    queue({ stop("Ethernet4") });
+    drain();
+
+    expectAllRun({ "Ethernet0" }, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+TEST_F(PfcWdHwActionTest, ParkedEntryEndsWithItsRow)
+{
+    bringUpPorts();
+    startPorts({ "Ethernet4" }, "drop");
+    enablePfcOnPort("Ethernet0");
+
+    queue({ write("Ethernet0", "forward") });
+    pass();
+    ASSERT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet0"), 1u);
+
+    Table(m_config_db.get(), CFG_PFC_WD_TABLE_NAME).del("Ethernet0");
+    queue({ stop("Ethernet0") });
+    pass();
+    queue({ stop("Ethernet4") });
+    drain();
+
+    EXPECT_TRUE(consumer()->m_toSync.empty());
+    EXPECT_TRUE(gPfcWdHwOrch->m_actionParked.empty());
+    EXPECT_TRUE(gPfcWdHwOrch->m_pfcwd_ports.empty());
+}
+
+// A parked entry that fits once its row is gone, before the DEL is read, is not queued again.
+TEST_F(PfcWdHwActionTest, ParkedEntryWithoutARowIsNotQueuedAgain)
+{
+    bringUpPorts();
+    startPorts({ "Ethernet4" }, "drop");
+    enablePfcOnPort("Ethernet0");
+
+    queue({ write("Ethernet0", "forward") });
+    pass();
+    ASSERT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet0"), 1u);
+
+    Table(m_config_db.get(), CFG_PFC_WD_TABLE_NAME).del("Ethernet0");
+    queue({ stop("Ethernet4") });
+    pass();
+
+    EXPECT_TRUE(consumer()->m_toSync.empty());
+    EXPECT_TRUE(gPfcWdHwOrch->m_actionParked.empty());
+    EXPECT_TRUE(gPfcWdHwOrch->m_pfcwd_ports.empty());
+}
+
+// A SET read long after the port's DEL is a new start, not part of a change: the
+// port does not run its old entry again.
+TEST_F(PfcWdHwActionTest, StartLongAfterAStopIsNotAChange)
+{
+    bringUpPorts();
+    startPorts({ "Ethernet0", "Ethernet4" }, "drop");
+
+    queue({ stop("Ethernet0") });
+    pass();
+    gPfcWdHwOrch->m_changeAfterDelete = std::chrono::seconds(-1);
+    queue({ write("Ethernet0", "forward") });
+    pass();
+
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, set<string>({ "Ethernet4" }));
+    EXPECT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet0"), 1u);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "failed");
+    EXPECT_TRUE(gPfcWdHwOrch->m_stoppedForChange.empty());
+}
+
+// A refused rewrite of a port stopped for a change leaves it as a refused entry
+// would have: running its previous entry.
+TEST_F(PfcWdHwActionTest, RefusedRowWhileStoppedKeepsThePreviousEntry)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    queue({ write("Ethernet0", "forward"), write("Ethernet4", "forward"), write("Ethernet8", "forward") });
+
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", kfvFieldsValues(task("Ethernet0", "forward"))),
+              task_process_status::task_need_retry);
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 0u);
+
+    auto bad = kfvFieldsValues(task("Ethernet0", "forward"));
+    bad.push_back({ "pfc_stat_history", "bogus" });
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", bad), task_process_status::task_invalid_entry);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "configured");
+    EXPECT_EQ(hwState("Ethernet0", "action"), "drop");
+}
+
+// A port whose stop fails holds up the change as a storm does: the port stopped
+// before it runs its previous entry again.
+TEST_F(PfcWdHwActionTest, FailedStopReArmsStoppedPort)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    queue({ write("Ethernet0", "forward"), write("Ethernet4", "forward"), write("Ethernet8", "forward") });
+
+    auto forward0 = kfvFieldsValues(task("Ethernet0", "forward"));
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", forward0), task_process_status::task_need_retry);
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 0u);
+
+    _sai_fail_queue_dldr_disable = true;
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet4", kfvFieldsValues(task("Ethernet4", "forward"))),
+              task_process_status::task_need_retry);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet4"), 1u);
+    EXPECT_EQ(hwState("Ethernet4", "status"), "pending");
+    gPfcWdHwOrch->m_pfcWdHwStateTable->hset("Ethernet4", "status", "unchanged");
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet4", kfvFieldsValues(task("Ethernet4", "forward"))),
+              task_process_status::task_need_retry);
+    EXPECT_EQ(hwState("Ethernet4", "status"), "unchanged");
+
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", forward0), task_process_status::task_need_retry);
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet8", kfvFieldsValues(task("Ethernet8", "forward"))),
+              task_process_status::task_need_retry);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+
+    _sai_fail_queue_dldr_disable = false;
+    gPfcWdHwOrch->m_rearmHoldOff = std::chrono::seconds(0);
+    drain();
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// A failed re-arm keeps the saved entry, so the port's next pass tries it again
+TEST_F(PfcWdHwActionTest, FailedReArmIsRetried)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    queue({ write("Ethernet0", "forward"), write("Ethernet4", "forward"), write("Ethernet8", "forward") });
+
+    auto forward0 = kfvFieldsValues(task("Ethernet0", "forward"));
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", forward0), task_process_status::task_need_retry);
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 0u);
+    _sai_fail_queue_dldr_disable = true;
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet4", kfvFieldsValues(task("Ethernet4", "forward"))),
+              task_process_status::task_need_retry);
+
+    _sai_fail_port_dld_interval = true;
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", forward0), task_process_status::task_need_retry);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 0u);
+
+    _sai_fail_port_dld_interval = false;
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", forward0), task_process_status::task_need_retry);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 1u);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+    EXPECT_EQ(hwState("Ethernet0", "action"), "drop");
+
+    _sai_fail_queue_dldr_disable = false;
+    gPfcWdHwOrch->m_rearmHoldOff = std::chrono::seconds(0);
+    drain();
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// A port that keeps the old action and gets a SET for it is not changing.
+TEST_F(PfcWdHwActionTest, NewActionParkedWhenAPortIsRewrittenWithOldAction)
+{
+    bringUpPorts();
+    startPorts({ "Ethernet4" }, "drop");
+    enablePfcOnPort("Ethernet0");
+    queue({ stop("Ethernet4"), task("Ethernet4", "drop") });
+
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", kfvFieldsValues(task("Ethernet0", "forward"))),
+              task_process_status::task_ignore);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, set<string>({ "Ethernet4" }));
+    EXPECT_EQ(hwState("Ethernet0", "status"), "failed");
+}
+
+// A SET to the new action that will be refused (here for its pfc_stat_history)
+// does not change its port, so no port stops for it.
+TEST_F(PfcWdHwActionTest, ActionChangeWithARefusedRowStopsNoPort)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+
+    auto bad = task("Ethernet8", "forward");
+    kfvFieldsValues(bad).push_back({ "pfc_stat_history", "bogus" });
+    Table(m_config_db.get(), CFG_PFC_WD_TABLE_NAME).set("Ethernet8", kfvFieldsValues(bad));
+    queue({ write("Ethernet0", "forward"), write("Ethernet4", "forward"), bad });
+    drain();
+
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    EXPECT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), PfcWdAction::PFC_WD_ACTION_DROP);
+    EXPECT_TRUE(consumer()->m_toSync.empty());
+    EXPECT_EQ(gPfcWdHwOrch->m_actionParked.size(), 2u);
+    EXPECT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet8"), 0u);
+}
+
+// While a changing port is in storm it cannot stop, so the others keep their
+// watchdog and report pending; the change completes once the storm clears.
+TEST_F(PfcWdHwActionTest, ActionChangeWaitsForAStormedPortBeforeStopping)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    auto queueId = storm("Ethernet4");
+
+    queue({ write("Ethernet0", "forward"), write("Ethernet4", "forward"), write("Ethernet8", "forward") });
+    for (int i = 0; i < 3; ++i)
+    {
+        pass();
+    }
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    EXPECT_EQ(consumer()->m_toSync.size(), 3u);
+    for (const auto &alias : ports)
+    {
+        EXPECT_EQ(hwState(alias, "status"), "pending") << alias;
+        EXPECT_EQ(hwState(alias, "action"), "drop") << alias;
+    }
+
+    gPfcWdHwOrch->m_stormedQueues.erase(queueId);
+    drain();
+
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// The same change set back during the storm: each port is configured again on its
+// old action, the stormed one once its storm clears.
+TEST_F(PfcWdHwActionTest, ActionChangeSetBackDuringAStormEndsPending)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    auto queueId = storm("Ethernet4");
+
+    queue({ write("Ethernet0", "forward"), write("Ethernet4", "forward"), write("Ethernet8", "forward") });
+    pass();
+    ASSERT_EQ(hwState("Ethernet0", "status"), "pending");
+    ASSERT_EQ(hwState("Ethernet4", "status"), "pending");
+
+    queue({ write("Ethernet0", "drop"), write("Ethernet4", "drop"), write("Ethernet8", "drop") });
+    pass();
+    EXPECT_EQ(hwState("Ethernet0", "status"), "configured");
+    EXPECT_EQ(hwState("Ethernet8", "status"), "configured");
+    EXPECT_TRUE(setQueued("Ethernet4"));
+
+    gPfcWdHwOrch->m_stormedQueues.erase(queueId);
+    drain();
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_DROP);
+}
+
+// A parked port still watched reports pending, one unwatched failed (WARN at once);
+// the timer escalates a pending one to WARN with no further PFC_WD write
+TEST_F(PfcWdHwActionTest, ParkedStatusTellsRunningFromUnwatched)
+{
+    bringUpPorts();
+    startPorts({ "Ethernet0", "Ethernet4" }, "drop");
+    enablePfcOnPort("Ethernet8");
+
+    queue({ write("Ethernet0", "forward"), write("Ethernet8", "forward") });
+    pass();
+
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+    EXPECT_EQ(hwState("Ethernet0", "action"), "drop");
+    EXPECT_FALSE(gPfcWdHwOrch->m_waitingPorts["Ethernet0"].warned);
+    EXPECT_EQ(hwState("Ethernet8", "status"), "failed");
+    EXPECT_TRUE(gPfcWdHwOrch->m_waitingPorts["Ethernet8"].warned);
+
+    gPfcWdHwOrch->m_waitWarnAfter = std::chrono::seconds(0);
+    SelectableTimer timer(timespec { .tv_sec = 1, .tv_nsec = 0 });
+    gPfcWdHwOrch->doTask(timer);
+    EXPECT_TRUE(gPfcWdHwOrch->m_waitingPorts["Ethernet0"].warned);
+}
+
+// A storm that starts after a port stopped for the change: the port runs its
+// previous entry again until the storm clears, then the change completes.
+TEST_F(PfcWdHwActionTest, StormStartingMidChangeReArmsStoppedPort)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    queue({ write("Ethernet0", "forward"), write("Ethernet4", "forward"), write("Ethernet8", "forward") });
+
+    auto forward0 = kfvFieldsValues(task("Ethernet0", "forward"));
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", forward0), task_process_status::task_need_retry);
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 0u);
+
+    auto queueId = storm("Ethernet8");
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", forward0), task_process_status::task_need_retry);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    EXPECT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), PfcWdAction::PFC_WD_ACTION_DROP);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+
+    // A port that ran its previous entry stops again only after the hold-off
+    gPfcWdHwOrch->m_stormedQueues.erase(queueId);
+    pass();
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 1u);
+
+    gPfcWdHwOrch->m_rearmHoldOff = std::chrono::seconds(0);
+    drain();
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// The same with a DEL and a SET per row: the port the DEL stopped runs its
+// entry again during the storm
+TEST_F(PfcWdHwActionTest, StormStartingMidDelSetChangeReArmsStoppedPort)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    queue({ stop("Ethernet0"), write("Ethernet0", "forward"), stop("Ethernet4"), write("Ethernet4", "forward"),
+            stop("Ethernet8"), write("Ethernet8", "forward") });
+
+    ASSERT_EQ(gPfcWdHwOrch->deleteEntry("Ethernet0"), task_process_status::task_success);
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 0u);
+    // As the consumer does once the DEL succeeds
+    auto range = consumer()->m_toSync.equal_range("Ethernet0");
+    for (auto it = range.first; it != range.second; ++it)
+    {
+        if (kfvOp(it->second) == DEL_COMMAND)
+        {
+            consumer()->m_toSync.erase(it);
+            break;
+        }
+    }
+
+    storm("Ethernet8");
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", kfvFieldsValues(task("Ethernet0", "forward"))),
+              task_process_status::task_need_retry);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 1u);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+}
+
+// A port in storm when its row is rewritten as a DEL and a SET: the SET waits behind
+// the deferred DEL rather than being parked and then undone by it
+TEST_F(PfcWdHwActionTest, DelSetChangeOnAStormedPortKeepsItsSet)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    auto queueId = storm("Ethernet0");
+
+    queue({ stop("Ethernet0"), write("Ethernet0", "forward") });
+    pass();
+    EXPECT_TRUE(setQueued("Ethernet0"));
+    EXPECT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet0"), 0u);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+    EXPECT_EQ(hwState("Ethernet0", "action"), "drop");
+
+    // The deferred DEL keeps the SET's wait, so it is logged once and escalates
+    gPfcWdHwOrch->m_waitWarnAfter = std::chrono::seconds(0);
+    pass();
+    EXPECT_TRUE(gPfcWdHwOrch->m_waitingPorts["Ethernet0"].warned);
+
+    queue({ stop("Ethernet4"), write("Ethernet4", "forward"), stop("Ethernet8"), write("Ethernet8", "forward") });
+    pass();
+    gPfcWdHwOrch->m_stormedQueues.erase(queueId);
+    gPfcWdHwOrch->m_rearmHoldOff = std::chrono::seconds(0);
+    drain();
+
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// A single port's change waits for its storm on its previous entry, reported pending
+TEST_F(PfcWdHwActionTest, SinglePortChangeWaitsForItsStormAsPending)
+{
+    bringUpPorts();
+    startPorts({ "Ethernet0" }, "drop");
+    auto queueId = storm("Ethernet0");
+
+    queue({ write("Ethernet0", "forward") });
+    pass();
+    EXPECT_TRUE(setQueued("Ethernet0"));
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+    EXPECT_EQ(hwState("Ethernet0", "action"), "drop");
+
+    gPfcWdHwOrch->m_stormedQueues.erase(queueId);
+    drain();
+    expectAllRun({ "Ethernet0" }, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// A single port whose stop fails keeps its previous entry, reported pending once per wait
+TEST_F(PfcWdHwActionTest, SinglePortFailedStopIsPendingOncePerWait)
+{
+    bringUpPorts();
+    startPorts({ "Ethernet0" }, "drop");
+
+    _sai_fail_queue_dldr_disable = true;
+    queue({ write("Ethernet0", "forward") });
+    pass();
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 1u);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+    EXPECT_EQ(hwState("Ethernet0", "action"), "drop");
+
+    // Not written again on the next pass of the same wait
+    gPfcWdHwOrch->m_pfcWdHwStateTable->hset("Ethernet0", "status", "unchanged");
+    pass();
+    EXPECT_EQ(hwState("Ethernet0", "status"), "unchanged");
+
+    _sai_fail_queue_dldr_disable = false;
+    drain();
+    expectAllRun({ "Ethernet0" }, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// A port in its hold-off after a re-arm cannot stop yet, so the other ports keep
+// their watchdog rather than stop and wait for it
+TEST_F(PfcWdHwActionTest, HeldPortKeepsOthersRunning)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    queue({ write("Ethernet0", "forward"), write("Ethernet4", "forward"), write("Ethernet8", "forward") });
+
+    auto forward0 = kfvFieldsValues(task("Ethernet0", "forward"));
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", forward0), task_process_status::task_need_retry);
+    auto queueId = storm("Ethernet8");
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", forward0), task_process_status::task_need_retry);
+    ASSERT_EQ(gPfcWdHwOrch->m_rearmedAt.count("Ethernet0"), 1u);
+
+    gPfcWdHwOrch->m_stormedQueues.erase(queueId);
+    gPfcWdHwOrch->m_changingTo = PfcWdAction::PFC_WD_ACTION_UNKNOWN;
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet4", kfvFieldsValues(task("Ethernet4", "forward"))),
+              task_process_status::task_need_retry);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    EXPECT_EQ(hwState("Ethernet4", "status"), "pending");
+
+    gPfcWdHwOrch->m_rearmHoldOff = std::chrono::seconds(0);
+    drain();
+    expectAllRun(ports, PfcWdAction::PFC_WD_ACTION_FORWARD);
+}
+
+// A change set back while it runs (a GCU rollback): the port that already
+// stopped for it runs its previous entry again and stays parked.
+TEST_F(PfcWdHwActionTest, ChangeSetBackReArmsStoppedPort)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    queue({ write("Ethernet0", "forward"), write("Ethernet4", "forward"), write("Ethernet8", "forward") });
+
+    auto forward0 = kfvFieldsValues(task("Ethernet0", "forward"));
+    ASSERT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", forward0), task_process_status::task_need_retry);
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 0u);
+
+    // The rollback writes Ethernet8 back before its change was read; it is read
+    // between passes, which starts a new pass for the next call
+    queue({ write("Ethernet8", "drop") });
+    gPfcWdHwOrch->m_changingTo = PfcWdAction::PFC_WD_ACTION_UNKNOWN;
+
+    EXPECT_EQ(gPfcWdHwOrch->createEntry("Ethernet0", forward0), task_process_status::task_ignore);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 1u);
+    EXPECT_EQ(gPfcWdHwOrch->m_actionParked.count("Ethernet0"), 1u);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+
+    consumer()->m_toSync.erase("Ethernet0");
+    drain();
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    EXPECT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), PfcWdAction::PFC_WD_ACTION_DROP);
+    EXPECT_EQ(hwState("Ethernet8", "status"), "configured");
+}
+
+// A change set back between two passes: the result found in the first pass must
+// not carry into the second.
+TEST_F(PfcWdHwActionTest, ChangeSetBackBetweenPassesStopsNoPort)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    auto queueId = storm("Ethernet8");
+
+    // Every port waits for the change, none stops while Ethernet8 is in storm
+    queue({ write("Ethernet0", "forward"), write("Ethernet4", "forward"), write("Ethernet8", "forward") });
+    pass();
+    ASSERT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+
+    // Ethernet8 is set back and its storm clears before the next pass
+    queue({ write("Ethernet8", "drop") });
+    gPfcWdHwOrch->m_stormedQueues.erase(queueId);
+    pass();
+
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, ports);
+    EXPECT_EQ(gPfcWdHwOrch->m_actionParked.size(), 2u);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+    EXPECT_EQ(hwState("Ethernet8", "status"), "configured");
+}
+
+// A port starting with the old action mid-pass makes the remaining entries
+// conflict: none stops on a result found earlier in the pass
+TEST_F(PfcWdHwActionTest, PortStartingMidPassEndsTheChange)
+{
+    bringUpPorts();
+    const set<string> ports = { "Ethernet0", "Ethernet4", "Ethernet8" };
+    startPorts(ports, "drop");
+    enablePfcOnPort("Ethernet12");
+    queue({ write("Ethernet0", "forward"), write("Ethernet12", "drop"), write("Ethernet4", "forward"),
+            write("Ethernet8", "forward") });
+
+    pass();
+
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet12"), 1u);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet4"), 1u);
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet8"), 1u);
+    // Stopped before Ethernet12 started; its SET waits for the next pass
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports.count("Ethernet0"), 0u);
+    EXPECT_TRUE(setQueued("Ethernet0"));
+    drain();
+    EXPECT_EQ(gPfcWdHwOrch->m_pfcwd_ports, set<string>({ "Ethernet0", "Ethernet4", "Ethernet8", "Ethernet12" }));
+    EXPECT_EQ(gPfcWdHwOrch->getPfcDlrPacketAction(), PfcWdAction::PFC_WD_ACTION_DROP);
+    EXPECT_EQ(gPfcWdHwOrch->m_actionParked.size(), 3u);
+    EXPECT_EQ(hwState("Ethernet0", "status"), "pending");
+    EXPECT_EQ(hwState("Ethernet0", "action"), "drop");
 }
 
 TEST_F(PfcWdHwOrchTest, DeleteAfterLosslessSetShrinksClearsDroppedQueue)
