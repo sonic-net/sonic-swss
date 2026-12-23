@@ -144,7 +144,7 @@ sai_object_id_t ProtNhgMember::getNhId() const
     switch (m_type)
     {
         case ProtNhgMemberType::NEXT_HOP:
-            if (gNeighOrch->hasNextHop(m_nh_key))
+            if (gNeighOrch->ensureNextHop(m_nh_key))
             {
                 return gNeighOrch->getNextHopId(m_nh_key);
             }
@@ -731,7 +731,7 @@ bool ProtNhg::roleHasLiveMember(ProtNhgRole role) const
 
     for (const auto &nh : nhs)
     {
-        if (gNeighOrch->hasNextHop(nh) && !gNeighOrch->isNextHopFlagSet(nh, NHFLAGS_IFDOWN))
+        if (gNeighOrch->hasSyncdNextHop(nh) && !gNeighOrch->isNextHopFlagSet(nh, NHFLAGS_IFDOWN))
         {
             return true;
         }
