@@ -326,7 +326,10 @@ void MclagLink::setPortIsolate(char *msg)
             FieldValueTuple desc_attr("policy_desc", "Mclag egress port isolate acl");
             acl_attrs.push_back(desc_attr);
 
-            FieldValueTuple type_attr("type", "L3");
+            /* The rule below matches OUT_PORTS. orchagent's L3 table type has no
+             * OUT_PORTS match, so orchagent rejects the rule in an L3 table. The
+             * MCLAG table type has the match (see tests/test_acl_mclag.py). */
+            FieldValueTuple type_attr("type", "MCLAG");
             acl_attrs.push_back(type_attr);
 
             FieldValueTuple port_attr("ports", isolate_src_port);
