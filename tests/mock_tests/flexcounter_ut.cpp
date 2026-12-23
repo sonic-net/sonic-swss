@@ -528,6 +528,13 @@ namespace flexcounter_test
 
     };
 
+    static sai_router_interface_api_t *_org_router_intfs_api = nullptr;
+
+    static sai_status_t _ut_remove_rif_in_use(sai_object_id_t)
+    {
+        return SAI_STATUS_OBJECT_IN_USE;
+    }
+
     TEST_P(FlexCounterTest, TunnelDecapCounterTest)
     {
         // TunnelDecapOrch must register IPINIP decap tunnels for the TUNNEL_STAT_COUNTER group
@@ -578,6 +585,21 @@ namespace flexcounter_test
         // Drain the decap tunnel flex-counter update timer and verify the tunnel got registered
         tunnelDecapOrch->doTask(*tunnelDecapOrch->m_FlexCounterUpdTimer);
         ASSERT_TRUE(checkFlexCounter("TUNNEL_STAT_COUNTER", tunnelOid, TUNNEL_COUNTER_ID_LIST));
+
+        // The counter is unregistered before the tunnel is removed, even when the overlay RIF removal then fails.
+        auto overlayRifOid = tunnelDecapOrch->tunnelTable["IPINIP_TUNNEL_UT"].overlay_intf_id;
+        _org_router_intfs_api = sai_router_intfs_api;
+        sai_router_interface_api_t ut_router_intfs_api = *sai_router_intfs_api;
+        ut_router_intfs_api.remove_router_interface = _ut_remove_rif_in_use;
+        sai_router_intfs_api = &ut_router_intfs_api;
+
+        auto tunnelConsumer = dynamic_cast<Consumer *>(tunnelDecapOrch->getExecutor(APP_TUNNEL_DECAP_TABLE_NAME));
+        tunnelConsumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{ { "IPINIP_TUNNEL_UT", DEL_COMMAND, {} } });
+        static_cast<Orch *>(tunnelDecapOrch)->doTask();
+
+        sai_router_intfs_api = _org_router_intfs_api;
+        ASSERT_TRUE(checkFlexCounter("TUNNEL_STAT_COUNTER", tunnelOid));
+        ASSERT_EQ(sai_router_intfs_api->remove_router_interface(overlayRifOid), SAI_STATUS_SUCCESS);
 
         delete tunnelDecapOrch;
         gUnderlayIfId = savedUnderlayIfId;

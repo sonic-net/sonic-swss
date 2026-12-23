@@ -11,6 +11,7 @@
 #include "sai_serialize.h"
 #include "flex_counter_manager.h"
 #include "redisapi.h"
+#include "vxlanorch.h"
 
 using namespace std;
 using namespace swss;
@@ -34,8 +35,6 @@ extern NeighOrch*       gNeighOrch;
 extern FlexManagerDirectory g_FlexManagerDirectory;
 extern bool gTraditionalFlexCounter;
 
-#define TUNNEL_STAT_COUNTER_FLEX_COUNTER_GROUP "TUNNEL_STAT_COUNTER"
-#define TUNNEL_STAT_FLEX_COUNTER_POLLING_INTERVAL_MS 10000
 #define TUNNELDECAP_FLEX_COUNTER_UPD_INTERVAL 1
 
 static const std::vector<sai_tunnel_stat_t> tunnel_decap_stat_ids =
@@ -69,7 +68,7 @@ TunnelDecapOrch::TunnelDecapOrch(
     // Tunnel decap flex counter setup; shares the TUNNEL_STAT_COUNTER group with VxlanTunnelOrch
     FieldValueTuple fv;
     string tunnel_rate_plugin = "tunnel_rates.lua";
-    m_counter_db = shared_ptr<DBConnector>(new DBConnector("COUNTERS_DB", 0));
+    m_counter_db = shared_ptr<DBConnector>(new DBConnector("COUNTERS_DB", 0, false, "", true));
     m_asic_db = shared_ptr<DBConnector>(new DBConnector("ASIC_DB", 0));
     try
     {
@@ -1322,6 +1321,9 @@ bool TunnelDecapOrch::removeDecapTunnel(string table_name, string key)
         return false;
     }
 
+    // Stop polling before the tunnel is gone; safe to repeat if a removal below is retried.
+    removeTunnelFromFlexCounter(tunnel_info->tunnel_id, key);
+
     status = sai_tunnel_api->remove_tunnel(tunnel_info->tunnel_id);
     if (status != SAI_STATUS_SUCCESS)
     {
@@ -1345,7 +1347,6 @@ bool TunnelDecapOrch::removeDecapTunnel(string table_name, string key)
         }
     }
 
-    removeTunnelFromFlexCounter(tunnel_info->tunnel_id, key);
     tunnelTable.erase(key);
     gQosOrch->removeTunnelReference(table_name, key);
     removeDecapTunnelStatus(key);
