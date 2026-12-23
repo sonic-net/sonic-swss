@@ -33,6 +33,7 @@ extern bool isVoqChassisDbInUse();
 
 const int neighorch_pri = 30;
 #define TUNNEL_HOST_ROUTE_RESTORE_RETRY_SEC 1
+#define TUNNEL_HOST_ROUTE_RESTORE_RETRY_MAX_SEC 30
 
 NeighOrch::NeighOrch(DBConnector *appDb, string tableName, IntfsOrch *intfsOrch, FdbOrch *fdbOrch, PortsOrch *portsOrch, DBConnector *chassisAppDb) :
         gNeighBulker(sai_neighbor_api, gMaxBulkSize),
@@ -67,7 +68,8 @@ NeighOrch::NeighOrch(DBConnector *appDb, string tableName, IntfsOrch *intfsOrch,
     }
 
     /* Runs only while a neighbor waits in m_tunnelHostRouteRestores */
-    m_tunnelHostRouteRestoreTimer = new SelectableTimer(timespec { .tv_sec = TUNNEL_HOST_ROUTE_RESTORE_RETRY_SEC, .tv_nsec = 0 });
+    m_tunnelHostRouteRestoreRetrySec = TUNNEL_HOST_ROUTE_RESTORE_RETRY_SEC;
+    m_tunnelHostRouteRestoreTimer = new SelectableTimer(timespec { .tv_sec = m_tunnelHostRouteRestoreRetrySec, .tv_nsec = 0 });
     Orch::addExecutor(new ExecutableTimer(m_tunnelHostRouteRestoreTimer, this, "NEIGH_TUNNEL_HOST_ROUTE_RESTORE"));
 }
 
@@ -1230,10 +1232,12 @@ void NeighOrch::doTask(SelectableTimer &timer)
  * again. They stop being retried once addNeighbor() takes them, programmed or
  * kept in software (MUX standby, a MAC behind a tunnel the SAI refuses), once
  * removed, or once a host route over a tunnel carries them again. One whose
- * VLAN has no router interface waits for it without a SAI call.
+ * VLAN has no router interface waits for it without a SAI call. The interval
+ * doubles while the SAI keeps refusing: a full table can last for hours.
  */
 void NeighOrch::retryTunnelHostRouteRestores()
 {
+    bool refused = false;
     vector<NeighborEntry> restores(m_tunnelHostRouteRestores.begin(), m_tunnelHostRouteRestores.end());
     for (const auto &neighborEntry : restores)
     {
@@ -1243,15 +1247,30 @@ void NeighOrch::retryTunnelHostRouteRestores()
         {
             m_tunnelHostRouteRestores.erase(neighborEntry);
         }
-        else if (vlan.m_rif_id != SAI_NULL_OBJECT_ID && enableNeighbor(neighborEntry))
+        else if (vlan.m_rif_id != SAI_NULL_OBJECT_ID)
         {
-            m_tunnelHostRouteRestores.erase(neighborEntry);
+            if (enableNeighbor(neighborEntry))
+            {
+                m_tunnelHostRouteRestores.erase(neighborEntry);
+            }
+            else
+            {
+                refused = true;
+            }
         }
     }
 
     if (m_tunnelHostRouteRestores.empty())
     {
         m_tunnelHostRouteRestoreTimer->stop();
+        m_tunnelHostRouteRestoreRetrySec = TUNNEL_HOST_ROUTE_RESTORE_RETRY_SEC;
+        m_tunnelHostRouteRestoreTimer->setInterval(timespec { .tv_sec = m_tunnelHostRouteRestoreRetrySec, .tv_nsec = 0 });
+    }
+    else if (refused && m_tunnelHostRouteRestoreRetrySec < TUNNEL_HOST_ROUTE_RESTORE_RETRY_MAX_SEC)
+    {
+        m_tunnelHostRouteRestoreRetrySec = min<time_t>(m_tunnelHostRouteRestoreRetrySec * 2, TUNNEL_HOST_ROUTE_RESTORE_RETRY_MAX_SEC);
+        m_tunnelHostRouteRestoreTimer->setInterval(timespec { .tv_sec = m_tunnelHostRouteRestoreRetrySec, .tv_nsec = 0 });
+        m_tunnelHostRouteRestoreTimer->reset();
     }
 }
 

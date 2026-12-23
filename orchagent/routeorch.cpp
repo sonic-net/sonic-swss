@@ -2955,6 +2955,8 @@ bool RouteOrch::addRoutePost(const RouteBulkContext& ctx, const NextHopGroupKey 
                           ipPrefix.to_string().c_str());
             // Retain the SET for retry if the existing route is withdrawn;
             // a DEL from APP_DB will cancel the pending SET instead.
+            // Neighbors that stepped aside for a host route over a tunnel stay
+            // out: the existing route holds the address. The DEL restores them.
             return false;
         }
         if (status != SAI_STATUS_SUCCESS)

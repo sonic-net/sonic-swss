@@ -176,6 +176,7 @@ private:
     /* Neighbors the SAI refused to take back once their host route over a tunnel went away */
     std::set<NeighborEntry> m_tunnelHostRouteRestores;
     swss::SelectableTimer *m_tunnelHostRouteRestoreTimer = nullptr;
+    time_t m_tunnelHostRouteRestoreRetrySec = 0;
 
     void setNeighbor(const NeighborEntry &neighborEntry, const NeighborData &data);
     void eraseNeighbor(const NeighborEntry &neighborEntry);

@@ -1,3 +1,5 @@
+#include <sys/timerfd.h>
+
 #define private public // make Directory::m_values available to clean it.
 #include "directory.h"
 #undef private
@@ -3433,8 +3435,18 @@ namespace routeorch_test
         EXPECT_EQ(gNeighOrch->m_tunnelHostRouteRestores.size(), 1u);
 
         auto &restoreTimer = *gNeighOrch->m_tunnelHostRouteRestoreTimer;
-        gNeighOrch->doTask(restoreTimer);
-        EXPECT_FALSE(gNeighOrch->isHwConfigured(TN_NEIGH));
+        auto armedInterval = [&]() {
+            itimerspec spec = {};
+            EXPECT_EQ(timerfd_gettime(restoreTimer.getFd(), &spec), 0);
+            return spec.it_interval.tv_sec;
+        };
+        EXPECT_EQ(armedInterval(), 1);
+        for (time_t interval : { 2, 4, 8, 16, 30, 30 })
+        {
+            gNeighOrch->doTask(restoreTimer);
+            EXPECT_FALSE(gNeighOrch->isHwConfigured(TN_NEIGH));
+            EXPECT_EQ(armedInterval(), interval);
+        }
 
         /* Neither a neighbor pass nor the timer tries it while the VLAN has no router interface */
         FailNeighborCreates(SAI_STATUS_SUCCESS);
@@ -3455,6 +3467,36 @@ namespace routeorch_test
         EXPECT_TRUE(gNeighOrch->isHwConfigured(TN_NEIGH));
         EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
         EXPECT_TRUE(gNeighOrch->m_tunnelHostRouteRestores.empty());
+        EXPECT_EQ(armedInterval(), 0);
+
+        /* The next refusal starts at the shortest interval again */
+        restoreTimer.start();
+        EXPECT_EQ(armedInterval(), 1);
+        restoreTimer.stop();
+        gNeighOrch->m_syncdNextHops.erase(tunnel_nh);
+    }
+
+    /* Another orch's route holds the address: the neighbor stays out while the route is deferred, and the DEL restores it */
+    TEST_F(RouteOrchTunnelMacTest, TunnelHostRouteOwnedElsewhereKeepsNeighborOut)
+    {
+        RemoteMac(TN_MAC, "1.1.1.1");
+        LearnNeighbor(TN_IP, TN_MAC);
+        ASSERT_TRUE(gNeighOrch->isHwConfigured(TN_NEIGH));
+        NextHopKey tunnel_nh = AddTunnelNextHop();
+
+        route_entries_status = SAI_STATUS_ITEM_ALREADY_EXISTS;
+        TunnelHostRoute(SET_COMMAND);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        route_entries_status = SAI_STATUS_SUCCESS;
+
+        EXPECT_FALSE(RouteInstalled(TN_IP + "/32"));
+        EXPECT_EQ(PendingRoutes(), 1u);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(TN_NEIGH));
+
+        TunnelHostRoute(DEL_COMMAND);
+        EXPECT_EQ(PendingRoutes(), 0u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(TN_NEIGH));
+        EXPECT_TRUE(gNeighOrch->m_tunnelHostRoutes.empty());
         gNeighOrch->m_syncdNextHops.erase(tunnel_nh);
     }
 }
