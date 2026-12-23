@@ -64,6 +64,10 @@ public:
     /* Update the CBF group, including the SAI programming. */
     bool update(const vector<string> &members, const string &selection_map);
 
+    /* Set the member that is NhgOrch group nhg_index to that group's current
+     * SAI ID. True if there is no such synced member or it was set. */
+    bool updateMemberNhgId(const string &nhg_index);
+
     string to_string() const override { return m_key; }
 
 private:
@@ -92,6 +96,10 @@ public:
      * Constructor.
      */
     CbfNhgOrch(DBConnector *db, string tableName);
+
+    /* Re-point the members that are NhgOrch group nhg_index after the group
+     * got a new SAI ID. False if any could not be re-pointed. */
+    bool updateNhgMembers(const string &nhg_index);
 
 private:
     static pair<bool, vector<string>> getMembers(const string &members);
