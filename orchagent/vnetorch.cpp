@@ -103,7 +103,6 @@ bool VNetVrfObject::createObj(vector<sai_attribute_t>& attrs)
                            vnet_name_.c_str(), status);
             throw std::runtime_error("Failed to create VR object");
         }
-        gFlowCounterRouteOrch->onAddVR(router_id);
 
         /* Install IPv6 link-local trap routes (fe80::/10) to trap control packet so CPU. RouteOrch's
          * constructor only installs these for the default VR */
@@ -385,8 +384,8 @@ VNetVrfObject::~VNetVrfObject()
                 SWSS_LOG_ERROR("Failed to remove virtual router name: %s, rv:%d",
                                 vnet_name_.c_str(), status);
             }
+            gFlowCounterRouteOrch->onRemoveVR(it);
         }
-        gFlowCounterRouteOrch->onRemoveVR(it);
     }
 
     SWSS_LOG_INFO("VNET '%s' deleted ", vnet_name_.c_str());
@@ -563,6 +562,17 @@ bool VNetOrch::addOperation(const Request& request)
         if (create)
         {
             vnet_table_[vnet_name] = std::move(obj);
+            auto *vrf_obj = dynamic_cast<VNetVrfObject*>(vnet_table_[vnet_name].get());
+            if (vrf_obj)
+            {
+                for (auto vr_id : vrf_obj->getVRids())
+                {
+                    if (vr_id != gVirtualRouterId)
+                    {
+                        gFlowCounterRouteOrch->onAddVR(vr_id);
+                    }
+                }
+            }
         }
         else if (peer)
         {
