@@ -1456,6 +1456,169 @@ namespace vxlanorch_test
         EXPECT_TRUE(isEndpointFloodMember());
     }
 
+    class EvpnP2mpVniTransitionTest : public EvpnRemoteVniP2mpTest
+    {
+    protected:
+        const string m_vrfMapKey = "vtep1:evpn_map_1000_default";
+        unique_ptr<VxlanVrfMapOrch> m_vrfMapOrch;
+        testing::NiceMock<MockSaiTunnel> m_tunnelMock;
+        decltype(sai_tunnel_api->remove_tunnel_map_entry) m_savedRemoveTunnelMapEntry = nullptr;
+
+        void PostSetUp() override
+        {
+            EvpnRemoteVniP2mpTest::PostSetUp();
+            m_vrfMapOrch = make_unique<VxlanVrfMapOrch>(m_app_db.get(), APP_VXLAN_VRF_TABLE_NAME);
+            gDirectory.set(m_vrfMapOrch.get());
+
+            m_savedRemoveTunnelMapEntry = sai_tunnel_api->remove_tunnel_map_entry;
+            mock_sai_tunnel = &m_tunnelMock;
+            sai_tunnel_api->remove_tunnel_map_entry = mock_remove_tunnel_map_entry;
+            ON_CALL(m_tunnelMock, remove_tunnel_map_entry(_))
+                .WillByDefault(Invoke([this](sai_object_id_t id) {
+                    return m_savedRemoveTunnelMapEntry(id);
+                }));
+        }
+
+        void PreTearDown() override
+        {
+            sai_tunnel_api->remove_tunnel_map_entry = m_savedRemoveTunnelMapEntry;
+            mock_sai_tunnel = nullptr;
+            m_vrfMapOrch.reset();
+            EvpnRemoteVniP2mpTest::PreTearDown();
+        }
+
+        void setVrfVni(uint32_t vni)
+        {
+            auto consumer = gVrfOrch->getConsumerBase(APP_VRF_TABLE_NAME);
+            consumer->addToSync(KeyOpFieldsValuesTuple{"default", SET_COMMAND, {{"vni", to_string(vni)}}});
+            static_cast<Orch *>(gVrfOrch)->doTask();
+            ASSERT_TRUE(consumer->m_toSync.empty());
+        }
+
+        void addVrfMap()
+        {
+            m_vrfMapOrch->getConsumerBase(APP_VXLAN_VRF_TABLE_NAME)->addToSync(
+                KeyOpFieldsValuesTuple{m_vrfMapKey, SET_COMMAND, {{"vni", "1000"}, {"vrf", "default"}}});
+            static_cast<Orch *>(m_vrfMapOrch.get())->doTask();
+        }
+
+        void delVrfMap()
+        {
+            m_vrfMapOrch->getConsumerBase(APP_VXLAN_VRF_TABLE_NAME)->addToSync(
+                KeyOpFieldsValuesTuple{m_vrfMapKey, DEL_COMMAND, {}});
+            static_cast<Orch *>(m_vrfMapOrch.get())->doTask();
+        }
+
+        sai_object_id_t vlanMapEntry()
+        {
+            string mapName;
+            uint32_t vlanId;
+            sai_object_id_t entry = SAI_NULL_OBJECT_ID;
+            EXPECT_TRUE(m_tunnelMapOrch->isVniVlanMapExists(1000, mapName, &entry, &vlanId));
+            return entry;
+        }
+    };
+
+    TEST_F(EvpnP2mpVniTransitionTest, RemovesFloodMemberBeforeVlanMapAndRestoresIt)
+    {
+        setRemoteVni();
+        ASSERT_TRUE(isEndpointFloodMember());
+        ASSERT_TRUE(m_VxlanTunnelOrch->addTunnelUser(m_remoteVtep, 1000, 100, TUNNEL_USER_IP));
+        auto vtep = m_nvoOrch->getEVPNVtep();
+        ASSERT_EQ(vtep->getRemoteEndPointIPRefCnt(m_remoteVtep), 1);
+
+        Port tunnelPort;
+        ASSERT_TRUE(m_VxlanTunnelOrch->getTunnelPort("10.1.1.1", tunnelPort, true));
+        ASSERT_EQ(gPortsOrch->getBridgePortReferenceCount(tunnelPort), 1U);
+        auto l2Map = vlanMapEntry();
+        ASSERT_NE(l2Map, SAI_NULL_OBJECT_ID);
+        EXPECT_CALL(m_tunnelMock, remove_tunnel_map_entry(l2Map))
+            .WillOnce(Invoke([this, &tunnelPort](sai_object_id_t id) {
+                EXPECT_FALSE(isEndpointFloodMember());
+                EXPECT_EQ(gPortsOrch->getBridgePortReferenceCount(tunnelPort), 0U);
+                return m_savedRemoveTunnelMapEntry(id);
+            }));
+
+        setVrfVni(1000);
+        addVrfMap();
+        ASSERT_TRUE(m_vrfMapOrch->isVrfMapExists(m_vrfMapKey));
+        ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(&m_tunnelMock));
+        EXPECT_EQ(vlanMapEntry(), SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(vtep->getRemoteEndPointIPRefCnt(m_remoteVtep), 1);
+        retryRemoteVni();
+        EXPECT_FALSE(isEndpointFloodMember());
+
+        setVrfVni(0);
+        retryRemoteVni();
+        EXPECT_FALSE(isEndpointFloodMember());
+
+        const auto savedCreate = sai_tunnel_api->create_tunnel_map_entry;
+        sai_tunnel_api->create_tunnel_map_entry = [](sai_object_id_t*, sai_object_id_t, uint32_t,
+                                                    const sai_attribute_t*) -> sai_status_t {
+            return SAI_STATUS_INSUFFICIENT_RESOURCES;
+        };
+        delVrfMap();
+        sai_tunnel_api->create_tunnel_map_entry = savedCreate;
+
+        EXPECT_TRUE(m_vrfMapOrch->isVrfMapExists(m_vrfMapKey));
+        EXPECT_EQ(gVrfOrch->getVrfRefCount("default"), 2);
+        retryRemoteVni();
+        EXPECT_FALSE(isEndpointFloodMember());
+
+        static_cast<Orch *>(m_vrfMapOrch.get())->doTask();
+        ASSERT_FALSE(m_vrfMapOrch->isVrfMapExists(m_vrfMapKey));
+        EXPECT_EQ(gVrfOrch->getVrfRefCount("default"), 0);
+        ASSERT_NE(vlanMapEntry(), SAI_NULL_OBJECT_ID);
+        retryRemoteVni();
+        EXPECT_TRUE(isEndpointFloodMember());
+        EXPECT_EQ(gPortsOrch->getBridgePortReferenceCount(tunnelPort), 1U);
+        EXPECT_EQ(vtep->getRemoteEndPointIPRefCnt(m_remoteVtep), 1);
+        EXPECT_TRUE(remoteVniConsumer()->m_toSync.empty());
+    }
+
+    TEST_F(EvpnP2mpVniTransitionTest, WithdrawalWhileL3CancelsFloodMemberReplay)
+    {
+        setRemoteVni();
+        ASSERT_TRUE(isEndpointFloodMember());
+        setVrfVni(1000);
+        addVrfMap();
+        ASSERT_TRUE(m_vrfMapOrch->isVrfMapExists(m_vrfMapKey));
+        EXPECT_FALSE(isEndpointFloodMember());
+
+        delRemoteVni();
+        EXPECT_TRUE(remoteVniConsumer()->m_toSync.empty());
+        setVrfVni(0);
+        delVrfMap();
+        retryRemoteVni();
+        EXPECT_FALSE(isEndpointFloodMember());
+    }
+
+    TEST_F(EvpnP2mpVniTransitionTest, VrfMapWaitsForFloodMemberRemoval)
+    {
+        setRemoteVni();
+        ASSERT_TRUE(isEndpointFloodMember());
+        setVrfVni(1000);
+        auto l2Map = vlanMapEntry();
+        EXPECT_CALL(m_tunnelMock, remove_tunnel_map_entry(l2Map)).Times(0);
+
+        const auto savedRemove = sai_l2mc_group_api->remove_l2mc_group_member;
+        sai_l2mc_group_api->remove_l2mc_group_member = [](sai_object_id_t) -> sai_status_t {
+            return SAI_STATUS_OBJECT_IN_USE;
+        };
+        addVrfMap();
+        sai_l2mc_group_api->remove_l2mc_group_member = savedRemove;
+
+        EXPECT_TRUE(isEndpointFloodMember());
+        EXPECT_EQ(vlanMapEntry(), l2Map);
+        EXPECT_FALSE(m_vrfMapOrch->isVrfMapExists(m_vrfMapKey));
+        EXPECT_EQ(m_vrfMapOrch->getConsumerBase(APP_VXLAN_VRF_TABLE_NAME)->m_toSync.size(), 1U);
+        ASSERT_TRUE(testing::Mock::VerifyAndClearExpectations(&m_tunnelMock));
+
+        static_cast<Orch *>(m_vrfMapOrch.get())->doTask();
+        EXPECT_FALSE(isEndpointFloodMember());
+        EXPECT_TRUE(m_vrfMapOrch->isVrfMapExists(m_vrfMapKey));
+    }
+
     // If the P2P tunnel to the remote VTEP cannot be created, nothing is
     // recorded for it and the request is retried.
     TEST_F(EvpnRemoteVniTest, DipTunnelFailureIsRetried)
