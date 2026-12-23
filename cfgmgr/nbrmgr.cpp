@@ -51,7 +51,8 @@ NbrMgr::NbrMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, con
         m_stateLagTable(stateDb, STATE_LAG_TABLE_NAME),
         m_stateVlanTable(stateDb, STATE_VLAN_TABLE_NAME),
         m_stateIntfTable(stateDb, STATE_INTERFACE_TABLE_NAME),
-        m_stateNeighRestoreTable(stateDb, STATE_NEIGH_RESTORE_TABLE_NAME)
+        m_stateNeighRestoreTable(stateDb, STATE_NEIGH_RESTORE_TABLE_NAME),
+        m_cfgNeighTable(cfgDb, CFG_NEIGH_TABLE_NAME)
 {
     int err = 0;
 
@@ -81,6 +82,9 @@ NbrMgr::NbrMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, con
             failedNeighConsumerStateTable, this, APP_NEIGH_FAILED_TABLE_NAME);
         Orch::addExecutor(failedNeighConsumer);
     }
+
+    /* Static neighbors must be known before pending resolve requests are replayed */
+    loadStaticNeighbors();
 
     /* Reconcile any pending entries in NEIGH_RESOLVE_TABLE from before restart */
     reconcileNeighResolveTable(appDb);
@@ -124,6 +128,49 @@ bool NbrMgr::isNeighRestoreDone()
         return true;
     }
     return false;
+}
+
+static string staticNeighborKey(const string &alias, const IpAddress &ip)
+{
+    return alias + config_db_key_delimiter + ip.to_string();
+}
+
+/*
+ * A CONFIG_DB NEIGH entry with a MAC is installed as NUD_PERMANENT. A resolve
+ * request (NUD_DELAY with NTF_USE) clears NUD_PERMANENT in the kernel and the
+ * entry ends up FAILED, so a static neighbor must never be resolved.
+ */
+void NbrMgr::loadStaticNeighbors()
+{
+    vector<string> keys;
+    m_cfgNeighTable.getKeys(keys);
+
+    for (const auto &key : keys)
+    {
+        vector<string> parsedKeys = tokenize(key, config_db_key_delimiter);
+        string mac;
+        if (parsedKeys.size() != 2 || !m_cfgNeighTable.hget(key, "neigh", mac))
+        {
+            continue;
+        }
+
+        try
+        {
+            if (MacAddress(mac))
+            {
+                m_staticNeighbors.insert(staticNeighborKey(parsedKeys[0], IpAddress(parsedKeys[1])));
+            }
+        }
+        catch (const std::invalid_argument &)
+        {
+            /* doSetNeighTask() reports the invalid entry */
+        }
+    }
+}
+
+bool NbrMgr::isStaticNeighbor(const string &alias, const IpAddress &ip) const
+{
+    return m_staticNeighbors.find(staticNeighborKey(alias, ip)) != m_staticNeighbors.end();
 }
 
 bool NbrMgr::setNeighbor(const string& alias, const IpAddress& ip, const MacAddress& mac)
@@ -403,6 +450,12 @@ void NbrMgr::reconcileNeighResolveTable(DBConnector *appDb)
             IpAddress ip(parsedKeys[1]);
             string alias(parsedKeys[0]);
 
+            if (isStaticNeighbor(alias, ip))
+            {
+                SWSS_LOG_INFO("Not resolving static neighbor '%s' during reconciliation", key.c_str());
+                continue;
+            }
+
             if (!setNeighbor(alias, ip, mac))
             {
                 SWSS_LOG_WARN("Neigh entry resolve failed for '%s' during reconciliation", key.c_str());
@@ -441,6 +494,13 @@ void NbrMgr::doResolveNeighTask(Consumer &consumer)
         MacAddress                mac;
         IpAddress                 ip(keys[1]);
         string                    alias(keys[0]);
+
+        if (isStaticNeighbor(alias, ip))
+        {
+            SWSS_LOG_INFO("Not resolving static neighbor '%s'", kfvKey(t).c_str());
+            it = consumer.m_toSync.erase(it);
+            continue;
+        }
 
         if (!setNeighbor(alias, ip, mac))
         {
@@ -506,6 +566,15 @@ void NbrMgr::doSetNeighTask(Consumer &consumer)
         {
             it = consumer.m_toSync.erase(it);
             continue;
+        }
+
+        if (op == SET_COMMAND && mac)
+        {
+            m_staticNeighbors.insert(staticNeighborKey(alias, ip));
+        }
+        else
+        {
+            m_staticNeighbors.erase(staticNeighborKey(alias, ip));
         }
 
         if (op == SET_COMMAND)
