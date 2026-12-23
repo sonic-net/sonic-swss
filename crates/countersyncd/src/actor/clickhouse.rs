@@ -33,9 +33,13 @@ mod native;
 mod samples;
 
 use crate::message::saistats::SAIStatsBatchMessage;
+use bytes::Bytes;
 use catalog::Catalog;
 use clap::builder::NonEmptyStringValueParser;
-use reqwest::{header::CONTENT_ENCODING, Certificate, Client, StatusCode, Url};
+use reqwest::{
+    header::{CONTENT_ENCODING, CONTENT_LENGTH},
+    Body, Certificate, Client, StatusCode, Url,
+};
 use std::{
     collections::hash_map::RandomState,
     error::Error,
@@ -56,6 +60,7 @@ use tokio::{
 };
 
 const MIB: u64 = 1024 * 1024;
+const BODY_PART: usize = 64 * 1024;
 /// The IPFIX actor limits each of these batches to about 8192 counters.
 const QUEUED_BATCHES: usize = 64;
 /// Threads that encode, and threads that encrypt and send.
@@ -290,12 +295,18 @@ impl Endpoint {
 
     /// Send Native blocks as Zstd frames. Success means that all of them are committed.
     async fn insert(&self, url: &Url, body: Vec<u8>) -> Result<(), InsertError> {
+        // The client copies what it gets at once, and keeps a body that is not a stream until
+        // the reply. Parts save both.
+        let (size, body) = (body.len(), Bytes::from(body));
+        let part = move |start| io::Result::Ok(body.slice(start..size.min(start + BODY_PART)));
+        let parts = tokio_stream::iter((0..size).step_by(BODY_PART).map(part));
         let response = self
             .client
             .post(url.clone())
             .basic_auth(&self.user, self.password.as_ref())
             .header(CONTENT_ENCODING, "zstd")
-            .body(body)
+            .header(CONTENT_LENGTH, size)
+            .body(Body::wrap_stream(parts))
             .send()
             .await?;
         let status = response.status();

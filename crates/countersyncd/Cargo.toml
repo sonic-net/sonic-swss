@@ -14,7 +14,7 @@ edition.workspace = true
 default = ["local-storage"]
 benchmark = []
 # ClickHouse export (--enable-clickhouse). TLS uses the platform's OpenSSL.
-clickhouse = ["clap/env", "reqwest/native-tls", "dep:zstd"]
+clickhouse = ["clap/env", "reqwest/native-tls", "reqwest/stream", "dep:bytes", "dep:tokio-stream", "dep:zstd"]
 local-storage = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:serde_json"]
 
 [dependencies]
@@ -70,6 +70,8 @@ prost-types = "0.13"
 reqwest = { version = "0.12", default-features = false, features = ["json"] }
 reqwest-middleware = "0.3"
 reqwest-tracing = { version = "0.5", features = ["opentelemetry_0_25"] }
+bytes = { version = "1", optional = true }
+tokio-stream = { version = "0.1", optional = true }
 zstd = { version = "0.13", default-features = false, optional = true }
 
 # SONiC specific dependencies
