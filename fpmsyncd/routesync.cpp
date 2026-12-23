@@ -2704,7 +2704,8 @@ void RouteSync::onMsg(int nlmsg_type, struct nl_object *obj)
         if (nlmsg_type == RTM_DELLINK && m_macsync && rtnl_link_get_family(link) != AF_BRIDGE &&
             type && strcmp(type, "vxlan") == 0 && rtnl_link_get_name(link))
         {
-            m_macsync->onVxlanLinkDel(rtnl_link_get_name(link));
+            m_macsync->onVxlanLinkDel(rtnl_link_get_name(link),
+                                      static_cast<unsigned int>(rtnl_link_get_ifindex(link)));
         }
         return;
     }
