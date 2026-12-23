@@ -1083,6 +1083,42 @@ namespace flexcounter_test
         ASSERT_TRUE(ts.empty());
     }
 
+    // FlexCounterOrch applies CONFIG_DB FLEX_COUNTER_TABLE settings to a flex counter
+    // group directly. Adding a counter to that group later must not overwrite them.
+    TEST_P(FlexCounterTest, AddingFlexCounterStatKeepsConfiguredGroupSettings)
+    {
+        FlexCounterStatManager debugCounterManager(DEBUG_COUNTER_FLEX_COUNTER_GROUP, StatsMode::READ, 1000, true);
+
+        Table flexCounterCfg = Table(m_config_db.get(), CFG_FLEX_COUNTER_TABLE_NAME);
+        flexCounterCfg.set("DEBUG_COUNTER", {
+                               {POLL_INTERVAL_FIELD, "10000"},
+                               {FLEX_COUNTER_STATUS_FIELD, "disable"}
+                           });
+
+        auto flexCounterOrch = gDirectory.get<FlexCounterOrch*>();
+        flexCounterOrch->addExistingData(&flexCounterCfg);
+        static_cast<Orch *>(flexCounterOrch)->doTask();
+
+        if (m_start_type == StartType::Warm)
+        {
+            // Expire timer
+            flexCounterOrch->doTask(*flexCounterOrch->m_delayTimer);
+            static_cast<Orch *>(flexCounterOrch)->doTask();
+        }
+
+        const std::vector<FieldValueTuple> configuredGroup({
+                                                               {POLL_INTERVAL_FIELD, "10000"},
+                                                               {STATS_MODE_FIELD, STATS_MODE_READ},
+                                                               {FLEX_COUNTER_STATUS_FIELD, "disable"}
+                                                           });
+        ASSERT_TRUE(checkFlexCounterGroup(DEBUG_COUNTER_FLEX_COUNTER_GROUP, configuredGroup));
+
+        debugCounterManager.addFlexCounterStat(gSwitchId, CounterType::SWITCH_DEBUG, "SAI_SWITCH_STAT_IN_DROP_REASON_RANGE_BASE");
+
+        ASSERT_TRUE(checkFlexCounter(DEBUG_COUNTER_FLEX_COUNTER_GROUP, gSwitchId, SWITCH_DEBUG_COUNTER_ID_LIST));
+        ASSERT_TRUE(checkFlexCounterGroup(DEBUG_COUNTER_FLEX_COUNTER_GROUP, configuredGroup));
+    }
+
     INSTANTIATE_TEST_CASE_P(
         FlexCounterTests,
         FlexCounterTest,
