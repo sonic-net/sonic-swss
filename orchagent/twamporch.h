@@ -89,6 +89,7 @@ private:
     SwitchOrch *m_switchOrch;
     PortsOrch  *m_portsOrch;
     VRFOrch    *m_vrfOrch;
+    std::unique_ptr<swss::DBConnector> m_notificationsDb;
     NotificationConsumer* m_twampNotificationConsumer;
     bool register_event_notif;
 

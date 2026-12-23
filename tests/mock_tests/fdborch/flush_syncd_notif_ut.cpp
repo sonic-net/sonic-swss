@@ -1,3 +1,5 @@
+#include <dirent.h>
+
 #include "json.h"
 #include "../ut_helper.h"
 #include "../mock_orchagent_main.h"
@@ -179,6 +181,58 @@ namespace fdb_syncd_flush_test
             ut_helper::uninitSaiApi();
         }
     };
+
+    static int countOpenFds()
+    {
+        std::unique_ptr<DIR, int (*)(DIR *)> directory(
+            opendir("/proc/self/fd"), closedir);
+        if (!directory)
+        {
+            return -1;
+        }
+        int count = 0;
+        while (readdir(directory.get()) != nullptr)
+        {
+            ++count;
+        }
+        return count;
+    }
+
+    TEST_F(FdbOrchTest, DestructorReleasesAppTableFileDescriptors)
+    {
+        vector<table_name_with_pri_t> tables = {
+            { APP_FDB_TABLE_NAME, FdbOrch::fdborch_pri },
+            { APP_VXLAN_FDB_TABLE_NAME, FdbOrch::fdborch_pri },
+            { APP_MCLAG_FDB_TABLE_NAME, FdbOrch::fdborch_pri }
+        };
+        TableConnector stateFdb(m_state_db.get(), STATE_FDB_TABLE_NAME);
+        TableConnector stateMclagFdb(m_state_db.get(), STATE_MCLAG_REMOTE_FDB_TABLE_NAME);
+        const int before = countOpenFds();
+        ASSERT_GE(before, 0);
+
+        for (int iteration = 0; iteration < 5; ++iteration)
+        {
+            FdbOrch orch(m_app_db.get(), tables, stateFdb, stateMclagFdb,
+                         m_portsOrch.get(), m_config_db.get());
+            orch.detachObservers();
+        }
+
+        EXPECT_EQ(countOpenFds(), before);
+    }
+
+    TEST_F(FdbOrchTest, BfdDestructorReleasesNotificationDatabase)
+    {
+        TableConnector stateBfd(m_state_db.get(), STATE_BFD_SESSION_TABLE_NAME);
+        const int before = countOpenFds();
+        ASSERT_GE(before, 0);
+
+        for (int iteration = 0; iteration < 5; ++iteration)
+        {
+            BfdOrch orch(m_app_db.get(), APP_BFD_SESSION_TABLE_NAME, stateBfd);
+        }
+
+        EXPECT_EQ(countOpenFds(), before);
+    }
 
     /* Helper Methods */
     void setUpVlan(PortsOrch* m_portsOrch){

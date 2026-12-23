@@ -69,7 +69,7 @@ FdbOrch::FdbOrch(DBConnector* applDbConnector, vector<table_name_with_pri_t> app
 {
     for(auto it: appFdbTables)
     {
-        m_appTables.push_back(new Table(applDbConnector, it.first));
+        m_appTables.push_back(std::make_unique<Table>(applDbConnector, it.first));
     }
 
     m_portsOrch->attach(this);

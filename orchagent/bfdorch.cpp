@@ -63,8 +63,8 @@ BfdOrch::BfdOrch(DBConnector *db, string tableName, TableConnector stateDbBfdSes
 {
     SWSS_LOG_ENTER();
 
-    DBConnector *notificationsDb = new DBConnector("ASIC_DB", 0);
-    m_bfdStateNotificationConsumer = new swss::NotificationConsumer(notificationsDb, "NOTIFICATIONS");
+    m_notificationsDb = std::make_unique<DBConnector>("ASIC_DB", 0);
+    m_bfdStateNotificationConsumer = new swss::NotificationConsumer(m_notificationsDb.get(), "NOTIFICATIONS");
     m_bfdStateNotificationConsumer->setOpAllowList({"bfd_session_state_change"});
     m_bfdStateNotificationConsumer->setStatsLabel("BfdOrch:bfd_session_state_change");
     if (gNotifConsumerStatsOrch)
