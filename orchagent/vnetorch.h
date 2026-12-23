@@ -359,6 +359,8 @@ const request_description_t custom_bfd_request_description = {
                 { "multiplier",         REQ_T_UINT },
                 { "multihop",           REQ_T_BOOL },
                 { "state",              REQ_T_STRING },
+                { "flap_count",         REQ_T_STRING },
+                { "last_flap_time",     REQ_T_STRING },
             },
             { }
 };
