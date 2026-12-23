@@ -915,7 +915,7 @@ PortsOrch::PortsOrch(DBConnector *db, DBConnector *stateDb, vector<table_name_wi
 
     setFlexCounterGroupParameter(QUEUE_STAT_COUNTER_FLEX_COUNTER_GROUP,
                                  QUEUE_RATE_FLEX_COUNTER_POLLING_INTERVAL_MS,
-                                 STATS_MODE_READ_AND_CLEAR,
+                                 STATS_MODE_READ,
                                  QUEUE_PLUGIN_FIELD,
                                  queueRateSha);
 
