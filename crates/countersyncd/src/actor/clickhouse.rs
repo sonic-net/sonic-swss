@@ -127,14 +127,6 @@ pub struct ClickHouseArgs {
     )]
     source: String,
 
-    /// CPUs of the threads that encode and send, such as 0,1,2,3. Any CPU by default
-    ///
-    /// If the CPUs of a switch do not share one L3 cache, use those of one cache here and
-    /// run the rest of the daemon on another. Threads that move between caches cause
-    /// traffic that can use up the memory bandwidth.
-    #[arg(long = "clickhouse-cpus", value_delimiter = ',')]
-    cpus: Vec<usize>,
-
     /// Counter values per INSERT, in bytes before encoding
     #[arg(
         long = "clickhouse-batch-bytes",
@@ -331,31 +323,13 @@ impl Endpoint {
 
 /// Starts the threads that encode and send. These do not hold up receiving and decoding
 /// on the other threads, and exist until the process ends.
-fn start_workers(cpus: &[usize]) -> Result<Handle, String> {
-    // SAFETY: all zero bits are an empty set.
-    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-    for &cpu in cpus {
-        if cpu >= libc::CPU_SETSIZE as usize {
-            return Err(format!("ClickHouse cpus: {cpu} is not a CPU"));
-        }
-        // SAFETY: the set has this many bits.
-        unsafe { libc::CPU_SET(cpu, &mut set) };
-    }
-    let mut builder = Builder::new_multi_thread();
-    builder
+fn start_workers() -> io::Result<Handle> {
+    let runtime = Builder::new_multi_thread()
         .thread_name("ch-worker")
         .worker_threads(THREADS)
         .max_blocking_threads(THREADS)
-        .enable_all();
-    if !cpus.is_empty() {
-        builder.on_thread_start(move || {
-            // SAFETY: the pointer and the size describe `set`. PID 0 is this thread.
-            if unsafe { libc::sched_setaffinity(0, std::mem::size_of_val(&set), &set) } != 0 {
-                log::error!("ClickHouse cpus: {}", io::Error::last_os_error());
-            }
-        });
-    }
-    let runtime = builder.build().map_err(|e| e.to_string())?;
+        .enable_all()
+        .build()?;
     let handle = runtime.handle().clone();
     std::mem::forget(runtime);
     Ok(handle)
@@ -410,7 +384,7 @@ impl ClickHouseActor {
     pub fn new(mut config: ClickHouseArgs) -> Result<(Self, Sender<SAIStatsBatchMessage>), String> {
         config.in_flight = config.in_flight.min(4096 * MIB / config.batch_bytes);
         let endpoint = Endpoint::new(&config)?;
-        let workers = start_workers(&config.cpus)?;
+        let workers = start_workers().map_err(|e| e.to_string())?;
         let run = read(Path::new("/proc/sys/kernel/random/uuid"))?;
         Ok(Self::with_endpoint(config, workers, endpoint, run.trim()))
     }
@@ -947,15 +921,9 @@ mod tests {
         assert!(config.enable_clickhouse);
         assert_eq!(config.source, host_name());
         assert_eq!((config.batch_bytes, config.zstd_level), (32 * MIB, -14));
-        let config = parse(&[
-            "--clickhouse-cpus",
-            "0,1,8",
-            "--clickhouse-zstd-level",
-            "-5",
-        ]);
-        let config = config.unwrap();
+        let config = parse(&["--clickhouse-zstd-level", "-5"]).unwrap();
         assert!(!config.enable_clickhouse);
-        assert_eq!((config.cpus, config.zstd_level), (vec![0, 1, 8], -5));
+        assert_eq!(config.zstd_level, -5);
     }
 
     #[tokio::test]
