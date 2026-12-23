@@ -70,7 +70,7 @@ struct PfcWdTimerRange
 class PfcWdBaseOrch: public Orch
 {
 public:
-    PfcWdBaseOrch(DBConnector *db, vector<string> &tableNames);
+    PfcWdBaseOrch(DBConnector *db, vector<string> &tableNames, bool globalMode = false);
     virtual ~PfcWdBaseOrch(void);
 
     virtual void doTask(Consumer& consumer);
@@ -181,7 +181,7 @@ protected:
     // ========================================================================
 
     // Get lossless TCs for a port based on PFC mask
-    bool getLosslessTcsForPort(const Port& port, set<uint8_t>& losslessTc);
+    bool getLosslessTcsForPort(const Port& port, set<uint8_t>& losslessTc, bool logEmpty = true);
 
     // Report PFC storm event
     void report_pfc_storm(sai_object_id_t queueId, sai_object_id_t portId,
@@ -191,6 +191,9 @@ protected:
     // Report PFC storm restored event
     void report_pfc_restored(sai_object_id_t queueId, sai_object_id_t portId,
                             uint8_t queueIndex, const string& portAlias);
+
+    // Update current state for both normal and interrupted recoveries.
+    void recordStormEnd(const string& portAlias, uint8_t queueIndex, sai_object_id_t queueId, bool interrupted);
 
     // Mark the queue's open storm interrupted: handling ended without a restore.
     void interruptStorm(const string& portAlias, uint8_t queueIndex);
@@ -210,6 +213,8 @@ protected:
         return counterIdSet;
     }
 
+    bool m_globalMode;
+    string m_previousRecoveryMechanism;
     string m_platform = "";
     shared_ptr<FlexCounterTaggedCachedManager<sai_object_type_t>> m_pfcwdFlexCounterManager;
 
@@ -219,7 +224,6 @@ private:
 
     // PFC_WD_STATE / PFC_WD_STORM_HISTORY writers; none of them throw.
     void recordStormDetected(const string& portAlias, uint8_t queueIndex);
-    void recordStormRestored(const string& portAlias, uint8_t queueIndex, sai_object_id_t queueId);
     void clearStormLog(const string& portAlias);
     // Cold start: mark open storms interrupted and reset PFC_WD_STATE.
     void closeStormsOnColdStart();

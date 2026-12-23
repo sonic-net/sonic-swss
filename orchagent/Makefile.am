@@ -96,6 +96,7 @@ orchagent_SOURCES = \
             pfcwdorch.cpp \
             pfcwdsworch.cpp \
             pfcwdhworch.cpp \
+            pfcwdglobalorch.cpp \
             pfcactionhandler.cpp \
             crmorch.cpp \
             request_parser.cpp \

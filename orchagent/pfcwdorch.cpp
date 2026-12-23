@@ -51,8 +51,9 @@ void PfcWdBaseOrch::clearPreviousRunState()
     }
 }
 
-PfcWdBaseOrch::PfcWdBaseOrch(DBConnector *db, vector<string> &tableNames):
+PfcWdBaseOrch::PfcWdBaseOrch(DBConnector *db, vector<string> &tableNames, bool globalMode):
     Orch(db, tableNames),
+    m_globalMode(globalMode),
     m_countersDb(new DBConnector("COUNTERS_DB", 0, false, "", true)),
     m_countersTable(new Table(m_countersDb.get(), COUNTERS_TABLE)),
     m_stateDb(new DBConnector("STATE_DB", 0, false, "", true)),
@@ -66,6 +67,11 @@ PfcWdBaseOrch::PfcWdBaseOrch(DBConnector *db, vector<string> &tableNames):
     // STATE_DB outlives orchagent, so the entry may still hold what the
     // previous run wrote, such as HARDWARE after a restart into software mode.
     // The derived constructor writes this run's recovery mechanism.
+    // GLOBAL recovery needs the previous mode to distinguish an upgrade from a restart.
+    if (m_globalMode)
+    {
+        m_stateTable->hget(PFC_WD_STATE_KEY, PFC_WD_RECOVERY_MECHANISM, m_previousRecoveryMechanism);
+    }
     m_stateTable->del(PFC_WD_STATE_KEY);
 
     clearPreviousRunState();
@@ -123,7 +129,7 @@ task_process_status PfcWdBaseOrch::handleStartWdOnPortFailure(const Port& port)
     return task_process_status::task_need_retry;
 }
 
-bool PfcWdBaseOrch::getLosslessTcsForPort(const Port& port, set<uint8_t>& losslessTc)
+bool PfcWdBaseOrch::getLosslessTcsForPort(const Port& port, set<uint8_t>& losslessTc, bool logEmpty)
 {
     SWSS_LOG_ENTER();
 
@@ -147,7 +153,10 @@ bool PfcWdBaseOrch::getLosslessTcsForPort(const Port& port, set<uint8_t>& lossle
 
     if (losslessTc.empty())
     {
-        SWSS_LOG_NOTICE("No lossless TC found on port %s", port.m_alias.c_str());
+        if (logEmpty)
+        {
+            SWSS_LOG_NOTICE("No lossless TC found on port %s", port.m_alias.c_str());
+        }
         return false;
     }
 
@@ -206,7 +215,11 @@ void PfcWdBaseOrch::doTask(Consumer& consumer)
                     break;
                 case task_process_status::task_need_retry:
                     SWSS_LOG_INFO("Failed to process PFC watchdog %s task, retry it", op.c_str());
-                    ++it;
+                    // Only GLOBAL mode defers a newer SET behind a pending DEL.
+                    if (m_globalMode && op == DEL_COMMAND)
+                        it = consumer.m_toSync.upper_bound(key);
+                    else
+                        ++it;
                     break;
                 case task_process_status::task_invalid_entry:
                     SWSS_LOG_ERROR("Failed to process PFC watchdog %s task, invalid entry", op.c_str());
@@ -493,7 +506,7 @@ void PfcWdBaseOrch::report_pfc_restored(sai_object_id_t queueId, sai_object_id_t
         queueId,
         portId);
 
-    recordStormRestored(portAlias, queueIndex, queueId);
+    recordStormEnd(portAlias, queueIndex, queueId, false);
 }
 
 // A malformed value reads as zero instead of throwing out of the watchdog
@@ -819,8 +832,8 @@ void PfcWdBaseOrch::recordStormDetected(const string& portAlias, uint8_t queueIn
     }
 }
 
-void PfcWdBaseOrch::recordStormRestored(const string& portAlias, uint8_t queueIndex,
-                                        sai_object_id_t queueId)
+void PfcWdBaseOrch::recordStormEnd(const string& portAlias, uint8_t queueIndex,
+                                  sai_object_id_t queueId, bool interrupted)
 {
     SWSS_LOG_ENTER();
 
@@ -844,16 +857,23 @@ void PfcWdBaseOrch::recordStormRestored(const string& portAlias, uint8_t queueIn
             uint64_t detectUs = 0;
             const string durationMs = to_string((parseDecimal(detected, detectUs) && nowUs >= detectUs)
                                                 ? (nowUs - detectUs) / 1000 : 0);
-            const auto stats = getQueueStats(m_countersTable, sai_serialize_object_id(queueId));
+            if (interrupted)
+            {
+                m_stormHistoryTable->hset(key, stormField(n, PFC_WD_STORM_HISTORY_INTERRUPTED), now);
+            }
+            else
+            {
+                const auto stats = getQueueStats(m_countersTable, sai_serialize_object_id(queueId));
 
-            m_stormHistoryTable->set(key, {
-                {stormField(n, PFC_WD_STORM_HISTORY_RESTORED), now},
-                {stormField(n, PFC_WD_STORM_HISTORY_DURATION_MS), durationMs},
-                {stormField(n, PFC_WD_STORM_HISTORY_TX_PACKETS), to_string(stats.txPktLast)},
-                {stormField(n, PFC_WD_STORM_HISTORY_TX_DROPPED), to_string(stats.txDropPktLast)},
-                {stormField(n, PFC_WD_STORM_HISTORY_RX_PACKETS), to_string(stats.rxPktLast)},
-                {stormField(n, PFC_WD_STORM_HISTORY_RX_DROPPED), to_string(stats.rxDropPktLast)},
-            });
+                m_stormHistoryTable->set(key, {
+                    {stormField(n, PFC_WD_STORM_HISTORY_RESTORED), now},
+                    {stormField(n, PFC_WD_STORM_HISTORY_DURATION_MS), durationMs},
+                    {stormField(n, PFC_WD_STORM_HISTORY_TX_PACKETS), to_string(stats.txPktLast)},
+                    {stormField(n, PFC_WD_STORM_HISTORY_TX_DROPPED), to_string(stats.txDropPktLast)},
+                    {stormField(n, PFC_WD_STORM_HISTORY_RX_PACKETS), to_string(stats.rxPktLast)},
+                    {stormField(n, PFC_WD_STORM_HISTORY_RX_DROPPED), to_string(stats.rxDropPktLast)},
+                });
+            }
             state.emplace_back(PFC_WD_QUEUE_STATE_STORM_DURATION_MS, durationMs);
         }
 

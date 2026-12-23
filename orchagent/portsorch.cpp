@@ -1421,6 +1421,7 @@ bool PortsOrch::addPortBulk(const std::vector<PortConfig> &portList, std::vector
                 attr.id = SAI_PORT_ATTR_PRIORITY_FLOW_CONTROL_RX;
                 attr.value.u8 = static_cast<uint8_t>(0xff);
                 attrList.push_back(attr);
+                p.m_pfc_rx_mask = attr.value.u8;
             }
 
             p.m_pfc_asym = cit.pfc_asym.value;
@@ -2574,10 +2575,18 @@ bool PortsOrch::setPortPfc(sai_object_id_t portId, uint8_t pfc_bitmask)
         }
     }
 
-    if (p.m_pfc_bitmask != pfc_bitmask)
+    const auto oldRx = p.m_pfc_rx_mask;
+    // In separate mode this SET only changes TX.
+    if (pfcRxChanges.hasSubscribers() && status == SAI_STATUS_SUCCESS &&
+        attr.id == SAI_PORT_ATTR_PRIORITY_FLOW_CONTROL)
+    {
+        p.m_pfc_rx_mask = pfc_bitmask;
+    }
+    if (p.m_pfc_bitmask != pfc_bitmask || oldRx != p.m_pfc_rx_mask)
     {
         p.m_pfc_bitmask = pfc_bitmask;
         m_portList[p.m_alias] = p;
+        pfcRxChanges.publish(portId, oldRx, p.m_pfc_rx_mask);
     }
 
     return true;
@@ -2672,6 +2681,18 @@ bool PortsOrch::setPortPfcAsym(Port &port, sai_port_priority_flow_control_mode_t
                 return parseHandleSaiStatusFailure(handle_status);
             }
         }
+        else if (pfcRxChanges.hasSubscribers())
+        {
+            const auto oldRx = port.m_pfc_rx_mask;
+            port.m_pfc_rx_mask = attr.value.u8;
+            m_portList[port.m_alias] = port;
+            pfcRxChanges.publish(port.m_port_id, oldRx, port.m_pfc_rx_mask);
+        }
+    }
+    else if (pfcRxChanges.hasSubscribers())
+    {
+        // The caller stores its copy of the port after this function returns.
+        port.m_pfc_rx_mask = m_portList.at(port.m_alias).m_pfc_rx_mask;
     }
 
     SWSS_LOG_INFO("Set asymmetric PFC %d to port id 0x%" PRIx64, pfc_asym, port.m_port_id);

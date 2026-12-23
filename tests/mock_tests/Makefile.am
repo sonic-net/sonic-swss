@@ -96,6 +96,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 srv6orch_ut.cpp \
                 flexcounter_ut.cpp \
                 pfcwdhw_counters_ut.cpp \
+                pfcwdstartup_ut.cpp \
                 pfcwd_counters_ut.cpp \
                 pfcwd_history_ut.cpp \
                 portphyattr_ut.cpp \
@@ -176,6 +177,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 $(top_srcdir)/orchagent/pfcwdorch.cpp \
                 $(top_srcdir)/orchagent/pfcwdsworch.cpp \
                 $(top_srcdir)/orchagent/pfcwdhworch.cpp \
+                $(top_srcdir)/orchagent/pfcwdglobalorch.cpp \
                 $(top_srcdir)/orchagent/pfcactionhandler.cpp \
                 $(top_srcdir)/orchagent/policerorch.cpp \
                 $(top_srcdir)/orchagent/crmorch.cpp \
