@@ -13,7 +13,7 @@ use tokio::{spawn, sync::mpsc::channel};
 
 // Internal actor implementations
 #[cfg(feature = "clickhouse")]
-use crate::actor::clickhouse::ClickHouseActor;
+use crate::actor::clickhouse::{ClickHouseActor, ClickHouseArgs};
 #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
 use crate::actor::local_storage::{LocalStorage, LocalStorageArgs};
 use crate::actor::{
@@ -245,11 +245,6 @@ fn clamp_batch_capacity(option: &str, capacity: usize) -> usize {
     command(after_help = "Local storage is not available in this build: it needs a 64-bit target and the local-storage feature.")
 )]
 struct Args {
-    /// Export counters to ClickHouse, configured by this YAML file
-    #[cfg(feature = "clickhouse")]
-    #[arg(long)]
-    clickhouse_config: Option<std::path::PathBuf>,
-
     #[cfg(feature = "benchmark")]
     #[command(flatten)]
     benchmark: actor::benchmark::BenchmarkArgs,
@@ -389,6 +384,10 @@ struct Args {
     #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
     #[command(flatten)]
     local_storage: LocalStorageArgs,
+
+    #[cfg(feature = "clickhouse")]
+    #[command(flatten)]
+    clickhouse: ClickHouseArgs,
 }
 
 impl Args {
@@ -606,13 +605,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     #[cfg(not(all(feature = "local-storage", target_pointer_width = "64")))]
     let drain_on_signal = false;
     #[cfg(feature = "clickhouse")]
-    let mut clickhouse_handle = match &args.clickhouse_config {
-        Some(path) => {
-            let (mut actor, sender) = ClickHouseActor::new(path)?;
-            ipfix.add_recipient(sender);
-            Some(spawn(async move { actor.run().await }))
-        }
-        None => None,
+    let mut clickhouse_handle = if args.clickhouse.enable_clickhouse {
+        let (mut actor, sender) = ClickHouseActor::new(args.clickhouse)?;
+        ipfix.add_recipient(sender);
+        Some(spawn(async move { actor.run().await }))
+    } else {
+        None
     };
     #[cfg(feature = "clickhouse")]
     let drain_on_signal = drain_on_signal || clickhouse_handle.is_some();
@@ -811,6 +809,8 @@ mod tests {
         assert!(!args.enable_otel);
         #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]
         assert!(!args.local_storage.enable_local_storage);
+        #[cfg(feature = "clickhouse")]
+        assert!(!args.clickhouse.enable_clickhouse);
     }
 
     #[cfg(all(feature = "local-storage", target_pointer_width = "64"))]

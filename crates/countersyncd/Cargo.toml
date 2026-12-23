@@ -13,8 +13,8 @@ edition.workspace = true
 # enable it yet: the shared sonic-rust-deps module has no Arrow crates.
 default = ["local-storage"]
 benchmark = []
-# ClickHouse export (--clickhouse-config). TLS uses the platform's OpenSSL.
-clickhouse = ["reqwest/native-tls", "dep:zstd"]
+# ClickHouse export (--enable-clickhouse). TLS uses the platform's OpenSSL.
+clickhouse = ["clap/env", "reqwest/native-tls", "dep:zstd"]
 local-storage = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:serde_json"]
 
 [dependencies]

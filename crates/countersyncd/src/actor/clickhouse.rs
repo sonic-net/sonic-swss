@@ -1,14 +1,13 @@
-//! Streams decoded SAI counters to ClickHouse, configured by `--clickhouse-config`:
+//! Streams decoded SAI counters to ClickHouse:
 //!
-//! ```yaml
-//! endpoint: https://clickhouse.example:8443
-//! user: countersyncd
-//! password_file: /etc/sonic/clickhouse.password
-//! database: hft
-//! table: samples
-//! layout_table: layouts
-//! source: switch-1
+//! ```sh
+//! countersyncd --enable-clickhouse --clickhouse-endpoint https://clickhouse.example:8443 \
+//!     --clickhouse-user countersyncd --clickhouse-password secret
 //! ```
+//!
+//! `--help` describes the other options. The process list shows a password that is given as an
+//! option to every user of the switch. The environment variable `CLICKHOUSE_PASSWORD` avoids
+//! that. The tables have these names by default:
 //!
 //! ```sql
 //! CREATE TABLE hft.layouts (
@@ -35,8 +34,8 @@ mod samples;
 
 use crate::message::saistats::SAIStatsBatchMessage;
 use catalog::Catalog;
+use clap::builder::NonEmptyStringValueParser;
 use reqwest::{header::CONTENT_ENCODING, Certificate, Client, StatusCode, Url};
-use serde::Deserialize;
 use std::{
     collections::hash_map::RandomState,
     error::Error,
@@ -65,124 +64,149 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
 
-/// What to do when the server cannot be reached or is overloaded.
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
 enum TransportErrorPolicy {
-    #[default]
+    /// End the daemon
     Stop,
+    /// Drop counters and connect again, after a delay that grows with each attempt
     DropAndReconnect,
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Config {
-    /// HTTPS URL without credentials or parameters.
-    endpoint: String,
-    /// Connect to this address instead of resolving the host name of `endpoint`.
+/// Command-line options of the ClickHouse sink.
+#[derive(clap::Args)]
+pub struct ClickHouseArgs {
+    /// Export counters to ClickHouse
+    #[arg(long, default_value = "false", requires = "endpoint")]
+    pub enable_clickhouse: bool,
+
+    /// HTTPS URL of ClickHouse, without credentials or parameters
+    #[arg(long = "clickhouse-endpoint", value_name = "URL")]
+    endpoint: Option<String>,
+
+    /// Connect to this address instead of resolving the host name of the endpoint
+    #[arg(long = "clickhouse-connect-addr", value_name = "IP:PORT")]
     connect_addr: Option<SocketAddr>,
-    /// Trusted in addition to the system's certificates.
+
+    /// PEM file with a CA certificate to trust in addition to those of the system
+    #[arg(long = "clickhouse-ca-file")]
     ca_file: Option<PathBuf>,
+
+    /// ClickHouse user
+    #[arg(
+        long = "clickhouse-user",
+        default_value = "default",
+        value_parser = NonEmptyStringValueParser::new()
+    )]
     user: String,
-    password_file: PathBuf,
+
+    /// Password of the user. The process list shows it, unless it comes from the environment
+    #[arg(
+        long = "clickhouse-password",
+        env = "CLICKHOUSE_PASSWORD",
+        hide_env_values = true
+    )]
+    password: Option<String>,
+
+    /// Database of both tables
+    #[arg(long = "clickhouse-database", default_value = "hft", value_parser = identifier)]
     database: String,
+
+    /// Table of the counter values
+    #[arg(long = "clickhouse-table", default_value = "samples", value_parser = identifier)]
     table: String,
+
+    /// Table of the counter names
+    #[arg(long = "clickhouse-layout-table", default_value = "layouts", value_parser = identifier)]
     layout_table: String,
-    /// Identifies this switch.
+
+    /// Identifies this switch in both tables, by default with its host name
+    #[arg(
+        long = "clickhouse-source",
+        default_value_t = host_name(),
+        value_parser = NonEmptyStringValueParser::new()
+    )]
     source: String,
-    /// CPUs of the threads that encode and send. They run on any CPU by default. If the
-    /// CPUs of a switch do not share one L3 cache, use those of one cache here and run the
-    /// rest of the daemon on another. Threads that move between caches cause traffic that
-    /// can use up the memory bandwidth.
-    #[serde(default)]
+
+    /// CPUs of the threads that encode and send, such as 0,1,2,3. Any CPU by default
+    ///
+    /// If the CPUs of a switch do not share one L3 cache, use those of one cache here and
+    /// run the rest of the daemon on another. Threads that move between caches cause
+    /// traffic that can use up the memory bandwidth.
+    #[arg(long = "clickhouse-cpus", value_delimiter = ',')]
     cpus: Vec<usize>,
-    /// Counter values per INSERT, in bytes before encoding.
-    #[serde(default = "default_batch_bytes")]
+
+    /// Counter values per INSERT, in bytes before encoding
+    #[arg(
+        long = "clickhouse-batch-bytes",
+        default_value_t = 32 * MIB,
+        value_parser = clap::value_parser!(u64).range(MIB..=256 * MIB)
+    )]
     batch_bytes: u64,
-    #[serde(default = "default_flush_ms")]
+
+    /// Longest time in milliseconds to collect counters for an INSERT
+    #[arg(
+        long = "clickhouse-flush-ms",
+        default_value = "100",
+        value_parser = clap::value_parser!(u64).range(1..=5000)
+    )]
     flush_ms: u64,
-    /// Concurrent INSERTs, each on its own connection. A connection sends at most the
-    /// maximum of `net.ipv4.tcp_wmem` per round trip, so a distant server needs more.
-    #[serde(default = "default_in_flight")]
+
+    /// Concurrent INSERTs, each on its own connection
+    ///
+    /// A connection sends at most the maximum of net.ipv4.tcp_wmem per round trip, so a
+    /// distant server needs more.
+    #[arg(
+        long = "clickhouse-in-flight",
+        default_value = "16",
+        value_parser = clap::value_parser!(u64).range(1..=64)
+    )]
     in_flight: u64,
-    #[serde(default = "default_zstd_level")]
+
+    /// Zstd compression level
+    #[arg(
+        long = "clickhouse-zstd-level",
+        default_value = "-14",
+        allow_negative_numbers = true,
+        value_parser = clap::value_parser!(i32).range(-131072..=22)
+    )]
     zstd_level: i32,
-    #[serde(default)]
+
+    /// What to do when the server cannot be reached or is overloaded
+    #[arg(long = "clickhouse-transport-error-policy", default_value = "stop")]
     transport_error_policy: TransportErrorPolicy,
-    #[serde(default = "default_request_timeout_seconds")]
+
+    /// Timeout of an INSERT in seconds
+    #[arg(
+        long = "clickhouse-request-timeout-seconds",
+        default_value = "45",
+        value_parser = clap::value_parser!(u64).range(1..=900)
+    )]
     request_timeout_seconds: u64,
-    #[serde(default = "default_report_seconds")]
+
+    /// Interval in seconds for logging how many counters were stored
+    #[arg(
+        long = "clickhouse-report-seconds",
+        default_value = "60",
+        value_parser = clap::value_parser!(u64).range(1..=3600)
+    )]
     report_seconds: u64,
 }
 
-fn default_batch_bytes() -> u64 {
-    32 * MIB
-}
-fn default_flush_ms() -> u64 {
-    100
-}
-fn default_in_flight() -> u64 {
-    16
-}
-fn default_zstd_level() -> i32 {
-    -14
-}
-fn default_request_timeout_seconds() -> u64 {
-    45
-}
-fn default_report_seconds() -> u64 {
-    60
+fn host_name() -> String {
+    let name = read(Path::new("/proc/sys/kernel/hostname"));
+    name.unwrap_or_default().trim().to_owned()
 }
 
-impl Config {
-    fn load(path: &Path) -> Result<Self, String> {
-        let config: Self =
-            serde_yaml::from_str(&read(path)?).map_err(|e| format!("{}: {e}", path.display()))?;
-        config.validate()?;
-        Ok(config)
+/// The INSERT statements contain these names as they are.
+fn identifier(name: &str) -> Result<String, &'static str> {
+    let is_plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    if name.is_empty()
+        || name.starts_with(|c: char| c.is_ascii_digit())
+        || !name.chars().all(is_plain)
+    {
+        return Err("not a plain identifier");
     }
-
-    fn validate(&self) -> Result<(), String> {
-        for name in [&self.database, &self.table, &self.layout_table] {
-            let plain = |c: char| c.is_ascii_alphanumeric() || c == '_';
-            if name.is_empty()
-                || name.starts_with(|c: char| c.is_ascii_digit())
-                || !name.chars().all(plain)
-            {
-                return Err(format!(
-                    "ClickHouse name {name:?} is not a plain identifier"
-                ));
-            }
-        }
-        if self.source.is_empty() || self.user.is_empty() {
-            return Err("ClickHouse source and user must not be empty".into());
-        }
-        let memory = self.batch_bytes.saturating_mul(self.in_flight);
-        for (name, value, range) in [
-            ("batch_bytes", self.batch_bytes, MIB..=256 * MIB),
-            ("flush_ms", self.flush_ms, 1..=5000),
-            ("in_flight", self.in_flight, 1..=64),
-            ("batch_bytes * in_flight", memory, MIB..=4096 * MIB),
-            (
-                "request_timeout_seconds",
-                self.request_timeout_seconds,
-                1..=900,
-            ),
-            ("report_seconds", self.report_seconds, 1..=3600),
-        ] {
-            if !range.contains(&value) {
-                return Err(format!("ClickHouse {name}={value} is not in {range:?}"));
-            }
-        }
-        let levels = zstd::compression_level_range();
-        if !levels.contains(&self.zstd_level) {
-            return Err(format!(
-                "ClickHouse zstd_level={} is not in {levels:?}",
-                self.zstd_level
-            ));
-        }
-        Ok(())
-    }
+    Ok(name.to_owned())
 }
 
 fn read(path: &Path) -> Result<String, String> {
@@ -213,14 +237,15 @@ impl From<reqwest::Error> for InsertError {
 struct Endpoint {
     client: Client,
     user: String,
-    password: String,
+    password: Option<String>,
     samples: Url,
     layouts: Url,
 }
 
 impl Endpoint {
-    fn new(config: &Config) -> Result<Self, String> {
-        let url = Url::parse(&config.endpoint).map_err(|e| format!("ClickHouse endpoint: {e}"))?;
+    fn new(config: &ClickHouseArgs) -> Result<Self, String> {
+        let url = Url::parse(config.endpoint.as_deref().unwrap_or_default())
+            .map_err(|e| format!("ClickHouse endpoint: {e}"))?;
         let has_extras = !url.username().is_empty()
             || url.password().is_some()
             || url.query().is_some()
@@ -265,7 +290,7 @@ impl Endpoint {
                 .build()
                 .map_err(|e| format!("ClickHouse client: {e}"))?,
             user: config.user.clone(),
-            password: read(&config.password_file)?.trim_end().to_owned(),
+            password: config.password.clone(),
         })
     }
 
@@ -274,7 +299,7 @@ impl Endpoint {
         let response = self
             .client
             .post(url.clone())
-            .basic_auth(&self.user, Some(&self.password))
+            .basic_auth(&self.user, self.password.as_ref())
             .header(CONTENT_ENCODING, "zstd")
             .body(body)
             .send()
@@ -353,7 +378,7 @@ impl AddAssign for Counts {
 type Outcome = (Counts, Result<(u64, u64), InsertError>);
 
 pub struct ClickHouseActor {
-    config: Config,
+    config: ClickHouseArgs,
     workers: Handle,
     input: Receiver<SAIStatsBatchMessage>,
     endpoint: Arc<Endpoint>,
@@ -380,8 +405,12 @@ pub struct ClickHouseActor {
 
 impl ClickHouseActor {
     /// Returns the actor and the channel for its input.
-    pub fn new(path: &Path) -> Result<(Self, Sender<SAIStatsBatchMessage>), String> {
-        let config = Config::load(path)?;
+    pub fn new(config: ClickHouseArgs) -> Result<(Self, Sender<SAIStatsBatchMessage>), String> {
+        if config.batch_bytes * config.in_flight > 4096 * MIB {
+            return Err(
+                "--clickhouse-batch-bytes times --clickhouse-in-flight exceeds 4 GiB".into(),
+            );
+        }
         let endpoint = Endpoint::new(&config)?;
         let workers = start_workers(&config.cpus)?;
         let run = read(Path::new("/proc/sys/kernel/random/uuid"))?;
@@ -389,7 +418,7 @@ impl ClickHouseActor {
     }
 
     fn with_endpoint(
-        config: Config,
+        config: ClickHouseArgs,
         workers: Handle,
         endpoint: Endpoint,
         run: &str,
@@ -606,6 +635,7 @@ impl ClickHouseActor {
 mod tests {
     use super::{native::Reader, samples::Fields, *};
     use crate::message::saistats::{SAIStatMetadata, SAIStatsBatch};
+    use clap::{error::ErrorKind, Parser};
     use tokio::{
         io::{AsyncReadExt, AsyncWriteExt},
         net::TcpListener,
@@ -615,12 +645,21 @@ mod tests {
     const OK: &str = "200 OK\r\nContent-Length: 0\r\n\r\n";
     const LOST: &str = "";
 
-    fn config(extra: &str) -> Config {
-        serde_yaml::from_str(&format!(
-            "{{endpoint: 'https://clickhouse:8443', database: hft, table: samples, layout_table: layouts, \
-             source: switch, user: writer, password_file: /dev/null, flush_ms: 5000, {extra}}}"
-        ))
-        .unwrap()
+    #[derive(clap::Parser)]
+    struct Cli {
+        #[command(flatten)]
+        clickhouse: ClickHouseArgs,
+    }
+
+    fn parse(options: &[&str]) -> Result<ClickHouseArgs, clap::Error> {
+        let fixed = [
+            "countersyncd",
+            "--clickhouse-endpoint=https://clickhouse:8443",
+            "--clickhouse-user=writer",
+            "--clickhouse-password=secret",
+            "--clickhouse-source=switch",
+        ];
+        Cli::try_parse_from(fixed.iter().chain(options)).map(|cli| cli.clickhouse)
     }
 
     type Requests = JoinHandle<Vec<(String, Vec<u8>)>>;
@@ -628,13 +667,17 @@ mod tests {
     /// An actor and its server, which gives these replies to consecutive requests.
     /// `LOST` closes the connection instead. Returns the path and Native body of each.
     async fn connect(
-        extra: &str,
+        policy: &str,
         replies: &'static [&'static str],
     ) -> (ClickHouseActor, Sender<SAIStatsBatchMessage>, Requests) {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        let config = config(&format!("connect_addr: '{address}', {extra}"));
-        config.validate().unwrap();
+        let config = parse(&[
+            &format!("--clickhouse-connect-addr={address}"),
+            &format!("--clickhouse-transport-error-policy={policy}"),
+            "--clickhouse-flush-ms=5000",
+        ])
+        .unwrap();
         let mut endpoint = Endpoint::new(&config).unwrap();
         for url in [&mut endpoint.samples, &mut endpoint.layouts] {
             url.set_scheme("http").unwrap();
@@ -651,7 +694,7 @@ mod tests {
                     head.push(socket.read_u8().await.unwrap());
                 }
                 let head = String::from_utf8(head).unwrap();
-                assert!(head.contains("\r\nauthorization: Basic d3JpdGVyOg==\r\n"));
+                assert!(head.contains("\r\nauthorization: Basic d3JpdGVyOnNlY3JldA==\r\n"));
                 assert!(head.contains("\r\ncontent-encoding: zstd\r\n"));
                 let mut lines = head.lines();
                 let path = lines.next().unwrap().split(' ').nth(1).unwrap().to_owned();
@@ -730,7 +773,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_insert_stores_every_value_of_all_layouts() {
-        let (mut actor, input, server) = connect("in_flight: 1", &[OK, OK]).await;
+        let (mut actor, input, server) = connect("stop", &[OK, OK]).await;
         let layouts = [layout("port", 5000), layout("queue", 3)];
         // Counters of any size that wrap, decrease, and once leave the range of a block.
         let value = |time: u64, i: u64| {
@@ -795,8 +838,7 @@ mod tests {
 
     #[tokio::test]
     async fn loses_no_track_of_counters_while_the_server_is_unavailable() {
-        let policy = "transport_error_policy: drop_and_reconnect";
-        let (mut actor, input, server) = connect(policy, &[OK, LOST, OK, OK]).await;
+        let (mut actor, input, server) = connect("drop-and-reconnect", &[OK, LOST, OK, OK]).await;
         let port = layout("port", 1);
         // The server got the first INSERT, but its reply is lost. Never repeat it.
         actor.accept(batch(&[(1, &port, vec![1])])).await.unwrap();
@@ -860,7 +902,7 @@ mod tests {
             (&["503 No\r\nContent-Length: 0\r\n\r\n"], "Unavailable"),
             (&[LOST], "Unavailable"),
         ] {
-            let (actor, _input, server) = connect("in_flight: 1", replies).await;
+            let (actor, _input, server) = connect("stop", replies).await;
             let body = zstd::encode_all(&b"x"[..], 1).unwrap();
             let result = actor.endpoint.insert(&actor.endpoint.samples, body).await;
             let name = match result {
@@ -875,7 +917,7 @@ mod tests {
 
     #[tokio::test]
     async fn stops_on_an_error_unless_configured_to_reconnect() {
-        let (mut actor, input, _server) = connect("in_flight: 1", &[LOST]).await;
+        let (mut actor, input, _server) = connect("stop", &[LOST]).await;
         input
             .send(batch(&[(1, &layout("port", 1), vec![1])]))
             .await
@@ -887,8 +929,7 @@ mod tests {
 
     #[tokio::test]
     async fn shutdown_does_not_wait_for_an_unavailable_server() {
-        let policy = "transport_error_policy: drop_and_reconnect";
-        let (mut actor, input, _server) = connect(policy, &[]).await;
+        let (mut actor, input, _server) = connect("drop-and-reconnect", &[]).await;
         actor.inserts.spawn(std::future::pending());
         actor.suspend("test");
         drop(input);
@@ -897,28 +938,57 @@ mod tests {
     }
 
     #[test]
-    fn rejects_invalid_configurations() {
-        config("in_flight: 16").validate().unwrap();
-        for (extra, name) in [
-            ("in_flight: 0", "in_flight"),
-            ("batch_bytes: 1000", "batch_bytes"),
-            ("batch_bytes: 268435456, in_flight: 17", "batch_bytes * in"),
-            ("request_timeout_seconds: 0", "request_timeout_seconds"),
-            ("zstd_level: 99", "zstd_level"),
+    fn only_the_endpoint_is_required() {
+        let enabled = |options: &[&str]| {
+            let args = ["countersyncd", "--enable-clickhouse"];
+            Cli::try_parse_from(args.iter().chain(options)).map(|cli| cli.clickhouse)
+        };
+        let missing = enabled(&[]).err().unwrap();
+        assert_eq!(missing.kind(), ErrorKind::MissingRequiredArgument);
+        let config = enabled(&["--clickhouse-endpoint", "https://host"]).unwrap();
+        assert!(config.enable_clickhouse);
+        assert_eq!(config.source, host_name());
+        assert_eq!((config.batch_bytes, config.zstd_level), (32 * MIB, -14));
+        let config = parse(&[
+            "--clickhouse-cpus",
+            "0,1,8",
+            "--clickhouse-zstd-level",
+            "-5",
+        ]);
+        let config = config.unwrap();
+        assert!(!config.enable_clickhouse);
+        assert_eq!((config.cpus, config.zstd_level), (vec![0, 1, 8], -5));
+    }
+
+    #[test]
+    fn rejects_invalid_options() {
+        for option in [
+            "in-flight=0",
+            "batch-bytes=1000",
+            "request-timeout-seconds=0",
+            "zstd-level=99",
+            "transport-error-policy=ignore",
+            "table=t; SELECT 1",
+            "source=",
         ] {
-            assert!(config(extra).validate().unwrap_err().contains(name));
+            assert!(
+                parse(&[&format!("--clickhouse-{option}")]).is_err(),
+                "{option}"
+            );
         }
-        let mut unsafe_name = config("in_flight: 1");
-        unsafe_name.table = "t; SELECT 1".into();
-        assert!(unsafe_name.validate().unwrap_err().contains("identifier"));
+        let memory = [
+            "--clickhouse-batch-bytes=268435456",
+            "--clickhouse-in-flight=17",
+        ];
+        assert!(ClickHouseActor::new(parse(&memory).unwrap()).is_err());
         for endpoint in [
             "http://host",
             "https://user@host",
             "https://host?a=b",
             "host",
         ] {
-            let mut config = config("in_flight: 1");
-            config.endpoint = endpoint.into();
+            let mut config = parse(&[]).unwrap();
+            config.endpoint = Some(endpoint.into());
             assert!(Endpoint::new(&config).is_err());
         }
     }
