@@ -8787,6 +8787,242 @@ TEST_F(PfcWdHwOrchTest, SAIFailureQueueDldr)
         }
     }
 
+    static sai_vlan_api_t *_org_vlan_api_for_p2p = nullptr;
+
+    static sai_status_t _ut_stub_create_vlan_member(sai_object_id_t *oid, sai_object_id_t,
+                                                    uint32_t, const sai_attribute_t *)
+    {
+        *oid = 0x2700000000000001;
+        return SAI_STATUS_SUCCESS;
+    }
+
+    static sai_status_t _ut_stub_remove_vlan_member(sai_object_id_t)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    // Adds/removes a P2P remote VTEP (a VXLAN tunnel port as a plain Vlan10 member, no
+    // end-point IP); member create/remove stay out of saivs, flood writes are captured.
+    struct P2pVtepScope
+    {
+        const string tunnel = string(EVPN_TUNNEL_PORT_PREFIX) + "10.0.0.3";
+        sai_vlan_api_t vlan_api;
+
+        P2pVtepScope()
+        {
+            _org_vlan_api_for_p2p = sai_vlan_api;
+            _org_vlan_api_for_flood = sai_vlan_api;
+            vlan_api = *sai_vlan_api;
+            vlan_api.create_vlan_member = _ut_stub_create_vlan_member;
+            vlan_api.remove_vlan_member = _ut_stub_remove_vlan_member;
+            vlan_api.set_vlan_attribute = _ut_stub_set_vlan_attr_capture_flood;
+            sai_vlan_api = &vlan_api;
+
+            // Null bridge port keeps FdbOrch's flush on the VLAN-only path.
+            Port port(tunnel, Port::TUNNEL);
+            port.m_bridge_port_id = SAI_NULL_OBJECT_ID;
+            gPortsOrch->m_portList[tunnel] = port;
+            gPortsOrch->m_bridge_port_ref_count[tunnel] = 0;
+        }
+
+        ~P2pVtepScope()
+        {
+            Port vlan, port;
+            if (gPortsOrch->getPort("Vlan10", vlan) && gPortsOrch->getPort(tunnel, port) &&
+                gPortsOrch->isVlanMember(vlan, port))
+            {
+                remove();
+            }
+            gPortsOrch->m_portList.erase(tunnel);
+            gPortsOrch->m_bridge_port_ref_count.erase(tunnel);
+            gPortsOrch->m_portVlanMember.erase(tunnel);
+            sai_vlan_api = _org_vlan_api_for_p2p;
+        }
+
+        bool add()
+        {
+            Port vlan, port;
+            string tagging_mode = "tagged";
+            return gPortsOrch->getPort("Vlan10", vlan) && gPortsOrch->getPort(tunnel, port) &&
+                   gPortsOrch->addVlanMember(vlan, port, tagging_mode);
+        }
+
+        bool remove()
+        {
+            Port vlan, port;
+            return gPortsOrch->getPort("Vlan10", vlan) && gPortsOrch->getPort(tunnel, port) &&
+                   gPortsOrch->removeVlanMember(vlan, port);
+        }
+    };
+
+    // P2P remote VTEPs flood through the VLAN's own UUC/BC: they take UUC/BC to ALL while
+    // present, config arriving meanwhile is deferred, and the config is restored when they leave.
+    TEST_F(PortsOrchTest, VlanBumFloodControlDeferredUnderP2pVtep)
+    {
+        Vlan10Scope vlan10;
+        _initPortsAndVlan10(m_app_db.get(), { {"unknown_unicast_flood", "disabled"},
+                                              {"unknown_multicast_flood", "disabled"},
+                                              {"broadcast_flood", "disabled"} });
+        {
+            P2pVtepScope vtep;
+
+            _resetFloodCapture();
+            ASSERT_TRUE(vtep.add());
+            ASSERT_TRUE(_vlan_flood_seen_uuc);
+            ASSERT_EQ(_vlan_flood_uuc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_ALL));
+            ASSERT_TRUE(_vlan_flood_seen_bc);
+            ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_ALL));
+            ASSERT_FALSE(_vlan_flood_seen_umc);
+
+            _resetFloodCapture();
+            _setVlan10Flood(m_app_db.get(), { {"unknown_unicast_flood", "disabled"},
+                                              {"unknown_multicast_flood", "disabled"},
+                                              {"broadcast_flood", "disabled"} });
+            ASSERT_FALSE(_vlan_flood_seen_uuc);
+            ASSERT_FALSE(_vlan_flood_seen_bc);
+
+            Port vlan;
+            ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+            ASSERT_EQ(vlan.m_vlan_info.uuc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_ALL);
+            ASSERT_EQ(vlan.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_ALL);
+            ASSERT_EQ(vlan.m_vlan_info.umc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+
+            _resetFloodCapture();
+            ASSERT_TRUE(vtep.remove());
+            ASSERT_TRUE(_vlan_flood_seen_uuc);
+            ASSERT_EQ(_vlan_flood_uuc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+            ASSERT_TRUE(_vlan_flood_seen_bc);
+            ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+        }
+    }
+
+    // Disabling proxy ARP while P2P remote VTEPs are present hands BC back to them (ALL),
+    // not to a configured "disabled".
+    TEST_F(PortsOrchTest, VlanBumFloodControlProxyArpOffUnderP2pVtep)
+    {
+        Vlan10Scope vlan10;
+        _initPortsAndVlan10(m_app_db.get(), { {"broadcast_flood", "disabled"} });
+        {
+            P2pVtepScope vtep;
+            ASSERT_TRUE(vtep.add());
+
+            Port vlan;
+            ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+            ASSERT_TRUE(gPortsOrch->setVlanProxyArpFloodType(vlan, true));
+            ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+            ASSERT_EQ(vlan.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+
+            _resetFloodCapture();
+            ASSERT_TRUE(gPortsOrch->setVlanProxyArpFloodType(vlan, false));
+            ASSERT_TRUE(_vlan_flood_seen_bc);
+            ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_ALL));
+        }
+    }
+
+    // A "disabled" the ASIC reports it cannot program is refused up front, not sent to SAI.
+    TEST_F(PortsOrchTest, VlanBumFloodControlNoneUnsupportedRejected)
+    {
+        Vlan10Scope vlan10;
+        _initPortsAndVlan10(m_app_db.get(), {});
+
+        auto saved_caps = gPortsOrch->uuc_sup_flood_control_type;
+        auto saved_known = gPortsOrch->uuc_flood_caps_known;
+        gPortsOrch->uuc_sup_flood_control_type = { SAI_VLAN_FLOOD_CONTROL_TYPE_ALL };
+        gPortsOrch->uuc_flood_caps_known = true;
+
+        _resetFloodCapture();
+        sai_vlan_api_t ut_vlan_api = *sai_vlan_api;
+        _org_vlan_api_for_flood = sai_vlan_api;
+        ut_vlan_api.set_vlan_attribute = _ut_stub_set_vlan_attr_capture_flood;
+        sai_vlan_api = &ut_vlan_api;
+
+        _setVlan10Flood(m_app_db.get(), { {"unknown_unicast_flood", "disabled"},
+                                          {"broadcast_flood", "disabled"} });
+
+        sai_vlan_api = _org_vlan_api_for_flood;
+        gPortsOrch->uuc_sup_flood_control_type = saved_caps;
+        gPortsOrch->uuc_flood_caps_known = saved_known;
+
+        ASSERT_FALSE(_vlan_flood_seen_uuc);
+        ASSERT_TRUE(_vlan_flood_seen_bc);
+        ASSERT_EQ(_vlan_flood_bc, static_cast<sai_int32_t>(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE));
+
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+        ASSERT_EQ(vlan.m_vlan_info.uuc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_ALL);
+        ASSERT_EQ(vlan.m_vlan_info.cfg_uuc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_ALL);
+    }
+
+    // mac_learning=disabled is refused up front when SAI_VLAN_ATTR_LEARN_DISABLE is not settable.
+    TEST_F(PortsOrchTest, VlanMacLearnUnsupportedRejected)
+    {
+        Vlan10Scope vlan10;
+        _initPortsAndVlan10(m_app_db.get(), {});
+
+        auto saved = gPortsOrch->vlan_learn_disable_unsupported;
+        gPortsOrch->vlan_learn_disable_unsupported = true;
+
+        _vlan_learn_disable_seen = false;
+        sai_vlan_api_t ut_vlan_api = *sai_vlan_api;
+        _org_vlan_api_for_learn = sai_vlan_api;
+        ut_vlan_api.set_vlan_attribute = _ut_stub_set_vlan_attr_capture_learn;
+        sai_vlan_api = &ut_vlan_api;
+
+        _setVlan10Flood(m_app_db.get(), { {"mac_learning", "disabled"} });
+
+        sai_vlan_api = _org_vlan_api_for_learn;
+        gPortsOrch->vlan_learn_disable_unsupported = saved;
+
+        ASSERT_FALSE(_vlan_learn_disable_seen);
+        Port vlan;
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan10", vlan));
+        ASSERT_FALSE(vlan.m_vlan_info.learn_disable);
+    }
+
+    static int _vlan_l2_attr_writes = 0;
+    static sai_vlan_api_t *_org_vlan_api_for_count = nullptr;
+
+    static sai_status_t _ut_stub_count_vlan_l2_attr(sai_object_id_t vlan_oid, const sai_attribute_t *attr)
+    {
+        if (attr->id == SAI_VLAN_ATTR_LEARN_DISABLE ||
+            attr->id == SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_CONTROL_TYPE ||
+            attr->id == SAI_VLAN_ATTR_UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE ||
+            attr->id == SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE)
+        {
+            _vlan_l2_attr_writes++;
+        }
+        return _org_vlan_api_for_count->set_vlan_attribute(vlan_oid, attr);
+    }
+
+    // A VLAN_TABLE update that repeats the programmed learning/flood values (e.g. an MTU
+    // change) makes no SAI writes for them.
+    TEST_F(PortsOrchTest, VlanL2AttrsSkipRedundantWrites)
+    {
+        Vlan10Scope vlan10;
+        const vector<FieldValueTuple> l2 = { {"mac_learning", "disabled"},
+                                             {"unknown_unicast_flood", "disabled"},
+                                             {"unknown_multicast_flood", "enabled"},
+                                             {"broadcast_flood", "disabled"} };
+        _initPortsAndVlan10(m_app_db.get(), l2);
+
+        _vlan_l2_attr_writes = 0;
+        sai_vlan_api_t ut_vlan_api = *sai_vlan_api;
+        _org_vlan_api_for_count = sai_vlan_api;
+        ut_vlan_api.set_vlan_attribute = _ut_stub_count_vlan_l2_attr;
+        sai_vlan_api = &ut_vlan_api;
+
+        Table vlanTable = Table(m_app_db.get(), APP_VLAN_TABLE_NAME);
+        vector<FieldValueTuple> fvs = { {"admin_status", "up"}, {"mtu", "9000"} };
+        fvs.insert(fvs.end(), l2.begin(), l2.end());
+        vlanTable.set("Vlan10", fvs);
+        gPortsOrch->addExistingData(&vlanTable);
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        sai_vlan_api = _org_vlan_api_for_count;
+
+        ASSERT_EQ(_vlan_l2_attr_writes, 0);
+    }
+
     // Capture subscriptions before they reach SAI so synthetic gearbox OIDs are safe.
     std::map<std::string, sai_object_id_t> gearboxStatsSubscriptions;
     sai_set_switch_attribute_fn gearboxStatsOriginalSet;

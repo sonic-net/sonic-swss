@@ -144,4 +144,55 @@ namespace vlanmgr_ut
         vector<FieldValueTuple> values;
         ASSERT_FALSE(appFdbHas("Vlan10:00:11:22:33:44:88", values));
     }
+
+    /* A VLAN key with a leading zero still matches the VLAN, so the entry is not deferred forever. */
+    TEST_F(VlanMgrTest, FdbVlanNameNormalized)
+    {
+        createVlan("Vlan10");
+
+        setFdb("Vlan010|00:11:22:33:44:99", { {"port", "Ethernet0"} });
+
+        vector<FieldValueTuple> values;
+        ASSERT_TRUE(appFdbHas("Vlan10:00:11:22:33:44:99", values));
+    }
+
+    /* Multicast and broadcast MACs are not valid static FDB entries. */
+    TEST_F(VlanMgrTest, FdbMulticastMacSkipped)
+    {
+        createVlan("Vlan10");
+
+        setFdb("Vlan10|01:00:5e:00:00:01", { {"port", "Ethernet0"} });
+        setFdb("Vlan10|ff:ff:ff:ff:ff:ff", { {"port", "Ethernet0"} });
+
+        vector<FieldValueTuple> values;
+        ASSERT_FALSE(appFdbHas("Vlan10:01:00:5e:00:00:01", values));
+        ASSERT_FALSE(appFdbHas("Vlan10:ff:ff:ff:ff:ff:ff", values));
+    }
+
+    /* Removing a learning/flood field from CONFIG_DB resets it to "enabled" in APPL_DB,
+     * so runtime matches what a config reload would program. */
+    TEST_F(VlanMgrTest, VlanL2FieldRemovedResetsToDefault)
+    {
+        Table cfgVlanTable(m_config_db.get(), CFG_VLAN_TABLE_NAME);
+        Table appVlanTable(m_app_db.get(), APP_VLAN_TABLE_NAME);
+        vector<FieldValueTuple> values;
+
+        cfgVlanTable.set("Vlan10", { {"vlanid", "10"},
+                                     {"mac_learning", "disabled"},
+                                     {"broadcast_flood", "disabled"} });
+        m_vlanMgr->addExistingData(&cfgVlanTable);
+        m_vlanMgr->doTask();
+        ASSERT_TRUE(appVlanTable.get("Vlan10", values));
+        ASSERT_EQ(fvGet(values, "mac_learning"), "disabled");
+        ASSERT_EQ(fvGet(values, "broadcast_flood"), "disabled");
+        ASSERT_EQ(fvGet(values, "unknown_unicast_flood"), "enabled");
+
+        cfgVlanTable.del("Vlan10");
+        cfgVlanTable.set("Vlan10", { {"vlanid", "10"} });
+        m_vlanMgr->addExistingData(&cfgVlanTable);
+        m_vlanMgr->doTask();
+        ASSERT_TRUE(appVlanTable.get("Vlan10", values));
+        ASSERT_EQ(fvGet(values, "mac_learning"), "enabled");
+        ASSERT_EQ(fvGet(values, "broadcast_flood"), "enabled");
+    }
 }

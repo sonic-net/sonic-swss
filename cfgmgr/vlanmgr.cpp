@@ -359,6 +359,13 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             string hostif_name = "";
             vector<FieldValueTuple> fvVector;
             string members;
+            // A field removed from CONFIG_DB must reset APPL_DB too; the producer only merges fields.
+            map<string, string> l2Fields = {
+                {"mac_learning", "enabled"},
+                {"unknown_unicast_flood", "enabled"},
+                {"unknown_multicast_flood", "enabled"},
+                {"broadcast_flood", "enabled"},
+            };
 
             /*
              * If state is already set for this vlan, but it doesn't exist in m_vlans set,
@@ -416,7 +423,7 @@ void VlanMgr::doVlanTask(Consumer &consumer)
                 else if (fvField(i) == "mac_learning")
                 {
                     /* Propagate the per-VLAN MAC-learning setting to APPL_DB for PortsOrch. */
-                    fvVector.push_back(i);
+                    l2Fields[fvField(i)] = fvValue(i);
                 }
                 else if (fvField(i) == "host_ifname")
                 {
@@ -427,7 +434,7 @@ void VlanMgr::doVlanTask(Consumer &consumer)
                          fvField(i) == "unknown_multicast_flood" ||
                          fvField(i) == "broadcast_flood")
                 {
-                    fvVector.push_back(i);
+                    l2Fields[fvField(i)] = fvValue(i);
                 }
             }
             /* fvVector should not be empty */
@@ -435,6 +442,10 @@ void VlanMgr::doVlanTask(Consumer &consumer)
             {
                 FieldValueTuple a("admin_status",  "up");
                 fvVector.push_back(a);
+            }
+            for (const auto &l2Field : l2Fields)
+            {
+                fvVector.emplace_back(l2Field.first, l2Field.second);
             }
 
             FieldValueTuple m("mtu", mtu);
@@ -820,8 +831,16 @@ void VlanMgr::doFdbTask(Consumer &consumer)
 
         string op = kfvOp(t);
 
+        if (mac.getMac()[0] & 0x01)
+        {
+            SWSS_LOG_ERROR("Static FDB %s has a multicast or broadcast MAC, skipping", kfvKey(t).c_str());
+            it = consumer.m_toSync.erase(it);
+            continue;
+        }
+
         /* APPL_DB FDB_TABLE key: Vlan<id>:<mac> (consumed by FdbOrch) */
-        string key = VLAN_PREFIX + to_string(vlan_id);
+        string vlan_alias = VLAN_PREFIX + to_string(vlan_id);
+        string key = vlan_alias;
         key += DEFAULT_KEY_SEPARATOR;
         key += mac.to_string();
 
@@ -832,7 +851,7 @@ void VlanMgr::doFdbTask(Consumer &consumer)
              * VLAN; FdbOrch keeps it as saved FDB until then. Defer only until
              * the VLAN itself exists.
              */
-            if (!m_vlans.count(keys[0]))
+            if (!m_vlans.count(vlan_alias))
             {
                 SWSS_LOG_INFO("Vlan %s not ready, defer static FDB for mac %s",
                     keys[0].c_str(), keys[1].c_str());

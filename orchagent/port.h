@@ -77,6 +77,7 @@ struct VlanInfo
     sai_vlan_flood_control_type_t umc_flood_type = SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;
     sai_vlan_flood_control_type_t bc_flood_type = SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;
     bool proxy_arp_flood = false;  // proxy ARP forced BC/UMC flooding to NONE
+    bool learn_disable = false;    // last programmed SAI_VLAN_ATTR_LEARN_DISABLE
     // Last configured flood types, applied when proxy ARP or a VXLAN/EVPN flood group releases the attribute.
     sai_vlan_flood_control_type_t cfg_uuc_flood_type = SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;
     sai_vlan_flood_control_type_t cfg_umc_flood_type = SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;

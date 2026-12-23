@@ -754,6 +754,55 @@ namespace intfsorch_test
         ASSERT_EQ(port.m_nat_zone_id, 7u);
     }
 
+    sai_vlan_api_t *pold_sai_vlan_api;
+    int fail_umc_flood_sets = 0;
+
+    sai_status_t _ut_set_vlan_attribute_fail_umc(sai_object_id_t vlan_oid, const sai_attribute_t *attr)
+    {
+        if (attr->id == SAI_VLAN_ATTR_UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE && fail_umc_flood_sets > 0)
+        {
+            fail_umc_flood_sets--;
+            return SAI_STATUS_INSUFFICIENT_RESOURCES;
+        }
+        return pold_sai_vlan_api->set_vlan_attribute(vlan_oid, attr);
+    }
+
+    // A retryable failure after proxy ARP has programmed BC keeps the INTF task queued, and
+    // the retry completes it instead of leaving proxy_arp_flood stale.
+    TEST_F(IntfsOrchTest, IntfsOrchRetriesProxyArpFloodFailure)
+    {
+        auto vlanConsumer = dynamic_cast<Consumer *>(gPortsOrch->getExecutor(APP_VLAN_TABLE_NAME));
+        vlanConsumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{
+            {"Vlan100", SET_COMMAND, {{"admin_status", "up"}, {"mtu", "9100"}}}});
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        pold_sai_vlan_api = sai_vlan_api;
+        sai_vlan_api_t ut_vlan_api = *sai_vlan_api;
+        ut_vlan_api.set_vlan_attribute = _ut_set_vlan_attribute_fail_umc;
+        sai_vlan_api = &ut_vlan_api;
+        fail_umc_flood_sets = 1;
+
+        auto consumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        consumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{
+            {"Vlan100", SET_COMMAND, {{"proxy_arp", "enabled"}}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+
+        Port vlan;
+        bool queued = (consumer->m_toSync.size() == 1);
+        bool flagged_early = gPortsOrch->getPort("Vlan100", vlan) && vlan.m_vlan_info.proxy_arp_flood;
+
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        sai_vlan_api = pold_sai_vlan_api;
+
+        ASSERT_TRUE(queued);
+        ASSERT_FALSE(flagged_early);
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        ASSERT_TRUE(gPortsOrch->getPort("Vlan100", vlan));
+        ASSERT_TRUE(vlan.m_vlan_info.proxy_arp_flood);
+        ASSERT_EQ(vlan.m_vlan_info.bc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+        ASSERT_EQ(vlan.m_vlan_info.umc_flood_type, SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+    }
+
     /*
      * vlanmgrd writes the VLAN_MEMBER DEL and intfmgrd writes the INTF SET
      * independently, so orchagent can see the router interface request for a

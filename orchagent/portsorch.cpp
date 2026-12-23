@@ -945,9 +945,29 @@ PortsOrch::PortsOrch(DBConnector *db, DBConnector *stateDb, vector<table_name_wi
     }
     else
     {
+        uuc_flood_caps_known = true;
         for (uint32_t idx = 0; idx < values.count; idx++)
         {
             uuc_sup_flood_control_type.insert(static_cast<sai_vlan_flood_control_type_t>(values.list[idx]));
+        }
+    }
+
+    supported_flood_control_types.assign(max_flood_control_types, 0);
+    values.count = max_flood_control_types;
+    values.list = supported_flood_control_types.data();
+
+    if (sai_query_attribute_enum_values_capability(gSwitchId, SAI_OBJECT_TYPE_VLAN,
+                                                   SAI_VLAN_ATTR_UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE,
+                                                   &values) != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_NOTICE("This device does not support unknown multicast flood control types");
+    }
+    else
+    {
+        umc_flood_caps_known = true;
+        for (uint32_t idx = 0; idx < values.count; idx++)
+        {
+            umc_sup_flood_control_type.insert(static_cast<sai_vlan_flood_control_type_t>(values.list[idx]));
         }
     }
 
@@ -964,10 +984,20 @@ PortsOrch::PortsOrch(DBConnector *db, DBConnector *stateDb, vector<table_name_wi
     }
     else
     {
+        bc_flood_caps_known = true;
         for (uint32_t idx = 0; idx < values.count; idx++)
         {
             bc_sup_flood_control_type.insert(static_cast<sai_vlan_flood_control_type_t>(values.list[idx]));
         }
+    }
+
+    sai_attr_capability_t learn_disable_cap;
+    if (sai_query_attribute_capability(gSwitchId, SAI_OBJECT_TYPE_VLAN, SAI_VLAN_ATTR_LEARN_DISABLE,
+                                       &learn_disable_cap) == SAI_STATUS_SUCCESS &&
+        !learn_disable_cap.set_implemented)
+    {
+        vlan_learn_disable_unsupported = true;
+        SWSS_LOG_NOTICE("This device does not support setting SAI_VLAN_ATTR_LEARN_DISABLE");
     }
 
     if (gSwitchOrch->querySwitchCapability(SAI_OBJECT_TYPE_HOSTIF, SAI_HOSTIF_ATTR_QUEUE))
@@ -7655,16 +7685,20 @@ bool PortsOrch::setVlanProxyArpFloodType(Port &vlan, bool enabled)
 {
     SWSS_LOG_ENTER();
 
-    // Enabling suppresses BC/UMC (NONE); disabling restores the configured per-VLAN values.
+    // Enabling suppresses BC/UMC (NONE); disabling restores the configured per-VLAN values
+    // (BC goes back to ALL while P2P remote VTEPs own it).
     struct FloodItem
     {
         sai_vlan_attr_t attr_id;
         sai_vlan_flood_control_type_t type;
         sai_vlan_flood_control_type_t *live;
     };
+    sai_vlan_flood_control_type_t bc_restore = vlanHasP2pTunnelMember(vlan)
+                                                   ? SAI_VLAN_FLOOD_CONTROL_TYPE_ALL
+                                                   : vlan.m_vlan_info.cfg_bc_flood_type;
     FloodItem items[] = {
         { SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE,
-          enabled ? SAI_VLAN_FLOOD_CONTROL_TYPE_NONE : vlan.m_vlan_info.cfg_bc_flood_type,
+          enabled ? SAI_VLAN_FLOOD_CONTROL_TYPE_NONE : bc_restore,
           &vlan.m_vlan_info.bc_flood_type },
         { SAI_VLAN_ATTR_UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE,
           enabled ? SAI_VLAN_FLOOD_CONTROL_TYPE_NONE : vlan.m_vlan_info.cfg_umc_flood_type,
@@ -7714,10 +7748,21 @@ bool PortsOrch::setVlanMacLearn(Port &vlan, const string &mac_learning)
 {
     SWSS_LOG_ENTER();
 
-    // Removing mac_learning from CONFIG_DB leaves the last value (no reset to default).
+    bool learn_disable = (mac_learning == "disabled");
+    if (learn_disable == vlan.m_vlan_info.learn_disable)
+    {
+        return true;
+    }
+    if (learn_disable && vlan_learn_disable_unsupported)
+    {
+        SWSS_LOG_ERROR("Disabling MAC learning is not supported on this platform; "
+                       "ignoring mac_learning=disabled on VLAN %s", vlan.m_alias.c_str());
+        return true;
+    }
+
     sai_attribute_t attr;
     attr.id = SAI_VLAN_ATTR_LEARN_DISABLE;
-    attr.value.booldata = (mac_learning == "disabled");
+    attr.value.booldata = learn_disable;
 
     sai_status_t status = sai_vlan_api->set_vlan_attribute(vlan.m_vlan_info.vlan_oid, &attr);
     if (status != SAI_STATUS_SUCCESS)
@@ -7729,23 +7774,142 @@ bool PortsOrch::setVlanMacLearn(Port &vlan, const string &mac_learning)
         {
             return parseHandleSaiStatusFailure(handle_status);
         }
+        return true;
     }
 
+    vlan.m_vlan_info.learn_disable = learn_disable;
+    m_portList[vlan.m_alias] = vlan;
     SWSS_LOG_NOTICE("Set MAC learning to %s on VLAN %s", mac_learning.c_str(), vlan.m_alias.c_str());
     return true;
 }
 
-bool PortsOrch::setVlanFloodControl(Port &vlan, const string &uuc_flood,
-                                   const string &umc_flood, const string &bc_flood)
+bool PortsOrch::isVlanFloodNoneSupported(sai_vlan_attr_t attr_id) const
+{
+    const set<sai_vlan_flood_control_type_t> *caps = nullptr;
+    bool known = false;
+    switch (attr_id)
+    {
+        case SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_CONTROL_TYPE:
+            caps = &uuc_sup_flood_control_type;
+            known = uuc_flood_caps_known;
+            break;
+        case SAI_VLAN_ATTR_UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE:
+            caps = &umc_sup_flood_control_type;
+            known = umc_flood_caps_known;
+            break;
+        case SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE:
+            caps = &bc_sup_flood_control_type;
+            known = bc_flood_caps_known;
+            break;
+        default:
+            return true;
+    }
+    return !known || caps->count(SAI_VLAN_FLOOD_CONTROL_TYPE_NONE);
+}
+
+bool PortsOrch::vlanHasP2pTunnelMember(const Port &vlan)
+{
+    for (const auto &member : vlan.m_members)
+    {
+        auto it = m_portList.find(member);
+        if (it != m_portList.end() && it->second.m_type == Port::TUNNEL)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+/*
+ * P2P remote VTEPs are plain VLAN members, so they flood through the VLAN's own UUC/BC
+ * flood control. While any is present, keep UUC/BC at ALL (as a P2MP flood group keeps
+ * them at COMBINED) and defer the per-VLAN config; restore the config when the last leaves.
+ * BC stays with proxy ARP while it is on.
+ */
+bool PortsOrch::applyP2pOverlayFlood(Port &vlan, bool overlay_active)
 {
     SWSS_LOG_ENTER();
 
+    struct FloodItem
+    {
+        sai_vlan_attr_t attr_id;
+        sai_vlan_flood_control_type_t type;
+        sai_vlan_flood_control_type_t *live;
+        bool skip;
+    };
+    FloodItem items[] = {
+        { SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_CONTROL_TYPE,
+          overlay_active ? SAI_VLAN_FLOOD_CONTROL_TYPE_ALL : vlan.m_vlan_info.cfg_uuc_flood_type,
+          &vlan.m_vlan_info.uuc_flood_type, false },
+        { SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE,
+          overlay_active ? SAI_VLAN_FLOOD_CONTROL_TYPE_ALL : vlan.m_vlan_info.cfg_bc_flood_type,
+          &vlan.m_vlan_info.bc_flood_type, vlan.m_vlan_info.proxy_arp_flood },
+    };
+
+    for (auto &item : items)
+    {
+        if (item.skip || *item.live == item.type)
+        {
+            continue;
+        }
+
+        sai_attribute_t attr;
+        attr.id = item.attr_id;
+        attr.value.s32 = item.type;
+
+        sai_status_t status = sai_vlan_api->set_vlan_attribute(vlan.m_vlan_info.vlan_oid, &attr);
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Failed to set flood control attr %d to %d on VLAN %s for P2P remote VTEPs, rv:%d",
+                           item.attr_id, item.type, vlan.m_alias.c_str(), status);
+            task_process_status handle_status = handleSaiSetStatus(SAI_API_VLAN, status);
+            if (handle_status != task_success)
+            {
+                m_portList[vlan.m_alias] = vlan;
+                return parseHandleSaiStatusFailure(handle_status);
+            }
+            continue;
+        }
+        *item.live = item.type;
+    }
+
+    m_portList[vlan.m_alias] = vlan;
+    SWSS_LOG_NOTICE("%s per-VLAN UUC/BC flood config on VLAN %s for P2P remote VTEPs",
+                    overlay_active ? "Deferred" : "Restored", vlan.m_alias.c_str());
+    return true;
+}
+
+bool PortsOrch::setVlanFloodControl(Port &vlan, const string &uuc_flood_cfg,
+                                   const string &umc_flood_cfg, const string &bc_flood_cfg)
+{
+    SWSS_LOG_ENTER();
+
+    // Refuse "disabled" up front when the ASIC reports it cannot program NONE for the attribute.
+    auto supportedValue = [&](const string &value, sai_vlan_attr_t attr_id) -> string
+    {
+        if (value == "disabled" && !isVlanFloodNoneSupported(attr_id))
+        {
+            SWSS_LOG_ERROR("Flood control type NONE for attr %d is not supported on this platform; "
+                           "ignoring the disabled setting on VLAN %s", attr_id, vlan.m_alias.c_str());
+            return "";
+        }
+        return value;
+    };
+    const string uuc_flood = supportedValue(uuc_flood_cfg, SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_CONTROL_TYPE);
+    const string umc_flood = supportedValue(umc_flood_cfg, SAI_VLAN_ATTR_UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE);
+    const string bc_flood = supportedValue(bc_flood_cfg, SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE);
+
+    bool programmed = false;
     auto applyFlood = [&](const string &value, sai_vlan_attr_t attr_id,
                           sai_vlan_flood_control_type_t &field) -> bool
     {
         sai_vlan_flood_control_type_t flood_type =
             (value == "disabled") ? SAI_VLAN_FLOOD_CONTROL_TYPE_NONE
                                   : SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;
+        if (field == flood_type)
+        {
+            return true;
+        }
 
         sai_attribute_t attr;
         attr.id = attr_id;
@@ -7766,10 +7930,11 @@ bool PortsOrch::setVlanFloodControl(Port &vlan, const string &uuc_flood,
         }
 
         field = flood_type;
+        programmed = true;
         return true;
     };
 
-    // Record the configured values first so they apply once proxy ARP or a VXLAN/EVPN group releases the attribute.
+    // Record the configured values first so they apply once proxy ARP or a VXLAN/EVPN overlay releases the attribute.
     auto desiredFloodType = [](const string &value, sai_vlan_flood_control_type_t current) -> sai_vlan_flood_control_type_t
     {
         if (value.empty())
@@ -7779,48 +7944,64 @@ bool PortsOrch::setVlanFloodControl(Port &vlan, const string &uuc_flood,
         return (value == "disabled") ? SAI_VLAN_FLOOD_CONTROL_TYPE_NONE
                                      : SAI_VLAN_FLOOD_CONTROL_TYPE_ALL;
     };
-    vlan.m_vlan_info.cfg_uuc_flood_type = desiredFloodType(uuc_flood, vlan.m_vlan_info.cfg_uuc_flood_type);
-    vlan.m_vlan_info.cfg_umc_flood_type = desiredFloodType(umc_flood, vlan.m_vlan_info.cfg_umc_flood_type);
-    vlan.m_vlan_info.cfg_bc_flood_type = desiredFloodType(bc_flood, vlan.m_vlan_info.cfg_bc_flood_type);
+    sai_vlan_flood_control_type_t prev_uuc = vlan.m_vlan_info.cfg_uuc_flood_type;
+    sai_vlan_flood_control_type_t prev_umc = vlan.m_vlan_info.cfg_umc_flood_type;
+    sai_vlan_flood_control_type_t prev_bc = vlan.m_vlan_info.cfg_bc_flood_type;
+    vlan.m_vlan_info.cfg_uuc_flood_type = desiredFloodType(uuc_flood, prev_uuc);
+    vlan.m_vlan_info.cfg_umc_flood_type = desiredFloodType(umc_flood, prev_umc);
+    vlan.m_vlan_info.cfg_bc_flood_type = desiredFloodType(bc_flood, prev_bc);
 
     /*
-     * Per attribute: a VXLAN/EVPN flood group (COMBINED, UUC/BC) wins over proxy ARP
-     * (NONE, BC/UMC), which wins over this config. applyFlood() caches each field only
-     * on a successful program; persist the (possibly partial) result to m_portList.
+     * Per attribute: a VXLAN/EVPN overlay (a P2MP flood group at COMBINED, or P2P remote
+     * VTEPs as VLAN members; UUC/BC) wins over proxy ARP (NONE, BC/UMC), which wins over
+     * this config. applyFlood() caches each field only on a successful program; persist
+     * the (possibly partial) result to m_portList.
      */
     struct FloodCfg
     {
         const string &value;
         sai_vlan_attr_t attr_id;
         sai_vlan_flood_control_type_t &live;
+        bool overlay_owned;
         bool proxy_arp_owned;
+        bool cfg_changed;
     };
     FloodCfg items[] = {
-        { uuc_flood, SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_CONTROL_TYPE, vlan.m_vlan_info.uuc_flood_type, false },
-        { umc_flood, SAI_VLAN_ATTR_UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE, vlan.m_vlan_info.umc_flood_type, true },
-        { bc_flood, SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE, vlan.m_vlan_info.bc_flood_type, true },
+        { uuc_flood, SAI_VLAN_ATTR_UNKNOWN_UNICAST_FLOOD_CONTROL_TYPE, vlan.m_vlan_info.uuc_flood_type,
+          true, false, vlan.m_vlan_info.cfg_uuc_flood_type != prev_uuc },
+        { umc_flood, SAI_VLAN_ATTR_UNKNOWN_MULTICAST_FLOOD_CONTROL_TYPE, vlan.m_vlan_info.umc_flood_type,
+          false, true, vlan.m_vlan_info.cfg_umc_flood_type != prev_umc },
+        { bc_flood, SAI_VLAN_ATTR_BROADCAST_FLOOD_CONTROL_TYPE, vlan.m_vlan_info.bc_flood_type,
+          true, true, vlan.m_vlan_info.cfg_bc_flood_type != prev_bc },
     };
 
+    bool p2p_overlay = vlanHasP2pTunnelMember(vlan);
     bool applied = true;
     for (auto &item : items)
     {
-        // Field absent from CONFIG_DB: leave the flood type unchanged (no reset to default).
+        // Field absent from APPL_DB: leave the flood type unchanged.
         if (item.value.empty())
         {
             continue;
         }
-        if (item.live == SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED)
+        if (item.live == SAI_VLAN_FLOOD_CONTROL_TYPE_COMBINED || (item.overlay_owned && p2p_overlay))
         {
-            SWSS_LOG_NOTICE("VLAN %s flood attr %d is owned by a VXLAN/EVPN flood group; "
-                            "deferring the configured value until the group is removed",
-                            vlan.m_alias.c_str(), item.attr_id);
+            if (item.cfg_changed)
+            {
+                SWSS_LOG_NOTICE("VLAN %s flood attr %d is owned by a VXLAN/EVPN overlay; "
+                                "deferring the configured value until the remote VTEPs are removed",
+                                vlan.m_alias.c_str(), item.attr_id);
+            }
             continue;
         }
         if (item.proxy_arp_owned && vlan.m_vlan_info.proxy_arp_flood)
         {
-            SWSS_LOG_INFO("VLAN %s flood attr %d is suppressed by proxy ARP; "
-                          "deferring the configured value until proxy ARP is disabled",
-                          vlan.m_alias.c_str(), item.attr_id);
+            if (item.cfg_changed)
+            {
+                SWSS_LOG_INFO("VLAN %s flood attr %d is suppressed by proxy ARP; "
+                              "deferring the configured value until proxy ARP is disabled",
+                              vlan.m_alias.c_str(), item.attr_id);
+            }
             continue;
         }
         if (!applyFlood(item.value, item.attr_id, item.live))
@@ -7837,11 +8018,14 @@ bool PortsOrch::setVlanFloodControl(Port &vlan, const string &uuc_flood,
         return false;
     }
 
-    SWSS_LOG_NOTICE("Set per-VLAN BUM flood on %s (uuc=%s umc=%s bc=%s)",
-                    vlan.m_alias.c_str(),
-                    uuc_flood.empty() ? "-" : uuc_flood.c_str(),
-                    umc_flood.empty() ? "-" : umc_flood.c_str(),
-                    bc_flood.empty() ? "-" : bc_flood.c_str());
+    if (programmed)
+    {
+        SWSS_LOG_NOTICE("Set per-VLAN BUM flood on %s (uuc=%s umc=%s bc=%s)",
+                        vlan.m_alias.c_str(),
+                        uuc_flood.empty() ? "-" : uuc_flood.c_str(),
+                        umc_flood.empty() ? "-" : umc_flood.c_str(),
+                        bc_flood.empty() ? "-" : bc_flood.c_str());
+    }
     return true;
 }
 
@@ -7996,6 +8180,12 @@ bool PortsOrch::addVlanMember(Port &vlan, Port &port, string &tagging_mode, stri
     if (port.m_rif_id != SAI_NULL_OBJECT_ID)
     {
         SWSS_LOG_INFO("Cannot add %s to VLAN %s, it is a router port", port.m_alias.c_str(), vlan.m_alias.c_str());
+        return false;
+    }
+
+    // Before the first P2P remote VTEP joins, so a retry needs no member cleanup.
+    if (port.m_type == Port::TUNNEL && !vlanHasP2pTunnelMember(vlan) && !applyP2pOverlayFlood(vlan, true))
+    {
         return false;
     }
 
@@ -8417,6 +8607,10 @@ bool PortsOrch::removeVlanMember(Port &vlan, Port &port, string end_point_ip)
         {
             decreaseBridgePortRefCount(port);
         }
+        if (port.m_type == Port::TUNNEL && !vlanHasP2pTunnelMember(vlan))
+        {
+            applyP2pOverlayFlood(vlan, false);
+        }
 
         VlanMemberUpdate update = { vlan, port, false };
         notify(SUBJECT_TYPE_VLAN_MEMBER_CHANGE, static_cast<void *>(&update));
@@ -8459,6 +8653,11 @@ bool PortsOrch::removeVlanMember(Port &vlan, Port &port, string end_point_ip)
     vlan.m_members.erase(port.m_alias);
     m_portList[vlan.m_alias] = vlan;
     decreaseBridgePortRefCount(port);
+    // Best effort: the member is gone, so a failed restore is logged rather than retried.
+    if (port.m_type == Port::TUNNEL && !vlanHasP2pTunnelMember(vlan))
+    {
+        applyP2pOverlayFlood(vlan, false);
+    }
 
     VlanMemberUpdate update = { vlan, port, false };
     notify(SUBJECT_TYPE_VLAN_MEMBER_CHANGE, static_cast<void *>(&update));

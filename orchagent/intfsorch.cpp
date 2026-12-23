@@ -348,6 +348,7 @@ bool IntfsOrch::setRouterIntfsAdminStatus(const Port &port)
     return true;
 }
 
+// Returns false only when the flood-type write should be retried.
 bool IntfsOrch::setIntfProxyArp(const string &alias, const string &proxy_arp)
 {
     SWSS_LOG_ENTER();
@@ -355,7 +356,7 @@ bool IntfsOrch::setIntfProxyArp(const string &alias, const string &proxy_arp)
     if (m_syncdIntfses.find(alias) == m_syncdIntfses.end())
     {
         SWSS_LOG_ERROR("Interface \"%s\" doesn't exist", alias.c_str());
-        return false;
+        return true;
     }
 
     if (m_syncdIntfses[alias].proxy_arp == (proxy_arp == "enabled" ? true : false))
@@ -368,7 +369,7 @@ bool IntfsOrch::setIntfProxyArp(const string &alias, const string &proxy_arp)
     if (!gPortsOrch->getPort(alias, port))
     {
         SWSS_LOG_ERROR("Failed to get port info for the interface \"%s\"", alias.c_str());
-        return false;
+        return true;
     }
 
     if (port.m_type == Port::VLAN)
@@ -1077,9 +1078,10 @@ void IntfsOrch::doTask(Consumer &consumer)
                 }
             }
 
-            if (!proxy_arp.empty())
+            if (!proxy_arp.empty() && !setIntfProxyArp(alias, proxy_arp))
             {
-                setIntfProxyArp(alias, proxy_arp);
+                it++;
+                continue;
             }
 
             it = consumer.m_toSync.erase(it);
@@ -1145,9 +1147,10 @@ void IntfsOrch::doTask(Consumer &consumer)
                 vnet_name = m_vnetInfses.at(alias);
             }
 
-            if (m_syncdIntfses[alias].proxy_arp)
+            if (m_syncdIntfses[alias].proxy_arp && !setIntfProxyArp(alias, "disabled"))
             {
-                setIntfProxyArp(alias, "disabled");
+                it++;
+                continue;
             }
 
             if (!vnet_name.empty())
