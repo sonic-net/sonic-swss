@@ -650,22 +650,32 @@ class TestMuxTunnelBase():
         if expect_active is not None:
             assert_active = expect_active
 
-        for rt in route_copy:
+        def route_points_to_expected(rt):
             if non_mux_nexthop != None:
-                assert self.check_route_nexthop(dvs_route, asicdb, rt, non_mux_nexthop), \
-                    f"Nexthop {non_mux_nexthop} expected but not found for route {rt}"
-                continue
+                return (self.check_route_nexthop(dvs_route, asicdb, rt, non_mux_nexthop),
+                        f"Nexthop {non_mux_nexthop} expected but not found for route {rt}")
             for i,state in enumerate(mux_states):
                 # Find first active mux port, and check that route points to that neighbor
                 if state == ACTIVE and self.check_route_nexthop(dvs_route, asicdb, rt, nexthops[i]):
-                    break
-            else:
-                # If no active mux port, check that route points to tunnel
-                if assert_active:
-                    assert False, f"Active nexthop expected for route {rt}, but not found"
-                else:
-                    assert self.check_route_nexthop(dvs_route, asicdb, rt, tunnel_nh_id, True), \
-                        f"Tunnel nexthop expected for route {rt}, but not found"
+                    return (True, None)
+            # If no active mux port, check that route points to tunnel
+            if assert_active:
+                return (False, f"Active nexthop expected for route {rt}, but not found")
+            return (self.check_route_nexthop(dvs_route, asicdb, rt, tunnel_nh_id, True),
+                    f"Tunnel nexthop expected for route {rt}, but not found")
+
+        for rt in route_copy:
+            # The route entry can reach ASIC_DB before muxorch repoints its nexthop,
+            # so poll instead of reading it once.
+            def poll(rt=rt):
+                try:
+                    return route_points_to_expected(rt)
+                except (AssertionError, KeyError) as e:
+                    # Route entry fields are written one at a time; retry on a partial read.
+                    return (False, f"Route {rt} not fully programmed: {e}")
+            ok, msg = wait_for_result(poll,
+                                      PollingConfig(polling_interval=0.5, timeout=10, strict=False))
+            assert ok, msg
 
     def multi_nexthop_test_create(self, appdb, asicdb, dvs, dvs_route, route, mux_ports, nexthops, non_mux_nexthop = None):
         '''
