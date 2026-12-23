@@ -36,4 +36,33 @@ namespace swssnet_test
         ip_prefix_copied = swss::getIpPrefixFromSaiPrefix(sai_prefix);
         ASSERT_EQ("::/0", ip_prefix_copied.to_string());
     }
+
+    TEST_F(SwssNetTest, CovertSAIPrefixToSONiCPrefixAllMaskLengths)
+    {
+        sai_ip_prefix_t sai_prefix;
+
+        for (int len = 0; len <= 32; len++)
+        {
+            IpPrefix ip_prefix("10.1.0.0/" + std::to_string(len));
+            swss::copy(sai_prefix, ip_prefix);
+            EXPECT_EQ(len, swss::getIpPrefixFromSaiPrefix(sai_prefix).getMaskLength())
+                << "IPv4 mask length " << len;
+        }
+
+        for (int len = 0; len <= 128; len++)
+        {
+            IpPrefix ip_prefix("2000::/" + std::to_string(len));
+            swss::copy(sai_prefix, ip_prefix);
+            EXPECT_EQ(len, swss::getIpPrefixFromSaiPrefix(sai_prefix).getMaskLength())
+                << "IPv6 mask length " << len;
+        }
+
+        IpPrefix ip_prefix25("10.1.0.0/25");
+        swss::copy(sai_prefix, ip_prefix25);
+        EXPECT_EQ("10.1.0.0/25", swss::getIpPrefixFromSaiPrefix(sai_prefix).to_string());
+
+        IpPrefix ip_prefix31("10.1.0.0/31");
+        swss::copy(sai_prefix, ip_prefix31);
+        EXPECT_EQ("10.1.0.0/31", swss::getIpPrefixFromSaiPrefix(sai_prefix).to_string());
+    }
 }
