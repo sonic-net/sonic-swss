@@ -10,7 +10,10 @@
 #include "intfmgr.h"
 #undef private
 
+#include <hiredis/hiredis.h>
+
 extern int (*callback)(const std::string &cmd, std::string &stdout);
+extern redisReply *mockReply;
 extern std::vector<std::string> mockCallArgs;
 extern swss::MacAddress gMacAddress;
 extern swss::MacAddress gSagMacAddress;
@@ -428,6 +431,38 @@ namespace intfmgr_ut
         mockCallArgs.clear();
         EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Vlan200"}, {{"static_anycast_gateway", "invalid"}}, SET_COMMAND));
         EXPECT_FALSE(commandWasIssued("bridge fdb"));
+    }
+
+    TEST_F(IntfMgrTest, testRootDeleteFailsClosedUntilConsumed)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        intfmgr.m_statePortTable.set("Ethernet4", {{"state", "ok"}});
+        intfmgr.m_stateVrfTable.set("Vrf_b", {{"state", "ok"}});
+        intfmgr.m_stateIntfTable.set("Ethernet4", {{"vrf", "Vrf_a"}});
+
+        mockReply = (redisReply *)calloc(1, sizeof(redisReply));
+        mockReply->type = REDIS_REPLY_INTEGER;
+        mockReply->integer = 1;
+        testing_db::resetOperationCounters();
+        mockCallArgs.clear();
+
+        EXPECT_FALSE(intfmgr.doIntfGeneralTask({"Ethernet4"}, {}, DEL_COMMAND));
+        EXPECT_EQ(testing_db::getProducerDelCount(APP_INTF_TABLE_NAME), 1u);
+        EXPECT_FALSE(commandWasIssued(" nomaster"));
+
+        EXPECT_FALSE(intfmgr.doIntfGeneralTask({"Ethernet4"}, {{"vrf_name", "Vrf_b"}}, SET_COMMAND));
+        EXPECT_FALSE(commandWasIssued(" master "));
+
+        mockReply->integer = 0;
+        EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Ethernet4"}, {}, DEL_COMMAND));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip link set \"Ethernet4\" nomaster"));
+        EXPECT_EQ(testing_db::getProducerDelCount(APP_INTF_TABLE_NAME), 1u);
+        EXPECT_EQ(intfmgr.m_delPending.count("Ethernet4"), 0u);
+        EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Ethernet4"}, {{"vrf_name", "Vrf_b"}}, SET_COMMAND));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip link set \"Ethernet4\" master \"Vrf_b\""));
+
+        free(mockReply);
+        mockReply = nullptr;
     }
 
 }
