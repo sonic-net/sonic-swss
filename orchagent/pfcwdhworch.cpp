@@ -279,6 +279,10 @@ void PfcWdHwOrch::onQueuePfcDeadlock(uint32_t count, sai_queue_deadlock_notifica
         // SAI manages recovery. These notifications are copies from ASIC_DB.
         if (notification.event == SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED)
         {
+            // An RX PFC change can reach orchagent before a queued DETECTED.
+            if (m_globalMode && queue->second.rx_pfc_disabled)
+                continue;
+
             // Repeated notifications must not reset the TX baseline.
             if (m_stormedQueues.insert(queueId).second)
             {

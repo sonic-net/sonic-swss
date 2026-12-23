@@ -1880,6 +1880,49 @@ namespace pfcwdhworch_test
         EXPECT_TRUE(globalDldr[port.m_queue_ids[3]]);
     }
 
+    TEST_F(PfcWdGlobalTest, PartialDisableBeforeDetectionDoesNotBlockConfiguration)
+    {
+        arm();
+        const auto q = port.m_queue_ids[3];
+        setQueueHwCounters(q, 100, 2);
+
+        // The RX change reaches orchagent before the first DETECTED.
+        ASSERT_TRUE(gPortsOrch->setPortPfc(port.m_port_id, 0x10));
+        notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED);
+        verifyQueueStats(q, 0, 0, 0, 0, true);
+        EXPECT_EQ(m_pfcwd_hw_orch->m_queueBaselineStats.count(q), 0u);
+        EXPECT_TRUE(globalDldr[q]);
+        EXPECT_EQ(pfcMapReads, 1u);
+        EXPECT_EQ(configure(300, 600), task_process_status::task_success);
+        EXPECT_EQ(m_pfcwd_hw_orch->deleteEntry(port.m_alias), task_process_status::task_success);
+    }
+
+    TEST_F(PfcWdGlobalTest, FullDisableIgnoresLateDetectionUntilMappedPriorityReturns)
+    {
+        arm();
+        const auto q = port.m_queue_ids[3];
+        setQueueHwCounters(q, 100, 2);
+        notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED);
+        noPfcMap = true;
+        ASSERT_TRUE(gPortsOrch->setPortPfc(port.m_port_id, 0));
+        notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED);
+        verifyQueueStats(q, 1, 1, 0, 0, true);
+        EXPECT_EQ(pfcBindingReads, 0u);
+
+        noPfcMap = false;
+        ASSERT_TRUE(gPortsOrch->setPortPfc(port.m_port_id, 0x10));
+        notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED);
+        verifyQueueStats(q, 1, 1, 0, 0, true);
+
+        // Priority 7 also maps to queue 3. Priority 3 stays disabled.
+        priorityToQueue[7] = 3;
+        ASSERT_TRUE(gPortsOrch->setPortPfc(port.m_port_id, 0x90));
+        notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED);
+        verifyQueueStats(q, 2, 1, 0, 0, false);
+        notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED);
+        verifyQueueStats(q, 2, 2, 0, 0, true);
+    }
+
     TEST_F(PfcWdGlobalTest, DisablePfcClosesStormOnceAndKeepsMonitoring)
     {
         arm();
@@ -1900,6 +1943,8 @@ namespace pfcwdhworch_test
         EXPECT_EQ(configure(300, 600), task_process_status::task_success);
 
         ASSERT_TRUE(gPortsOrch->setPortPfc(port.m_port_id, 0x10));
+        notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED);
+        verifyQueueStats(q, 1, 1, 30, 5, true);
         notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED);
         notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED);
         verifyQueueStats(q, 1, 1, 30, 5, true);
@@ -2031,7 +2076,6 @@ namespace pfcwdhworch_test
         notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED);
         notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_RECOVERED);
         verifyQueueStats(q, 1, 1, 10, 3, true);
-        ASSERT_TRUE(gPortsOrch->setPortPfc(port.m_port_id, 0x10));
         EXPECT_EQ(pfcBindingReads, 0u);
         EXPECT_EQ(pfcMapReads, 0u);
     }
@@ -2097,8 +2141,9 @@ namespace pfcwdhworch_test
         notifyQueue(q, SAI_QUEUE_PFC_DEADLOCK_EVENT_TYPE_DETECTED);
         ASSERT_TRUE(gPortsOrch->setPortPfc(port.m_port_id, 0x10));
         verifyQueueStats(q, 2, 1, 0, 0, false);
-        EXPECT_EQ(pfcBindingReads, 2u);
-        EXPECT_EQ(pfcMapReads, 2u);
+        // Two partial disables and one re-enable each read the current map.
+        EXPECT_EQ(pfcBindingReads, 3u);
+        EXPECT_EQ(pfcMapReads, 3u);
         ASSERT_TRUE(gPortsOrch->setPortPfc(port.m_port_id, 0));
         verifyQueueStats(q, 2, 2, 0, 0, true);
     }

@@ -66,44 +66,41 @@ void PfcWdHwOrch::update(SubjectType type, void *context)
         return;
 
     const auto& change = *static_cast<const PortPfcRxUpdate *>(context);
-    if (!(change.oldMask & ~change.newMask))
-        return;
+    const bool removed = (change.oldMask & ~change.newMask) != 0;
 
-    // finishStorm removes the queue from m_stormedQueues.
+    // A DETECTED notification can still be in transit. Include queues that
+    // have no recorded storm. On additions, only disabled queues need a check.
     vector<sai_object_id_t> affected;
-    for (auto queueId : m_stormedQueues)
+    for (const auto& queue : m_queueToPortMap)
     {
-        const auto queue = m_queueToPortMap.find(queueId);
-        if (queue != m_queueToPortMap.end() && queue->second.port_id == change.portId)
-            affected.push_back(queueId);
+        const auto& info = queue.second;
+        if (info.port_id == change.portId && (removed || info.rx_pfc_disabled))
+            affected.push_back(queue.first);
     }
     if (affected.empty())
         return;
 
     // PORT_QOS_MAP deletion can unbind the map before disabling all RX PFC.
-    if (!change.newMask)
-    {
-        for (auto queueId : affected)
-            finishStorm(queueId, true);
-        return;
-    }
-
-    // Read the current mapping once for this change. Do not guess which
-    // queues recovered if the mapping is missing or incomplete.
     PfcQueueMap mapping;
-    if (!mapping.read(change.portId, change.oldMask | change.newMask))
+    if (change.newMask && !mapping.read(change.portId, change.oldMask | change.newMask))
     {
         SWSS_LOG_ERROR("Cannot read PFC priority-to-queue map for port 0x%" PRIx64
-                       " (RX PFC 0x%02x to 0x%02x). Keeping PFC watchdog storm state",
+                       " (RX PFC 0x%02x to 0x%02x). Keeping PFC watchdog queue state",
                        change.portId, change.oldMask, change.newMask);
         return;
     }
 
     for (auto queueId : affected)
     {
-        const auto priorities = mapping.priorities(m_queueToPortMap.at(queueId).queue_index);
-        if ((change.oldMask & priorities) && !(change.newMask & priorities))
+        auto& info = m_queueToPortMap.at(queueId);
+        const auto priorities = mapping.priorities(info.queue_index);
+        if (change.newMask & priorities)
+            info.rx_pfc_disabled = false;
+        else if (!change.newMask || (change.oldMask & priorities))
+        {
+            info.rx_pfc_disabled = true;
             finishStorm(queueId, true);
+        }
     }
 }
 
@@ -151,7 +148,7 @@ void PfcWdHwOrch::cleanupSoftwareState()
                 getCountersTable()->hdel(key, field);
         }
     }
-    DBConnector appl("APPL_DB", 0);
+    DBConnector appl("APPL_DB", 0, false, "", true);
     Table instorm(&appl, "PFC_WD_TABLE_INSTORM");
     Table swstate(getStateDb().get(), "PFC_WD_SW_STATE_TABLE");
     for (auto table : {&instorm, &swstate})
@@ -159,7 +156,7 @@ void PfcWdHwOrch::cleanupSoftwareState()
         table->getKeys(keys);
         for (const auto& key : keys) table->del(key);
     }
-    DBConnector flexDb("FLEX_COUNTER_DB", 0);
+    DBConnector flexDb("FLEX_COUNTER_DB", 0, false, "", true);
     Table flexTable(&flexDb, FLEX_COUNTER_TABLE);
     const string pfcWdPrefix = string(PFC_WD_FLEX_COUNTER_GROUP) + ":";
     flexTable.getKeys(keys);

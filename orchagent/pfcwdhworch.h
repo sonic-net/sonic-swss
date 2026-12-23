@@ -176,6 +176,7 @@ private:
         sai_object_id_t port_id;
         std::string port_alias;
         uint8_t queue_index;
+        bool rx_pfc_disabled = false;
     };
 
     // Queue ID to port/queue info mapping
