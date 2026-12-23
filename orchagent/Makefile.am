@@ -143,6 +143,7 @@ orchagent_SOURCES = \
             dash/dashportmaporch.cpp \
             dash/dashresulthelper.cpp \
             twamporch.cpp \
+            csigorch.cpp \
             stporch.cpp \
             nexthopkey.cpp \
             macsecpost.cpp \

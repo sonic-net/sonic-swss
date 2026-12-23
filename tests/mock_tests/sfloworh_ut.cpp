@@ -1133,6 +1133,43 @@ namespace sflow_test
         EXPECT_TRUE(Portal::SflowOrchInternal::getSflowDropMonitorStatusEnable(mock_orch.get()));
     }
 
+    std::vector<sai_object_id_t> recordedTamList;
+
+    sai_status_t recordSaiSetSwitchAttribute(sai_object_id_t, const sai_attribute_t *attr)
+    {
+        if (attr->id == SAI_SWITCH_ATTR_TAM_OBJECT_ID)
+        {
+            recordedTamList.assign(attr->value.objlist.list,
+                                   attr->value.objlist.list + attr->value.objlist.count);
+        }
+        return SAI_STATUS_SUCCESS;
+    }
+
+    /* Test: enabling and disabling MOD keeps another owner's TAM object bound to the switch. */
+    TEST_F(SflowOrchTest, SflowDropMonitorPreservesOtherTamOwners)
+    {
+        ScopedSaiApiOverride<sai_switch_api_t> switch_api_override(sai_switch_api);
+        switch_api_override.api().set_switch_attribute = recordSaiSetSwitchAttribute;
+        recordedTamList.clear();
+
+        const sai_object_id_t other_tam = 0x6b000000000abcULL;
+        ASSERT_TRUE(gSwitchOrch->registerTamObject("HFTelOrch", other_tam));
+
+        MockSflowOrch mock_orch;
+        setDropMonitorLimit(mock_orch, "100");
+        auto &monitor = mock_orch.get().m_sflowDropMonitor;
+        ASSERT_TRUE(monitor.isEnabled());
+        EXPECT_EQ(std::set<sai_object_id_t>(recordedTamList.begin(), recordedTamList.end()),
+                  std::set<sai_object_id_t>({ other_tam, monitor.m_tam }));
+
+        setDropMonitorLimit(mock_orch, "0");
+        EXPECT_FALSE(monitor.isEnabled());
+        EXPECT_EQ(recordedTamList, std::vector<sai_object_id_t>({ other_tam }));
+
+        ASSERT_TRUE(gSwitchOrch->unregisterTamObject("HFTelOrch"));
+        EXPECT_TRUE(recordedTamList.empty());
+    }
+
     /* First SET for a port is not in m_sflowPortInfoMap; debug log must not deref end(). */
     TEST_F(SflowOrchTest, SflowSessionSetOnPortNotInMapDoesNotCrash)
     {

@@ -9,6 +9,7 @@
 #include "schema.h"
 #include <gtest/gtest.h>
 #include <memory>
+#include <set>
 
 extern sai_switch_api_t *sai_switch_api;
 
@@ -16,6 +17,59 @@ namespace hftelorch_test
 {
     using namespace std;
     using hftelorch_sai_wrap_ut::HFTelSaiHookGuard;
+
+    unique_ptr<SwitchOrch> makeSwitchOrch(
+        swss::DBConnector *app_db,
+        swss::DBConnector *config_db,
+        swss::DBConnector *state_db)
+    {
+        TableConnector state_switch_table(state_db, "SWITCH_CAPABILITY");
+        TableConnector conf_asic_sensors(config_db, CFG_ASIC_SENSORS_TABLE_NAME);
+        TableConnector app_switch_table(app_db, APP_SWITCH_TABLE_NAME);
+        vector<TableConnector> switch_tables = {conf_asic_sensors, app_switch_table};
+        return make_unique<SwitchOrch>(app_db, switch_tables, state_switch_table);
+    }
+
+    namespace tam_list_ut
+    {
+        sai_switch_api_t *pold_sai_switch_api = nullptr;
+        sai_switch_api_t ut_sai_switch_api{};
+        vector<sai_object_id_t> last_tam_list;
+
+        sai_status_t _ut_stub_sai_set_switch_attribute(
+            _In_ sai_object_id_t switch_id,
+            _In_ const sai_attribute_t *attr)
+        {
+            if (attr->id == SAI_SWITCH_ATTR_TAM_OBJECT_ID)
+            {
+                last_tam_list.assign(attr->value.objlist.list,
+                                     attr->value.objlist.list + attr->value.objlist.count);
+                return SAI_STATUS_SUCCESS;
+            }
+            return pold_sai_switch_api->set_switch_attribute(switch_id, attr);
+        }
+
+        void hook()
+        {
+            last_tam_list.clear();
+            ut_sai_switch_api = *sai_switch_api;
+            pold_sai_switch_api = sai_switch_api;
+            ut_sai_switch_api.set_switch_attribute = _ut_stub_sai_set_switch_attribute;
+            sai_switch_api = &ut_sai_switch_api;
+        }
+
+        void unhook()
+        {
+            sai_switch_api = pold_sai_switch_api;
+            pold_sai_switch_api = nullptr;
+        }
+
+        struct Guard
+        {
+            Guard() { hook(); }
+            ~Guard() { unhook(); }
+        };
+    }
 
     namespace constructor_ut
     {
@@ -275,8 +329,10 @@ namespace hftelorch_test
     class HFTelOrchConstructorTest : public ::testing::Test
     {
     protected:
+        shared_ptr<swss::DBConnector> m_app_db;
         shared_ptr<swss::DBConnector> m_config_db;
         shared_ptr<swss::DBConnector> m_state_db;
+        unique_ptr<SwitchOrch> m_switch_orch;
 
         void SetUp() override
         {
@@ -293,8 +349,10 @@ namespace hftelorch_test
 
             ASSERT_EQ(sai_switch_api->create_switch(&gSwitchId, 1, &attr), SAI_STATUS_SUCCESS);
 
+            m_app_db = make_shared<swss::DBConnector>("APPL_DB", 0);
             m_config_db = make_shared<swss::DBConnector>("CONFIG_DB", 0);
             m_state_db = make_shared<swss::DBConnector>("STATE_DB", 0);
+            m_switch_orch = makeSwitchOrch(m_app_db.get(), m_config_db.get(), m_state_db.get());
 
             constructor_ut::hookSaiSwitchApi();
         }
@@ -302,6 +360,7 @@ namespace hftelorch_test
         void TearDown() override
         {
             constructor_ut::unhookSaiSwitchApi();
+            m_switch_orch.reset();
 
             ASSERT_EQ(sai_switch_api->remove_switch(gSwitchId), SAI_STATUS_SUCCESS);
             gSwitchId = SAI_NULL_OBJECT_ID;
@@ -323,7 +382,7 @@ namespace hftelorch_test
 
         EXPECT_THROW(
             {
-                HFTelOrch orch(m_config_db.get(), m_state_db.get(), stel_tables);
+                HFTelOrch orch(m_config_db.get(), m_state_db.get(), stel_tables, m_switch_orch.get());
                 (void)orch;
             },
             runtime_error);
@@ -332,8 +391,10 @@ namespace hftelorch_test
     class HFTelOrchShutdownTest : public ::testing::Test
     {
     protected:
+        shared_ptr<swss::DBConnector> m_app_db;
         shared_ptr<swss::DBConnector> m_config_db;
         shared_ptr<swss::DBConnector> m_state_db;
+        unique_ptr<SwitchOrch> m_switch_orch;
 
         void SetUp() override
         {
@@ -350,12 +411,15 @@ namespace hftelorch_test
 
             ASSERT_EQ(sai_switch_api->create_switch(&gSwitchId, 1, &attr), SAI_STATUS_SUCCESS);
 
+            m_app_db = make_shared<swss::DBConnector>("APPL_DB", 0);
             m_config_db = make_shared<swss::DBConnector>("CONFIG_DB", 0);
             m_state_db = make_shared<swss::DBConnector>("STATE_DB", 0);
+            m_switch_orch = makeSwitchOrch(m_app_db.get(), m_config_db.get(), m_state_db.get());
         }
 
         void TearDown() override
         {
+            m_switch_orch.reset();
             ASSERT_EQ(sai_switch_api->remove_switch(gSwitchId), SAI_STATUS_SUCCESS);
             gSwitchId = SAI_NULL_OBJECT_ID;
 
@@ -374,8 +438,36 @@ namespace hftelorch_test
             CFG_HIGH_FREQUENCY_TELEMETRY_GROUP_TABLE_NAME,
         };
 
-        auto orch = make_unique<HFTelOrch>(m_config_db.get(), m_state_db.get(), stel_tables);
+        auto orch = make_unique<HFTelOrch>(m_config_db.get(), m_state_db.get(), stel_tables, m_switch_orch.get());
         orch.reset();
+    }
+
+    /*
+     * HFTel binds its TAM object through the SwitchOrch registry, so creating
+     * and destroying HFTelOrch keeps another owner's TAM object bound.
+     */
+    TEST_F(HFTelOrchShutdownTest, TamRegistryPreservesOtherOwners)
+    {
+        const vector<string> stel_tables = {
+            CFG_HIGH_FREQUENCY_TELEMETRY_PROFILE_TABLE_NAME,
+            CFG_HIGH_FREQUENCY_TELEMETRY_GROUP_TABLE_NAME,
+        };
+        const sai_object_id_t other_tam = 0x6b000000000abcULL;
+
+        tam_list_ut::Guard guard;
+        ASSERT_TRUE(m_switch_orch->registerTamObject("Other", other_tam));
+
+        auto orch = make_unique<HFTelOrch>(m_config_db.get(), m_state_db.get(), stel_tables, m_switch_orch.get());
+        const auto hftel_tam = orch->m_sai_tam_obj;
+        ASSERT_NE(hftel_tam, SAI_NULL_OBJECT_ID);
+        EXPECT_EQ(set<sai_object_id_t>(tam_list_ut::last_tam_list.begin(), tam_list_ut::last_tam_list.end()),
+                  set<sai_object_id_t>({other_tam, hftel_tam}));
+
+        orch.reset();
+        EXPECT_EQ(tam_list_ut::last_tam_list, vector<sai_object_id_t>({other_tam}));
+
+        ASSERT_TRUE(m_switch_orch->unregisterTamObject("Other"));
+        EXPECT_TRUE(tam_list_ut::last_tam_list.empty());
     }
 
     /*
@@ -410,7 +502,7 @@ namespace hftelorch_test
             CFG_HIGH_FREQUENCY_TELEMETRY_GROUP_TABLE_NAME,
         };
 
-        auto orch = make_unique<HFTelOrch>(m_config_db.get(), m_state_db.get(), stel_tables);
+        auto orch = make_unique<HFTelOrch>(m_config_db.get(), m_state_db.get(), stel_tables, m_switch_orch.get());
 
         EXPECT_EQ(orch->m_tel_type_mode, SAI_TAM_TEL_TYPE_MODE_SINGLE_TYPE);
         EXPECT_FALSE(orch->m_tel_type_supported_categories.empty());
