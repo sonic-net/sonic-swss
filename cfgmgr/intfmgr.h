@@ -60,6 +60,7 @@ private:
     bool isIntfCreated(const std::string &alias);
     bool isIntfChangeVrf(const std::string &alias, const std::string &vrfName);
     int getIntfIpCount(const std::string &alias);
+    bool hasGlobalIp(const std::string &alias, bool isV4);
     void buildIntfReplayList(void);
     void setWarmReplayDoneState();
 
@@ -77,6 +78,8 @@ private:
     void setSubIntfStateOk(const std::string &alias);
     void removeSubIntfState(const std::string &alias);
     void delIpv6LinkLocalNeigh(const std::string &alias);
+    bool getGlobalNeigh(const std::string &alias, bool isV4, std::vector<std::string> &neighbors);
+    void delGlobalNeigh(const std::string &alias, bool isV4);
 
     bool setIntfProxyArp(const std::string &alias, const std::string &proxy_arp);
     bool setIntfGratArp(const std::string &alias, const std::string &grat_arp);

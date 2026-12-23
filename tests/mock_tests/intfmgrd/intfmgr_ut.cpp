@@ -1,6 +1,7 @@
 #include "gtest/gtest.h"
 #include <iostream>
 #include <fstream>
+#include <sstream>
 #include <unistd.h>
 #include <sys/stat.h>
 #include "../mock_table.h"
@@ -17,10 +18,25 @@ extern swss::MacAddress gSagMacAddress;
 
 bool Ethernet0IPv6Set = false;
 bool FailBridgeFdbCommand = false;
+std::string AddrShowOutput = "";
+std::string NeighShowOutput = "";
+int FailNeighDelBatches = 0;
 
 int cb(const std::string &cmd, std::string &stdout){
     mockCallArgs.push_back(cmd);
     if (cmd == "sysctl -w net.ipv6.conf.\"Ethernet0\".disable_ipv6=0") Ethernet0IPv6Set = true;
+    else if (cmd.find(" address show dev ") != std::string::npos) {
+        stdout = AddrShowOutput;
+        return 0;
+    }
+    else if (cmd.find(" neigh show dev ") != std::string::npos) {
+        stdout = NeighShowOutput;
+        return 0;
+    }
+    else if (cmd.find("| /sbin/ip -force -batch -") != std::string::npos && FailNeighDelBatches > 0) {
+        FailNeighDelBatches--;
+        return 2;
+    }
     else if (cmd.find("/sbin/ip -6 address \"add\"") == 0) {
         return Ethernet0IPv6Set ? 0 : 2;
     }
@@ -71,8 +87,24 @@ namespace intfmgr_ut
             mockCallArgs.clear();
             callback = cb;
             FailBridgeFdbCommand = false;
+            AddrShowOutput = "";
+            NeighShowOutput = "";
+            FailNeighDelBatches = 0;
         }
     };
+
+    static std::vector<std::string> neighDelBatches()
+    {
+        std::vector<std::string> batches;
+        for (const auto &cmd : mockCallArgs)
+        {
+            if (cmd.find("| /sbin/ip -force -batch -") != std::string::npos)
+            {
+                batches.push_back(cmd);
+            }
+        }
+        return batches;
+    }
 
     static bool commandWasIssued(const std::string &needle)
     {
@@ -428,6 +460,140 @@ namespace intfmgr_ut
         mockCallArgs.clear();
         EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Vlan200"}, {{"static_anycast_gateway", "invalid"}}, SET_COMMAND));
         EXPECT_FALSE(commandWasIssued("bridge fdb"));
+    }
+
+    TEST_F(IntfMgrTest, testLastGlobalIpv6RemovalDeletesGlobalIpv6Neighbors)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+
+        NeighShowOutput =
+            "fc00::2 lladdr 00:11:22:33:44:55 router REACHABLE\n"
+            "2001:db8::2 lladdr 00:11:22:33:44:55 STALE\n"
+            "2001:db8::7 lladdr 00:11:22:33:44:66 PERMANENT\n"
+            "2001:db8::9 lladdr 00:11:22:33:44:77 extern_learn NOARP proto zebra\n"
+            "fe80::2 lladdr 00:11:22:33:44:55 router REACHABLE\n";
+
+        mockCallArgs.clear();
+        ASSERT_TRUE(intfmgr.doIntfAddrTask({"Ethernet4", "fc00::1/126"}, {}, DEL_COMMAND));
+
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address show dev \"Ethernet4\" scope global"));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -6 neigh show dev \"Ethernet4\""));
+        EXPECT_FALSE(commandWasIssued("/sbin/ip -4 "));
+        auto batches = neighDelBatches();
+        ASSERT_EQ(batches.size(), 1u);
+        EXPECT_EQ(batches[0], "printf '%s\\n' \"neigh del fc00::2 dev Ethernet4\" "
+                              "\"neigh del 2001:db8::2 dev Ethernet4\" | /sbin/ip -force -batch -");
+    }
+
+    TEST_F(IntfMgrTest, testLastGlobalIpv4RemovalDeletesGlobalIpv4Neighbors)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+
+        /* The remaining 169.254/16 address is reported as global but must not count as one */
+        AddrShowOutput =
+            "5: Ethernet4: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9100 state UP\n"
+            "    inet 169.254.0.1/16 scope global Ethernet4\n"
+            "       valid_lft forever preferred_lft forever\n";
+        NeighShowOutput =
+            "10.0.0.1 lladdr 00:11:22:33:44:55 REACHABLE\n"
+            "192.168.0.2 lladdr 00:11:22:33:44:55 STALE\n"
+            "192.168.0.7 lladdr 00:11:22:33:44:66 PERMANENT\n"
+            "169.254.0.2 lladdr 00:11:22:33:44:55 REACHABLE\n";
+
+        mockCallArgs.clear();
+        ASSERT_TRUE(intfmgr.doIntfAddrTask({"Ethernet4", "10.0.0.0/31"}, {}, DEL_COMMAND));
+
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -4 address show dev \"Ethernet4\" scope global"));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -4 neigh show dev \"Ethernet4\""));
+        EXPECT_FALSE(commandWasIssued("/sbin/ip -6 "));
+        auto batches = neighDelBatches();
+        ASSERT_EQ(batches.size(), 1u);
+        EXPECT_EQ(batches[0], "printf '%s\\n' \"neigh del 10.0.0.1 dev Ethernet4\" "
+                              "\"neigh del 192.168.0.2 dev Ethernet4\" | /sbin/ip -force -batch -");
+    }
+
+    TEST_F(IntfMgrTest, testNoNeighborCleanupWhileGlobalAddressOfFamilyRemains)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+
+        NeighShowOutput =
+            "fc00::2 lladdr 00:11:22:33:44:55 REACHABLE\n"
+            "10.0.0.1 lladdr 00:11:22:33:44:55 REACHABLE\n";
+
+        AddrShowOutput =
+            "5: Ethernet4: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9100 state UP\n"
+            "    inet6 2001:db8::1/64 scope global\n"
+            "       valid_lft forever preferred_lft forever\n";
+        mockCallArgs.clear();
+        ASSERT_TRUE(intfmgr.doIntfAddrTask({"Ethernet4", "fc00::1/126"}, {}, DEL_COMMAND));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address show dev \"Ethernet4\" scope global"));
+
+        AddrShowOutput =
+            "5: Ethernet4: <BROADCAST,MULTICAST,UP,LOWER_UP> mtu 9100 state UP\n"
+            "    inet 192.168.0.1/24 scope global Ethernet4\n"
+            "       valid_lft forever preferred_lft forever\n";
+        ASSERT_TRUE(intfmgr.doIntfAddrTask({"Ethernet4", "10.0.0.0/31"}, {}, DEL_COMMAND));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -4 address show dev \"Ethernet4\" scope global"));
+
+        EXPECT_FALSE(commandWasIssued("neigh show"));
+        EXPECT_TRUE(neighDelBatches().empty());
+    }
+
+    TEST_F(IntfMgrTest, testGlobalNeighborDeletionIsBatchedAndRetried)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+
+        for (int i = 1; i <= 2000; i++)
+        {
+            std::stringstream ip;
+            ip << "fc00::" << std::hex << i;
+            NeighShowOutput += ip.str() + " lladdr 00:11:22:33:44:55 REACHABLE\n";
+        }
+        FailNeighDelBatches = 1;
+
+        mockCallArgs.clear();
+        ASSERT_TRUE(intfmgr.doIntfAddrTask({"Ethernet4", "fc00::1/112"}, {}, DEL_COMMAND));
+
+        int neighShows = 0;
+        for (const auto &cmd : mockCallArgs)
+        {
+            if (cmd.find("/sbin/ip -6 neigh show dev \"Ethernet4\"") == 0)
+            {
+                neighShows++;
+            }
+        }
+        /* The failed batch triggers one re-read and retry, which succeeds */
+        EXPECT_EQ(neighShows, 2);
+
+        auto batches = neighDelBatches();
+        EXPECT_GT(batches.size(), 2u);
+
+        /* The mock reports every neighbor again on the retry, so each pass deletes all of them */
+        size_t deleted = 0;
+        for (const auto &batch : batches)
+        {
+            for (size_t pos = batch.find("\"neigh del "); pos != std::string::npos;
+                 pos = batch.find("\"neigh del ", pos + 1))
+            {
+                deleted++;
+            }
+        }
+        EXPECT_EQ(deleted, 2 * 2000u);
+    }
+
+    TEST_F(IntfMgrTest, testNoNeighborCleanupOnLinkLocalAddressRemoval)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+
+        NeighShowOutput = "fc00::2 lladdr 00:11:22:33:44:55 REACHABLE\n";
+
+        mockCallArgs.clear();
+        ASSERT_TRUE(intfmgr.doIntfAddrTask({"Ethernet4", "fe80::1/64"}, {}, DEL_COMMAND));
+        ASSERT_TRUE(intfmgr.doIntfAddrTask({"Ethernet4", "169.254.0.1/16"}, {}, DEL_COMMAND));
+
+        EXPECT_FALSE(commandWasIssued("address show dev \"Ethernet4\" scope global"));
+        EXPECT_FALSE(commandWasIssued("neigh show"));
+        EXPECT_TRUE(neighDelBatches().empty());
     }
 
 }

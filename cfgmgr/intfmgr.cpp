@@ -27,6 +27,8 @@ using namespace swss;
 
 #define LOOPBACK_DEFAULT_MTU_STR "65536"
 #define DEFAULT_MTU_STR 9100
+#define NEIGH_DEL_BATCH_SIZE 500
+#define NEIGH_DEL_MAX_ATTEMPTS 3
 extern MacAddress gMacAddress;
 extern MacAddress gSagMacAddress;
 
@@ -330,6 +332,49 @@ int IntfMgr::getIntfIpCount(const string &alias)
     }
 
     return std::stoi(res);
+}
+
+bool IntfMgr::hasGlobalIp(const string &alias, bool isV4)
+{
+    stringstream cmd;
+    string res;
+
+    // ip -4|-6 address show dev {{intf_name}} scope global
+    cmd << IP_CMD << (isV4 ? " -4" : " -6") << " address show dev " << shellquote(alias) << " scope global";
+
+    int ret = swss::exec(cmd.str(), res);
+    if (ret)
+    {
+        SWSS_LOG_ERROR("Command '%s' failed with rc %d", cmd.str().c_str(), ret);
+        return true;
+    }
+
+    /* 169.254/16 addresses are added without a scope, so the kernel reports them as global */
+    istringstream lines(res);
+    string line;
+    while (getline(lines, line))
+    {
+        istringstream fields(line);
+        string family, addr;
+        if (!(fields >> family >> addr) || family != (isV4 ? "inet" : "inet6"))
+        {
+            continue;
+        }
+
+        try
+        {
+            if (IpAddress(addr.substr(0, addr.find('/'))).getAddrScope() != IpAddress::AddrScope::LINK_SCOPE)
+            {
+                return true;
+            }
+        }
+        catch (const std::exception &)
+        {
+            return true;
+        }
+    }
+
+    return false;
 }
 
 void IntfMgr::buildIntfReplayList(void)
@@ -803,6 +848,95 @@ void IntfMgr::delIpv6LinkLocalNeigh(const string &alias)
     }
 }
 
+/* Global neighbors of the family, skipping PERMANENT (static) and NOARP entries as "ip neigh flush" does */
+bool IntfMgr::getGlobalNeigh(const string &alias, bool isV4, vector<string> &neighbors)
+{
+    stringstream cmd;
+    string res;
+
+    // ip -4|-6 neigh show dev {{intf_name}}
+    cmd << IP_CMD << (isV4 ? " -4" : " -6") << " neigh show dev " << shellquote(alias);
+    if (swss::exec(cmd.str(), res))
+    {
+        return false;
+    }
+
+    istringstream lines(res);
+    string line;
+    while (getline(lines, line))
+    {
+        istringstream fields(line);
+        string ipStr, token;
+        bool skip = !(fields >> ipStr);
+        while (!skip && fields >> token)
+        {
+            skip = (token == "PERMANENT" || token == "NOARP");
+        }
+
+        if (skip)
+        {
+            continue;
+        }
+
+        try
+        {
+            if (IpAddress(ipStr).getAddrScope() == IpAddress::AddrScope::LINK_SCOPE)
+            {
+                continue;
+            }
+        }
+        catch (const std::exception &)
+        {
+            continue;
+        }
+
+        neighbors.push_back(ipStr);
+    }
+
+    return true;
+}
+
+/*
+ * Delete the global neighbors of the given family on the interface. Stale neighbors
+ * keep the router interface referenced in orchagent. A batch can stop early if a
+ * neighbor is already gone, so re-read the remaining neighbors and retry.
+ */
+void IntfMgr::delGlobalNeigh(const string &alias, bool isV4)
+{
+    for (int attempt = 0; attempt < NEIGH_DEL_MAX_ATTEMPTS; attempt++)
+    {
+        vector<string> neighbors;
+        if (!getGlobalNeigh(alias, isV4, neighbors) || neighbors.empty())
+        {
+            return;
+        }
+
+        bool failed = false;
+        for (size_t i = 0; i < neighbors.size(); i += NEIGH_DEL_BATCH_SIZE)
+        {
+            stringstream batch;
+            string res;
+
+            batch << "printf '%s\\n'";
+            for (size_t j = i; j < neighbors.size() && j < i + NEIGH_DEL_BATCH_SIZE; j++)
+            {
+                batch << " " << shellquote("neigh del " + neighbors[j] + " dev " + alias);
+            }
+            batch << " | " << IP_CMD << " -force -batch -";
+
+            if (swss::exec(batch.str(), res))
+            {
+                failed = true;
+            }
+        }
+
+        if (!failed)
+        {
+            return;
+        }
+    }
+}
+
 bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
         vector<FieldValueTuple> data,
         const string& op)
@@ -1270,6 +1404,12 @@ bool IntfMgr::doIntfAddrTask(const vector<string>& keys,
     else if (op == DEL_COMMAND)
     {
         setIntfIp(alias, "del", ip_prefix);
+
+        if (ip_prefix.getIp().getAddrScope() != IpAddress::AddrScope::LINK_SCOPE &&
+            !hasGlobalIp(alias, ip_prefix.isV4()))
+        {
+            delGlobalNeigh(alias, ip_prefix.isV4());
+        }
 
         if (!ip_prefix.isV4() && ip_prefix.getIp().getAddrScope() == IpAddress::AddrScope::LINK_SCOPE)
         {
