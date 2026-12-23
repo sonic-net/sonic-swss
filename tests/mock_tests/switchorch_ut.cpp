@@ -1,3 +1,5 @@
+#include <algorithm>
+
 #define private public // make Directory::m_values available to clean it.
 #include "directory.h"
 #undef private
@@ -9,6 +11,7 @@
 #include "mock_table.h"
 #include "mock_response_publisher.h"
 #include "switchorch.h"
+#include "mock_sai_capability_wrap.h"
 
 extern void on_switch_asic_sdk_health_event(sai_object_id_t switch_id,
                                             sai_switch_asic_sdk_health_severity_t severity,
@@ -16,6 +19,13 @@ extern void on_switch_asic_sdk_health_event(sai_object_id_t switch_id,
                                             sai_switch_asic_sdk_health_category_t category,
                                             sai_switch_health_data_t data,
                                             const sai_u8_list_t description);
+
+// Provided by the linker (--wrap), see the tests_LDFLAGS in Makefile.am
+extern "C" sai_status_t __real_sai_query_attribute_enum_values_capability(
+    _In_ sai_object_id_t switch_id,
+    _In_ sai_object_type_t object_type,
+    _In_ sai_attr_id_t attr_id,
+    _Inout_ sai_s32_list_t *enum_values_capability);
 
 namespace switchorch_test
 {
@@ -35,6 +45,48 @@ namespace switchorch_test
     set<sai_switch_asic_sdk_health_category_t> _ut_stub_asic_sdk_health_event_passed_categories;
 
     bool _ut_reg_event_unsupported;
+
+    // Categories reported by the stubbed enum values capability query, as integers to allow unknown values
+    vector<int32_t> _ut_stub_supported_asic_sdk_health_categories;
+    sai_status_t _ut_stub_query_asic_sdk_health_categories_status;
+    uint32_t _ut_stub_query_asic_sdk_health_categories_call_count;
+
+    sai_status_t _ut_stub_query_attribute_enum_values_capability(
+        _In_ sai_object_id_t switch_id,
+        _In_ sai_object_type_t object_type,
+        _In_ sai_attr_id_t attr_id,
+        _Inout_ sai_s32_list_t *enum_values_capability)
+    {
+        if (object_type == SAI_OBJECT_TYPE_SWITCH &&
+            (attr_id == SAI_SWITCH_ATTR_REG_FATAL_SWITCH_ASIC_SDK_HEALTH_CATEGORY ||
+             attr_id == SAI_SWITCH_ATTR_REG_WARNING_SWITCH_ASIC_SDK_HEALTH_CATEGORY ||
+             attr_id == SAI_SWITCH_ATTR_REG_NOTICE_SWITCH_ASIC_SDK_HEALTH_CATEGORY))
+        {
+            _ut_stub_query_asic_sdk_health_categories_call_count++;
+
+            if (_ut_stub_query_asic_sdk_health_categories_status != SAI_STATUS_SUCCESS)
+            {
+                return _ut_stub_query_asic_sdk_health_categories_status;
+            }
+
+            const auto count = static_cast<uint32_t>(_ut_stub_supported_asic_sdk_health_categories.size());
+
+            // Report the required count when the buffer is too small
+            if (enum_values_capability->count < count)
+            {
+                enum_values_capability->count = count;
+                return SAI_STATUS_BUFFER_OVERFLOW;
+            }
+
+            enum_values_capability->count = count;
+            copy(_ut_stub_supported_asic_sdk_health_categories.begin(),
+                 _ut_stub_supported_asic_sdk_health_categories.end(),
+                 enum_values_capability->list);
+            return SAI_STATUS_SUCCESS;
+        }
+
+        return __real_sai_query_attribute_enum_values_capability(switch_id, object_type, attr_id, enum_values_capability);
+    }
 
     bool _ut_create_switch_tunnel_called;
     bool _ut_create_switch_tunnel_has_security_attr;
@@ -170,6 +222,17 @@ namespace switchorch_test
             m_state_db = make_shared<swss::DBConnector>("STATE_DB", 0);
 
             _ut_reg_event_unsupported = false;
+
+            // By default the ASIC supports all the ASIC/SDK health event categories
+            _ut_stub_supported_asic_sdk_health_categories = {
+                SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_SW,
+                SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_FW,
+                SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_CPU_HW,
+                SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW};
+            _ut_stub_query_asic_sdk_health_categories_status = SAI_STATUS_SUCCESS;
+            _ut_stub_query_asic_sdk_health_categories_call_count = 0;
+            sai_enum_cap_ut::setEnumValuesCapabilityOverride(_ut_stub_query_attribute_enum_values_capability);
+
             _ut_create_switch_tunnel_called = false;
             _ut_create_switch_tunnel_has_security_attr = false;
             _ut_vxlan_switch_attrs_set.clear();
@@ -255,6 +318,8 @@ namespace switchorch_test
             ::testing_db::reset();
 
             _ut_stub_asic_sdk_health_event_category_sets.clear();
+
+            sai_enum_cap_ut::clearEnumValuesCapabilityOverride();
 
             gDirectory.m_values.clear();
 
@@ -441,6 +506,14 @@ namespace switchorch_test
         static_cast<Orch *>(gSwitchOrch)->doTask();
         ASSERT_EQ(_ut_stub_asic_sdk_health_event_category_sets[SAI_SWITCH_ATTR_REG_FATAL_SWITCH_ASIC_SDK_HEALTH_CATEGORY], empty_category);
         ASSERT_EQ(_ut_stub_asic_sdk_health_event_call_count, call_count);
+
+        // case: unsupported severity, remove the suppression. Nothing is queried or registered.
+        entries.push_back({"warning", "DEL", {}});
+        consumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gSwitchOrch)->doTask();
+        ASSERT_EQ(_ut_stub_asic_sdk_health_event_call_count, call_count);
+        ASSERT_EQ(_ut_stub_query_asic_sdk_health_categories_call_count, 0u);
     }
 
     TEST_F(SwitchOrchTest, SwitchOrchTestHandleEvent)
@@ -453,6 +526,282 @@ namespace switchorch_test
     {
         sai_timespec_t timestamp = {.tv_sec = 172479515853275099, .tv_nsec = 538710245};
         checkAsicSdkHealthEvent(timestamp);
+    }
+
+    static set<sai_switch_asic_sdk_health_category_t> registeredCategories(sai_switch_attr_t severity_attr)
+    {
+        return _ut_stub_asic_sdk_health_event_category_sets[severity_attr];
+    }
+
+    TEST_F(SwitchOrchTest, SwitchOrchTestRegisterSupportedCategoriesOnly)
+    {
+        // The ASIC only supports the ASIC HW category
+        _ut_stub_supported_asic_sdk_health_categories = {SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW};
+        _ut_stub_asic_sdk_health_event_check_all = true;
+
+        const set<sai_switch_asic_sdk_health_category_t> asic_hw_only({SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW});
+        const set<sai_switch_asic_sdk_health_category_t> empty_category;
+
+        auto call_count = _ut_stub_asic_sdk_health_event_call_count;
+
+        _hook_sai_apis();
+        initSwitchOrch();
+
+        // Only the supported category is registered on every severity when nothing is suppressed
+        call_count += 3;
+        ASSERT_EQ(_ut_stub_asic_sdk_health_event_call_count, call_count);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_FATAL_SWITCH_ASIC_SDK_HEALTH_CATEGORY), asic_hw_only);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_WARNING_SWITCH_ASIC_SDK_HEALTH_CATEGORY), asic_hw_only);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_NOTICE_SWITCH_ASIC_SDK_HEALTH_CATEGORY), asic_hw_only);
+
+        auto consumer = dynamic_cast<Consumer *>(gSwitchOrch->getExecutor(CFG_SUPPRESS_ASIC_SDK_HEALTH_EVENT_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+
+        // Suppressing a category which is not supported does not change the registration
+        entries.push_back({"fatal", "SET", {{"categories", "software,firmware,cpu_hw"}}});
+        consumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gSwitchOrch)->doTask();
+        call_count++;
+        ASSERT_EQ(_ut_stub_asic_sdk_health_event_call_count, call_count);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_FATAL_SWITCH_ASIC_SDK_HEALTH_CATEGORY), asic_hw_only);
+
+        // Suppressing the supported category leaves nothing to be notified
+        entries.push_back({"warning", "SET", {{"categories", "asic_hw"}}});
+        consumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gSwitchOrch)->doTask();
+        call_count++;
+        ASSERT_EQ(_ut_stub_asic_sdk_health_event_call_count, call_count);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_WARNING_SWITCH_ASIC_SDK_HEALTH_CATEGORY), empty_category);
+
+        // Removing the suppression registers the supported category again
+        entries.push_back({"warning", "DEL", {}});
+        consumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gSwitchOrch)->doTask();
+        call_count++;
+        ASSERT_EQ(_ut_stub_asic_sdk_health_event_call_count, call_count);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_WARNING_SWITCH_ASIC_SDK_HEALTH_CATEGORY), asic_hw_only);
+
+        _unhook_sai_apis();
+    }
+
+    TEST_F(SwitchOrchTest, SwitchOrchTestRegisterCategoriesPartiallySupported)
+    {
+        _ut_stub_supported_asic_sdk_health_categories = {
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_FW,
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW};
+        _ut_stub_asic_sdk_health_event_check_all = true;
+
+        Table suppressAsicSdkHealthEventTable = Table(m_config_db.get(), CFG_SUPPRESS_ASIC_SDK_HEALTH_EVENT_NAME);
+        suppressAsicSdkHealthEventTable.set("notice", {{"categories", "firmware,software"}});
+
+        _hook_sai_apis();
+        initSwitchOrch();
+
+        // The suppressed categories are removed from the supported ones, and only those are registered
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_FATAL_SWITCH_ASIC_SDK_HEALTH_CATEGORY),
+                  set<sai_switch_asic_sdk_health_category_t>({SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_FW,
+                                                              SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW}));
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_NOTICE_SWITCH_ASIC_SDK_HEALTH_CATEGORY),
+                  set<sai_switch_asic_sdk_health_category_t>({SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW}));
+
+        _unhook_sai_apis();
+    }
+
+    TEST_F(SwitchOrchTest, SwitchOrchTestSupportedCategoriesBiggerThanDefaultBuffer)
+    {
+        // More values than SONiC knows: the first query overflows and the unknown values are ignored
+        _ut_stub_supported_asic_sdk_health_categories = {
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_SW,
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_FW,
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_CPU_HW,
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW,
+            98,
+            99};
+        _ut_stub_asic_sdk_health_event_check_all = true;
+
+        _hook_sai_apis();
+        initSwitchOrch();
+
+        const set<sai_switch_asic_sdk_health_category_t> all_categories({
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_SW,
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_FW,
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_CPU_HW,
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW});
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_FATAL_SWITCH_ASIC_SDK_HEALTH_CATEGORY), all_categories);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_WARNING_SWITCH_ASIC_SDK_HEALTH_CATEGORY), all_categories);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_NOTICE_SWITCH_ASIC_SDK_HEALTH_CATEGORY), all_categories);
+
+        _unhook_sai_apis();
+    }
+
+    TEST_F(SwitchOrchTest, SwitchOrchTestRegisterNoCategoryIfSupportUnknown)
+    {
+        // The query fails, nothing is registered
+        _ut_stub_query_asic_sdk_health_categories_status = SAI_STATUS_FAILURE;
+        _ut_stub_asic_sdk_health_event_check_all = true;
+
+        auto call_count = _ut_stub_asic_sdk_health_event_call_count;
+
+        _hook_sai_apis();
+        initSwitchOrch();
+
+        ASSERT_EQ(_ut_stub_asic_sdk_health_event_call_count, call_count);
+
+        auto consumer = dynamic_cast<Consumer *>(gSwitchOrch->getExecutor(CFG_SUPPRESS_ASIC_SDK_HEALTH_EVENT_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"fatal", "SET", {{"categories", "software"}}});
+        entries.push_back({"warning", "DEL", {}});
+        consumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gSwitchOrch)->doTask();
+
+        ASSERT_EQ(_ut_stub_asic_sdk_health_event_call_count, call_count);
+        ASSERT_TRUE(_ut_stub_asic_sdk_health_event_category_sets.empty());
+
+        // The capability of the attributes is not affected: the events can still be received
+        string value;
+        gSwitchOrch->m_switchTable.hget("switch", SWITCH_CAPABILITY_TABLE_ASIC_SDK_HEALTH_EVENT_CAPABLE, value);
+        ASSERT_EQ(value, "true");
+
+        _unhook_sai_apis();
+    }
+
+    TEST_F(SwitchOrchTest, SwitchOrchTestRegisterNoCategoryIfNoneSupported)
+    {
+        // The SAI reports no supported category
+        _ut_stub_supported_asic_sdk_health_categories.clear();
+        _ut_stub_asic_sdk_health_event_check_all = true;
+
+        auto call_count = _ut_stub_asic_sdk_health_event_call_count;
+
+        _hook_sai_apis();
+        initSwitchOrch();
+
+        ASSERT_EQ(_ut_stub_asic_sdk_health_event_call_count, call_count);
+        ASSERT_TRUE(_ut_stub_asic_sdk_health_event_category_sets.empty());
+
+        _unhook_sai_apis();
+    }
+
+    static void checkAllCategoriesRegisteredIfQueryUnavailable(SwitchOrchTest &test, sai_status_t query_status)
+    {
+        _ut_stub_query_asic_sdk_health_categories_status = query_status;
+        _ut_stub_asic_sdk_health_event_check_all = true;
+
+        const set<sai_switch_asic_sdk_health_category_t> all_categories({
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_SW,
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_FW,
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_CPU_HW,
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW});
+
+        auto call_count = _ut_stub_asic_sdk_health_event_call_count;
+
+        _hook_sai_apis();
+        test.initSwitchOrch();
+
+        // The SAI cannot report the supported categories, all the categories known to SONiC are registered
+        call_count += 3;
+        ASSERT_EQ(_ut_stub_asic_sdk_health_event_call_count, call_count);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_FATAL_SWITCH_ASIC_SDK_HEALTH_CATEGORY), all_categories);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_WARNING_SWITCH_ASIC_SDK_HEALTH_CATEGORY), all_categories);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_NOTICE_SWITCH_ASIC_SDK_HEALTH_CATEGORY), all_categories);
+
+        _unhook_sai_apis();
+    }
+
+    TEST_F(SwitchOrchTest, SwitchOrchTestRegisterAllCategoriesIfQueryNotImplemented)
+    {
+        checkAllCategoriesRegisteredIfQueryUnavailable(*this, SAI_STATUS_NOT_IMPLEMENTED);
+    }
+
+    TEST_F(SwitchOrchTest, SwitchOrchTestRegisterAllCategoriesIfQueryNotSupported)
+    {
+        checkAllCategoriesRegisteredIfQueryUnavailable(*this, SAI_STATUS_NOT_SUPPORTED);
+    }
+
+    TEST_F(SwitchOrchTest, SwitchOrchTestSupportedCategoriesCachedAfterSuccess)
+    {
+        _ut_stub_supported_asic_sdk_health_categories = {
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_FW,
+            SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW};
+        _ut_stub_asic_sdk_health_event_check_all = true;
+
+        _hook_sai_apis();
+        initSwitchOrch();
+
+        // One query per severity at init
+        ASSERT_EQ(_ut_stub_query_asic_sdk_health_categories_call_count, 3u);
+
+        // The query would fail now, but the later updates do not depend on it
+        _ut_stub_query_asic_sdk_health_categories_status = SAI_STATUS_FAILURE;
+
+        auto consumer = dynamic_cast<Consumer *>(gSwitchOrch->getExecutor(CFG_SUPPRESS_ASIC_SDK_HEALTH_EVENT_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+
+        entries.push_back({"fatal", "SET", {{"categories", "firmware"}}});
+        consumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gSwitchOrch)->doTask();
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_FATAL_SWITCH_ASIC_SDK_HEALTH_CATEGORY),
+                  set<sai_switch_asic_sdk_health_category_t>({SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW}));
+
+        entries.push_back({"fatal", "DEL", {}});
+        consumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gSwitchOrch)->doTask();
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_FATAL_SWITCH_ASIC_SDK_HEALTH_CATEGORY),
+                  set<sai_switch_asic_sdk_health_category_t>({SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_FW,
+                                                              SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW}));
+
+        ASSERT_EQ(_ut_stub_query_asic_sdk_health_categories_call_count, 3u);
+
+        _unhook_sai_apis();
+    }
+
+    TEST_F(SwitchOrchTest, SwitchOrchTestSupportedCategoriesQueriedAgainAfterFailure)
+    {
+        _ut_stub_query_asic_sdk_health_categories_status = SAI_STATUS_FAILURE;
+        _ut_stub_asic_sdk_health_event_check_all = true;
+
+        _hook_sai_apis();
+        initSwitchOrch();
+
+        // The query failed at init: nothing is registered
+        ASSERT_EQ(_ut_stub_query_asic_sdk_health_categories_call_count, 3u);
+        ASSERT_TRUE(_ut_stub_asic_sdk_health_event_category_sets.empty());
+
+        // The query is retried on the next update, and the registration follows once it succeeds
+        _ut_stub_query_asic_sdk_health_categories_status = SAI_STATUS_SUCCESS;
+
+        auto consumer = dynamic_cast<Consumer *>(gSwitchOrch->getExecutor(CFG_SUPPRESS_ASIC_SDK_HEALTH_EVENT_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+
+        entries.push_back({"fatal", "SET", {{"categories", "firmware"}}});
+        consumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gSwitchOrch)->doTask();
+        ASSERT_EQ(_ut_stub_query_asic_sdk_health_categories_call_count, 4u);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_FATAL_SWITCH_ASIC_SDK_HEALTH_CATEGORY),
+                  set<sai_switch_asic_sdk_health_category_t>({SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_SW,
+                                                              SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_CPU_HW,
+                                                              SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW}));
+
+        // The result is cached by the successful query
+        entries.push_back({"fatal", "DEL", {}});
+        consumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gSwitchOrch)->doTask();
+        ASSERT_EQ(_ut_stub_query_asic_sdk_health_categories_call_count, 4u);
+        ASSERT_EQ(registeredCategories(SAI_SWITCH_ATTR_REG_FATAL_SWITCH_ASIC_SDK_HEALTH_CATEGORY),
+                  set<sai_switch_asic_sdk_health_category_t>({SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_SW,
+                                                              SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_FW,
+                                                              SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_CPU_HW,
+                                                              SAI_SWITCH_ASIC_SDK_HEALTH_CATEGORY_ASIC_HW}));
+
+        _unhook_sai_apis();
     }
 
     TEST_F(SwitchOrchTest, VxlanSportSecurityCapabilityCheck)
