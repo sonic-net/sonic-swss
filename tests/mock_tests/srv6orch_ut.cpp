@@ -906,4 +906,34 @@ TEST_F(Srv6OrchMySidTest, SaiRemoveFailureRetriesWithoutDoubleCleanup)
     EXPECT_TRUE(pending.empty());
 }
 
+TEST_F(Srv6OrchMySidTest, DuplicateCfgMySidSetUpdatesInPlaceAndDeletesCleanly)
+{
+    const string locator = "loc1";
+    const string cfg_key = locator + "|fc00:0:1:1::/64";
+    const string app_key = "32:16:16:0:fc00:0:1:1::";
+
+    addLocatorConfig(locator);
+
+    EXPECT_CALL(*mock_sai_tunnel_api, create_tunnel(_, _, _, _)).Times(2);
+    EXPECT_CALL(*mock_sai_tunnel_api, remove_tunnel(_)).Times(2);
+
+    runCfgMySidTask(cfg_key, {{"decap_dscp_mode", "uniform"}});
+    runAppMySidTask(app_key, "un", "default", "");
+
+    runCfgMySidTask(cfg_key, {{"decap_dscp_mode", "pipe"}});
+    runAppMySidTask(app_key, "un", "default", "");
+
+    runCfgMySidTask(cfg_key, {}, false);
+    runAppMySidTask(app_key, "un", "default", "");
+}
+
+TEST_F(Srv6OrchMySidTest, CacheRefreshClearsStaleEntries)
+{
+    runCfgMySidTask("loc1|fc00:0:1:10::/64", {{"decap_dscp_mode", "uniform"}});
+
+    EXPECT_CALL(*mock_sai_tunnel_api, create_tunnel(_, _, _, _)).Times(0);
+    runAppMySidTask("32:16:16:0:fc00:0:1:11::", "un", "default", "");
+    runAppMySidTask("32:16:16:0:fc00:0:1:10::", "un", "default", "");
+}
+
 } // namespace srv6orch_test
