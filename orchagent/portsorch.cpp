@@ -7702,7 +7702,7 @@ bool PortsOrch::removeVlan(Port vlan)
     /* If STP instance is associated with VLAN remove VLAN from STP before deletion */
     if(vlan.m_stp_id != -1)
     {
-        gStpOrch->removeVlanFromStpInstance(vlan.m_alias, 0);
+        gStpOrch->removeVlanFromStpInstance(vlan.m_alias);
     }
 
     sai_status_t status = sai_vlan_api->remove_vlan(vlan.m_vlan_info.vlan_oid);
