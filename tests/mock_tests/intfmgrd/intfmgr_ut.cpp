@@ -1,5 +1,5 @@
 #include "gtest/gtest.h"
-#include <algorithm>
+#include <chrono>
 #include <iostream>
 #include <fstream>
 #include <unistd.h>
@@ -24,17 +24,13 @@ static bool SubIntfIpv6Enabled = false;
 
 int cb(const std::string &cmd, std::string &stdout){
     mockCallArgs.push_back(cmd);
-    if (cmd == "sysctl -w net.ipv6.conf.\"Ethernet0\".disable_ipv6=0") Ethernet0IPv6Set = true;
+    if (cmd == "sysctl -w net/ipv6/conf/\"Ethernet0\"/disable_ipv6=0") Ethernet0IPv6Set = true;
     else if (cmd.find("/sbin/ip -6 address \"add\"") == 0) {
         return Ethernet0IPv6Set ? 0 : 2;
     }
     else if (cmd.find("/sbin/ip -6 address \"replace\"") == 0) {
-        if (FailIpv6Recovery ||
-            (cmd.find("dev \"Po1.10\"") != std::string::npos && !SubIntfIpv6Enabled))
-        {
-            return 2;
-        }
-        return 0;
+        const bool disabledSubIntf = cmd.find("dev \"Po1.10\"") != std::string::npos && !SubIntfIpv6Enabled;
+        return FailIpv6Recovery || disabledSubIntf ? 2 : 0;
     }
     else if (cmd == "/sbin/ip link set \"Po1.10\" mtu \"9100\""){
         return FailSubIntfMtu ? 2 : 0;
@@ -96,15 +92,7 @@ namespace intfmgr_ut
 
         static ::Consumer *findConsumer(swss::IntfMgr &intfmgr, const std::string &table)
         {
-            for (auto *selectable : intfmgr.getSelectables())
-            {
-                auto *consumer = dynamic_cast<::Consumer *>(selectable);
-                if (consumer && consumer->getTableName() == table)
-                {
-                    return consumer;
-                }
-            }
-            return nullptr;
+            return dynamic_cast<::Consumer *>(intfmgr.getConsumerBase(table));
         }
     };
 
@@ -167,10 +155,7 @@ namespace intfmgr_ut
         values.clear();
         values.emplace_back("vrf", "");
         intfmgr.m_stateIntfTable.set("Ethernet0", values, "SET", "");
-        /* Set Ipv6 prefix */
-        const std::vector<std::string>& keys = {"Ethernet0", "2001::8/64"};
-        const std::vector<swss::FieldValueTuple> data;
-        intfmgr.doIntfAddrTask(keys, data, "SET");
+        intfmgr.doIntfAddrTask("Ethernet0", "2001::8/64", SET_COMMAND);
         int ip_cmd_called = 0;
         for (auto cmd : mockCallArgs){
             if (cmd.find("/sbin/ip -6 address \"add\"") == 0){
@@ -191,10 +176,7 @@ namespace intfmgr_ut
         values.clear();
         values.emplace_back("vrf", "");
         intfmgr.m_stateIntfTable.set("Ethernet0", values, "SET", "");
-        /* Set Ipv6 prefix */
-        const std::vector<std::string>& keys = {"Ethernet0", "2001::8/64"};
-        const std::vector<swss::FieldValueTuple> data;
-        intfmgr.doIntfAddrTask(keys, data, "SET");
+        intfmgr.doIntfAddrTask("Ethernet0", "2001::8/64", SET_COMMAND);
         int ip_cmd_called = 0;
         for (auto cmd : mockCallArgs){
             if (cmd.find("/sbin/ip -6 address \"add\"") == 0){
@@ -234,18 +216,9 @@ namespace intfmgr_ut
         values.emplace_back("vrf", "");
         intfmgr.m_stateIntfTable.set("Ethernet0", values, "SET", "");
 
-        /* Add an IPv6 link-local address via doIntfAddrTask to populate the cache */
-        const std::vector<std::string> llKeys = {"Ethernet0", "fe80::1/64"};
-        const std::vector<swss::FieldValueTuple> emptyData;
-        intfmgr.doIntfAddrTask(llKeys, emptyData, "SET");
-
-        /* Also add a global IPv6 address — this should NOT be replayed */
-        const std::vector<std::string> globalKeys = {"Ethernet0", "2001::8/64"};
-        intfmgr.doIntfAddrTask(globalKeys, emptyData, "SET");
-
-        /* Also add an IPv4 address — this should NOT be replayed */
-        const std::vector<std::string> ipv4Keys = {"Ethernet0", "10.0.0.1/31"};
-        intfmgr.doIntfAddrTask(ipv4Keys, emptyData, "SET");
+        intfmgr.doIntfAddrTask("Ethernet0", "fe80::1/64", SET_COMMAND);
+        intfmgr.doIntfAddrTask("Ethernet0", "2001::8/64", SET_COMMAND);
+        intfmgr.doIntfAddrTask("Ethernet0", "10.0.0.1/31", SET_COMMAND);
 
         mockCallArgs.clear();
 
@@ -281,7 +254,7 @@ namespace intfmgr_ut
         ASSERT_EQ(ipv4_add_called, 0);
 
         /* Now delete the link-local address and verify it is no longer replayed */
-        intfmgr.doIntfAddrTask(llKeys, emptyData, "DEL");
+        intfmgr.doIntfAddrTask("Ethernet0", "fe80::1/64", DEL_COMMAND);
         ASSERT_EQ(intfmgr.m_intfLLAddresses.count("Ethernet0"), 0u);
 
         mockCallArgs.clear();
@@ -311,10 +284,7 @@ namespace intfmgr_ut
         values.emplace_back("vrf", "");
         intfmgr.m_stateIntfTable.set("Ethernet0", values, "SET", "");
 
-        /* Add an IPv6 link-local address via doIntfAddrTask to populate the cache */
-        const std::vector<std::string> llKeys = {"Ethernet0", "fe80::1/64"};
-        const std::vector<swss::FieldValueTuple> emptyData;
-        intfmgr.doIntfAddrTask(llKeys, emptyData, "SET");
+        intfmgr.doIntfAddrTask("Ethernet0", "fe80::1/64", SET_COMMAND);
 
         mockCallArgs.clear();
 
@@ -336,15 +306,17 @@ namespace intfmgr_ut
 
     TEST_F(IntfMgrTest, RestoreIpv6AfterCoalescedPortMtuUpdates)
     {
+        swss::Table cfgIntfTable(m_config_db.get(), CFG_INTF_TABLE_NAME);
+        cfgIntfTable.set("Ethernet0|2001:db8::1/64", {{"NULL", "NULL"}});
+        cfgIntfTable.set("Ethernet0|192.0.2.1/24", {{"NULL", "NULL"}});
+        cfgIntfTable.set("Ethernet4|2001:db8::2/64", {{"NULL", "NULL"}});
         swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
         auto *consumer = findConsumer(intfmgr, STATE_PORT_TABLE_NAME);
         ASSERT_NE(consumer, nullptr);
-        intfmgr.m_cfgIntfTable.set("Ethernet0|2001:db8::1/64", {{"NULL", "NULL"}});
-        intfmgr.m_cfgIntfTable.set("Ethernet0|192.0.2.1/24", {{"NULL", "NULL"}});
-        intfmgr.m_cfgIntfTable.set("Ethernet4|2001:db8::2/64", {{"NULL", "NULL"}});
         intfmgr.m_statePortTable.set("Ethernet0", {{"state", "ok"}});
         intfmgr.m_stateIntfTable.set("Ethernet0", {{"vrf", ""}});
         mockCallArgs.clear();
+        testing_db::resetOperationCounters();
 
         consumer->addToSync({"Ethernet0", SET_COMMAND, {{"mtu", "1279"}}});
         intfmgr.doTask(*consumer);
@@ -359,64 +331,149 @@ namespace intfmgr_ut
         ASSERT_EQ(mockCallArgs.size(), 1u);
         EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address \"replace\" \"2001:db8::1/64\""));
         EXPECT_TRUE(commandWasIssued("dev \"Ethernet0\""));
+        EXPECT_EQ(testing_db::getTableGetCount(CFG_INTF_TABLE_NAME), 1u);
+
+        // portsyncd includes the same MTU in each carrier-only notification.
+        for (const auto *status : {"down", "up"})
+        {
+            const std::vector<swss::FieldValueTuple> fields = {
+                {"state", "ok"}, {"netdev_oper_status", status}, {"admin_status", "up"}, {"mtu", "1280"}};
+            intfmgr.m_statePortTable.set("Ethernet0", fields);
+            consumer->addToSync({"Ethernet0", SET_COMMAND, fields});
+            intfmgr.doTask(*consumer);
+        }
+        EXPECT_EQ(testing_db::getTableGetCount(CFG_INTF_TABLE_NAME), 3u);
+        for (const auto &table : {CFG_INTF_TABLE_NAME, CFG_LAG_INTF_TABLE_NAME,
+                                  CFG_VLAN_SUB_INTF_TABLE_NAME, CFG_VOQ_INBAND_INTERFACE_TABLE_NAME})
+        {
+            EXPECT_EQ(testing_db::getTableGetKeysCount(table), 0u);
+        }
     }
 
-    TEST_F(IntfMgrTest, RetryMtuEventAfterIpv6RecoveryFails)
+    TEST_F(IntfMgrTest, TimerRetriesIpv6RecoveryForQuietLag)
     {
+        swss::Table cfgLagIntfTable(m_config_db.get(), CFG_LAG_INTF_TABLE_NAME);
+        cfgLagIntfTable.set("PortChannel1|2001:db8::1/64", {{"NULL", "NULL"}});
+        cfgLagIntfTable.set("PortChannel2|2001:db8::2/64", {{"NULL", "NULL"}});
         swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
-        auto *consumer = findConsumer(intfmgr, STATE_PORT_TABLE_NAME);
-        ASSERT_NE(consumer, nullptr);
-        intfmgr.m_cfgIntfTable.set("Ethernet0|2001:db8::1/64", {{"NULL", "NULL"}});
-        intfmgr.m_statePortTable.set("Ethernet0", {{"state", "ok"}});
-        intfmgr.m_stateIntfTable.set("Ethernet0", {{"vrf", ""}});
-
+        auto *lagConsumer = findConsumer(intfmgr, STATE_LAG_TABLE_NAME);
+        auto *portConsumer = findConsumer(intfmgr, STATE_PORT_TABLE_NAME);
+        ASSERT_NE(lagConsumer, nullptr);
+        ASSERT_NE(portConsumer, nullptr);
+        const auto start = std::chrono::steady_clock::now();
+        intfmgr.runMtuRetries(start);
         FailIpv6Recovery = true;
-        consumer->addToSync({"Ethernet0", SET_COMMAND, {{"mtu", "9100"}}});
-        intfmgr.doTask(*consumer);
-        EXPECT_EQ(consumer->m_toSync.size(), 1u);
+        for (const auto &alias : {"PortChannel1", "PortChannel2"})
+        {
+            intfmgr.m_stateLagTable.set(alias, {{"state", "ok"}, {"mtu", "9100"}});
+            intfmgr.m_stateIntfTable.set(alias, {{"vrf", ""}});
+            lagConsumer->addToSync({alias, SET_COMMAND, {{"mtu", "9100"}}});
+        }
+        intfmgr.doTask(*lagConsumer);
+        EXPECT_TRUE(lagConsumer->m_toSync.empty());
         std::vector<swss::FieldValueTuple> row;
-        EXPECT_FALSE(intfmgr.m_stateIntfTable.get("Ethernet0|2001:db8::1/64", row));
+        EXPECT_FALSE(intfmgr.m_stateIntfTable.get("PortChannel1|2001:db8::1/64", row));
 
+        // PortChannel2 drops below the minimum again before its next notification.
+        intfmgr.m_stateLagTable.hset("PortChannel2", "mtu", "1279");
         FailIpv6Recovery = false;
         mockCallArgs.clear();
-        intfmgr.doTask(*consumer);
-        EXPECT_TRUE(consumer->m_toSync.empty());
-        EXPECT_TRUE(intfmgr.m_stateIntfTable.get("Ethernet0|2001:db8::1/64", row));
+        portConsumer->addToSync({"Ethernet0", SET_COMMAND, {{"mtu", "9100"}}});
+        intfmgr.doTask(*portConsumer);
+        intfmgr.runMtuRetries(start + std::chrono::milliseconds(500));
+        EXPECT_FALSE(intfmgr.m_stateIntfTable.get("PortChannel1|2001:db8::1/64", row));
+        intfmgr.runMtuRetries(start + std::chrono::seconds(1));
+
+        EXPECT_TRUE(intfmgr.m_pendingMtuParents.empty());
+        EXPECT_TRUE(intfmgr.m_stateIntfTable.get("PortChannel1|2001:db8::1/64", row));
         EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address \"replace\" \"2001:db8::1/64\""));
+        EXPECT_FALSE(commandWasIssued("dev \"PortChannel2\""));
     }
 
-    TEST_F(IntfMgrTest, RestoreLagAndSubinterfaceIpv6AfterMtuUpdateRetries)
+    TEST_F(IntfMgrTest, RecoverParentAndHealthySiblingWhileSubinterfaceMtuRetries)
     {
+        swss::Table lagTable(m_config_db.get(), CFG_LAG_INTF_TABLE_NAME);
+        swss::Table subintfTable(m_config_db.get(), CFG_VLAN_SUB_INTF_TABLE_NAME);
+        lagTable.set("PortChannel1|2001:db8::1/64", {{"NULL", "NULL"}});
+        subintfTable.set("Po1.10|2001:db8:10::1/64", {{"NULL", "NULL"}});
+        subintfTable.set("Po1.20|2001:db8:20::1/64", {{"NULL", "NULL"}});
+        subintfTable.set("Po1.30|2001:db8:30::1/64", {{"NULL", "NULL"}});
         swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
         auto *consumer = findConsumer(intfmgr, STATE_LAG_TABLE_NAME);
         ASSERT_NE(consumer, nullptr);
-        intfmgr.m_cfgLagIntfTable.set("PortChannel1|2001:db8::1/64", {{"NULL", "NULL"}});
-        intfmgr.m_cfgVlanSubIntfTable.set("Po1.10|2001:db8:10::1/64", {{"NULL", "NULL"}});
-        intfmgr.m_cfgVlanSubIntfTable.set("Po1.20|2001:db8:20::1/64", {{"NULL", "NULL"}});
-        intfmgr.m_subIntfList["Po1.10"].mtu = "0";
-        intfmgr.m_subIntfList["Po1.20"].mtu = "1200";
-        for (const auto &alias : {"PortChannel1", "Po1.10", "Po1.20"})
+        auto &interfaces = intfmgr.m_mtuInterfaces["PortChannel1"];
+        interfaces["Po1.10"].subIntf = {"0", "", "", true};
+        interfaces["Po1.20"].subIntf = {"1200", "", "", true};
+        interfaces["Po1.30"].subIntf = {"1500", "", "", true};
+        for (const auto &alias : {"PortChannel1", "Po1.10", "Po1.20", "Po1.30"})
         {
             intfmgr.m_stateLagTable.set(alias, {{"state", "ok"}});
             intfmgr.m_stateIntfTable.set(alias, {{"vrf", ""}});
         }
+        intfmgr.m_stateLagTable.hset("PortChannel1", "mtu", "9100");
         mockCallArgs.clear();
 
         FailSubIntfMtu = true;
         consumer->addToSync({"PortChannel1", SET_COMMAND, {{"mtu", "9100"}}});
         intfmgr.doTask(*consumer);
-        EXPECT_EQ(consumer->m_toSync.size(), 1u);
-        EXPECT_FALSE(commandWasIssued("/sbin/ip -6 address \"replace\""));
-
-        FailSubIntfMtu = false;
-        intfmgr.doTask(*consumer);
         EXPECT_TRUE(consumer->m_toSync.empty());
-        EXPECT_EQ(std::count(mockCallArgs.begin(), mockCallArgs.end(),
-                             "/sbin/ip link set \"Po1.10\" mtu \"9100\""), 2);
         EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address \"replace\" \"2001:db8::1/64\""));
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address \"replace\" \"2001:db8:30::1/64\""));
+        EXPECT_FALSE(commandWasIssued("2001:db8:10::1/64"));
+        EXPECT_FALSE(commandWasIssued("2001:db8:20::1/64"));
+
+        // A failed retry while the child is unavailable keeps its MTU unpublished.
+        const auto now = std::chrono::steady_clock::now();
+        intfmgr.m_stateLagTable.del("Po1.10");
+        mockCallArgs.clear();
+        intfmgr.runMtuRetries(now);
+        EXPECT_TRUE(commandWasIssued("/sbin/ip link set \"Po1.10\" mtu \"9100\""));
+        swss::Table appIntfTable(m_app_db.get(), APP_INTF_TABLE_NAME);
+        std::string mtu;
+        EXPECT_FALSE(appIntfTable.hget("Po1.10", "mtu", mtu));
+
+        mockCallArgs.clear();
+        FailSubIntfMtu = false;
+        intfmgr.m_stateLagTable.set("Po1.10", {{"state", "ok"}});
+        intfmgr.runMtuRetries(now + std::chrono::seconds(1));
+        EXPECT_TRUE(intfmgr.m_pendingMtuParents.empty());
+        ASSERT_TRUE(appIntfTable.hget("Po1.10", "mtu", mtu));
+        EXPECT_EQ(mtu, "9100");
+        EXPECT_TRUE(commandWasIssued("/sbin/ip link set \"Po1.10\" mtu \"9100\""));
         EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address \"replace\" \"2001:db8:10::1/64\""));
         EXPECT_TRUE(SubIntfIpv6Enabled);
-        EXPECT_FALSE(commandWasIssued("2001:db8:20::1/64"));
+        // The retry touches only the failed child, including its IPv6 enable and second replace.
+        EXPECT_EQ(mockCallArgs.size(), 4u);
+    }
+
+    TEST_F(IntfMgrTest, RecoverIpv6InbandAddressFromConfigUpdates)
+    {
+        swss::IntfMgr intfmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_intf_tables);
+        auto *configConsumer = findConsumer(intfmgr, CFG_VOQ_INBAND_INTERFACE_TABLE_NAME);
+        ASSERT_NE(configConsumer, nullptr);
+
+        intfmgr.m_statePortTable.set("Ethernet-IB0", {{"state", "ok"}});
+        const std::string key = "Ethernet-IB0|2001:db8::1/64";
+        const std::vector<swss::FieldValueTuple> prefixFields = {{"NULL", "NULL"}};
+        configConsumer->addToSync({"Ethernet-IB0", SET_COMMAND, {{"inband_type", "port"}}});
+        intfmgr.m_cfgVoqInbandIntfTable.set(key, prefixFields);
+        configConsumer->addToSync({key, SET_COMMAND, prefixFields});
+        intfmgr.doTask(*configConsumer);
+        EXPECT_TRUE(configConsumer->m_toSync.empty());
+
+        mockCallArgs.clear();
+        intfmgr.doPortTableTask("Ethernet-IB0", {{"mtu", "1280"}}, SET_COMMAND);
+        EXPECT_TRUE(commandWasIssued("/sbin/ip -6 address \"replace\" \"2001:db8::1/64\""));
+        EXPECT_TRUE(commandWasIssued("dev \"Ethernet-IB0\""));
+
+        intfmgr.m_cfgVoqInbandIntfTable.del(key);
+        configConsumer->addToSync({key, DEL_COMMAND, {}});
+        intfmgr.doTask(*configConsumer);
+        testing_db::resetOperationCounters();
+        mockCallArgs.clear();
+        intfmgr.doPortTableTask("Ethernet-IB0", {{"mtu", "1280"}}, SET_COMMAND);
+        EXPECT_EQ(testing_db::getTableGetCount(CFG_VOQ_INBAND_INTERFACE_TABLE_NAME), 0u);
+        EXPECT_TRUE(mockCallArgs.empty());
     }
 
     TEST_F(IntfMgrTest, testSetSagFdbEntryValidationAndBridgeCommand){

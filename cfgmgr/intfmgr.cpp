@@ -31,6 +31,23 @@ static constexpr int IPV6_MIN_MTU = 1280;
 extern MacAddress gMacAddress;
 extern MacAddress gSagMacAddress;
 
+static int parsePortMtu(const string &alias, const string &value)
+{
+    try
+    {
+        if (value.find_first_not_of("0123456789") != string::npos)
+        {
+            throw invalid_argument("Expected a decimal MTU");
+        }
+        return stoi(value);
+    }
+    catch (const logic_error &e)
+    {
+        SWSS_LOG_ERROR("Invalid MTU '%s' for %s: %s", value.c_str(), alias.c_str(), e.what());
+        return -1;
+    }
+}
+
 IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, const vector<string> &tableNames) :
         Orch(cfgDb, tableNames),
         m_cfgIntfTable(cfgDb, CFG_INTF_TABLE_NAME),
@@ -39,6 +56,7 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
         m_cfgLoopbackIntfTable(cfgDb, CFG_LOOPBACK_INTERFACE_TABLE_NAME),
         m_cfgSagTable(cfgDb, CFG_SAG_TABLE_NAME),
         m_cfgVlanSubIntfTable(cfgDb, CFG_VLAN_SUB_INTF_TABLE_NAME),
+        m_cfgVoqInbandIntfTable(cfgDb, CFG_VOQ_INBAND_INTERFACE_TABLE_NAME),
         m_statePortTable(stateDb, STATE_PORT_TABLE_NAME),
         m_stateLagTable(stateDb, STATE_LAG_TABLE_NAME),
         m_stateVlanTable(stateDb, STATE_VLAN_TABLE_NAME),
@@ -47,7 +65,12 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
         m_appIntfTableProducer(appDb, APP_INTF_TABLE_NAME),
         m_appSagTableProducer(appDb, APP_SAG_TABLE_NAME),
         m_neighTable(appDb, APP_NEIGH_TABLE_NAME),
-        m_appLagTable(appDb, APP_LAG_TABLE_NAME)
+        m_appLagTable(appDb, APP_LAG_TABLE_NAME),
+        m_mtuConfigTables{
+            {CFG_INTF_TABLE_NAME, &m_cfgIntfTable},
+            {CFG_LAG_INTF_TABLE_NAME, &m_cfgLagIntfTable},
+            {CFG_VLAN_SUB_INTF_TABLE_NAME, &m_cfgVlanSubIntfTable},
+            {CFG_VOQ_INBAND_INTERFACE_TABLE_NAME, &m_cfgVoqInbandIntfTable}}
 {
     auto subscriberStateTable = new swss::SubscriberStateTable(stateDb,
             STATE_PORT_TABLE_NAME, TableConsumable::DEFAULT_POP_BATCH_SIZE, 100);
@@ -79,6 +102,16 @@ IntfMgr::IntfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
     if(cfgDeviceMetaDataTable.hget("localhost", "switch_type", swtype))
     {
        mySwitchType = swtype;
+    }
+
+    for (const auto &entry : m_mtuConfigTables)
+    {
+        vector<string> keys;
+        entry.second->getKeys(keys);
+        for (const auto &key : keys)
+        {
+            indexIpv6Prefix(entry.first, tokenize(key, config_db_key_delimiter), SET_COMMAND);
+        }
     }
 }
 
@@ -409,97 +442,15 @@ void IntfMgr::addHostSubIntf(const string&intf, const string &subIntf, const str
 }
 
 
-std::string IntfMgr::getIntfAdminStatus(const string &alias)
+bool IntfMgr::getParentState(const string &alias, const string &field, string &value)
 {
-    Table *portTable;
-    string admin = "down";
-    if (!alias.compare(0, strlen("Eth"), "Eth"))
-    {
-        portTable = &m_statePortTable;
-    }
-    else if (!alias.compare(0, strlen("Po"), "Po"))
-    {
-        portTable = &m_stateLagTable;
-    }
-    else
-    {
-        return admin;
-    }
-
-    vector<FieldValueTuple> temp;
-    portTable->get(alias, temp);
-
-    for (auto idx : temp)
-    {
-        const auto &field = fvField(idx);
-        const auto &value = fvValue(idx);
-        if (field == "admin_status")
-        {
-            admin = value;
-        }
-    }
-    return admin;
+    const bool isLag = alias.compare(0, strlen(SUBINTF_LAG_PREFIX), SUBINTF_LAG_PREFIX) == 0;
+    auto &stateTable = isLag ? m_stateLagTable : m_statePortTable;
+    return stateTable.hget(alias, field, value);
 }
 
-std::string IntfMgr::getIntfMtu(const string &alias)
-{
-    Table *portTable;
-    string mtu = "0";
-    if (!alias.compare(0, strlen("Eth"), "Eth"))
-    {
-        portTable = &m_statePortTable;
-    }
-    else if (!alias.compare(0, strlen("Po"), "Po"))
-    {
-        portTable = &m_stateLagTable;
-    }
-    else
-    {
-        return mtu;
-    }
-    vector<FieldValueTuple> temp;
-    portTable->get(alias, temp);
-    for (auto idx : temp)
-    {
-        const auto &field = fvField(idx);
-        const auto &value = fvValue(idx);
-        if (field == "mtu")
-        {
-            mtu = value;
-        }
-    }
-    if (mtu.empty())
-    {
-        mtu = std::to_string(DEFAULT_MTU_STR);
-    }
-    return mtu;
-}
-
-void IntfMgr::updateSubIntfMtu(const string &alias, const string &mtu)
-{
-    string intf;
-    for (auto entry : m_subIntfList)
-    {
-        intf = entry.first;
-        subIntf subIf(intf);
-        if (subIf.parentIntf() == alias)
-        {
-            std::vector<FieldValueTuple> fvVector;
-
-            string subif_config_mtu = m_subIntfList[intf].mtu;
-            if (subif_config_mtu == MTU_INHERITANCE || subif_config_mtu.empty())
-                subif_config_mtu = std::to_string(DEFAULT_MTU_STR);
-
-            string subintf_mtu = setHostSubIntfMtu(intf, subif_config_mtu, mtu);
-
-            FieldValueTuple fvTuple("mtu", subintf_mtu);
-            fvVector.push_back(fvTuple);
-            m_appIntfTableProducer.set(intf, fvVector);
-        }
-    }
-}
-
-std::string IntfMgr::setHostSubIntfMtu(const string &alias, const string &mtu, const string &parent_mtu)
+std::string IntfMgr::setHostSubIntfMtu(const string &alias, const string &mtu, const string &parent_mtu,
+                                     bool requireSuccess)
 {
     stringstream cmd;
     string res;
@@ -519,7 +470,7 @@ std::string IntfMgr::setHostSubIntfMtu(const string &alias, const string &mtu, c
     std::string cmd_str = cmd.str();
     int ret = swss::exec(cmd_str, res);
 
-    if (ret && !isIntfStateOk(alias))
+    if (ret && !requireSuccess && !isIntfStateOk(alias))
     {
         // Can happen when a SET notification on the PORT_TABLE in the State DB
         // followed by a new DEL notification that send by portmgrd
@@ -534,26 +485,22 @@ std::string IntfMgr::setHostSubIntfMtu(const string &alias, const string &mtu, c
 
 void IntfMgr::updateSubIntfAdminStatus(const string &alias, const string &admin)
 {
-    string intf;
-    for (auto entry : m_subIntfList)
+    const auto interfaces = m_mtuInterfaces.find(alias);
+    if (interfaces == m_mtuInterfaces.end())
     {
-        intf = entry.first;
-        subIntf subIf(intf);
-        if (subIf.parentIntf() == alias)
+        return;
+    }
+    for (auto &entry : interfaces->second)
+    {
+        const auto &intf = entry.first;
+        auto &subIf = entry.second.subIntf;
+        /* Avoid duplicate interface admin UP event. */
+        if (!subIf.created || (subIf.currAdminStatus == "up" && admin == "up"))
         {
-            /*  Avoid duplicate interface admin UP event. */
-            string curr_admin = m_subIntfList[intf].currAdminStatus;
-            if (curr_admin == "up" && curr_admin == admin)
-            {
-                continue;
-            }
-            std::vector<FieldValueTuple> fvVector;
-            string subintf_admin = setHostSubIntfAdminStatus(intf, m_subIntfList[intf].adminStatus, admin);
-            m_subIntfList[intf].currAdminStatus = subintf_admin;
-            FieldValueTuple fvTuple("admin_status", subintf_admin);
-            fvVector.push_back(fvTuple);
-            m_appIntfTableProducer.set(intf, fvVector);
+            continue;
         }
+        subIf.currAdminStatus = setHostSubIntfAdminStatus(intf, subIf.adminStatus, admin);
+        m_appIntfTableProducer.set(intf, {{"admin_status", subIf.currAdminStatus}});
     }
 }
 
@@ -1003,8 +950,9 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
 
         if (!parentAlias.empty())
         {
-            subIntf subIf(alias);
-            if (m_subIntfList.find(alias) == m_subIntfList.end())
+            auto &interfaces = m_mtuInterfaces[parentAlias];
+            const auto intf = interfaces.find(alias);
+            if (intf == interfaces.end() || !intf->second.subIntf.created)
             {
                 if (vlanId == "0" || vlanId.empty())
                 {
@@ -1021,15 +969,24 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
                     return false;
                 }
 
-                m_subIntfList[alias].vlanId = vlanId;
+                interfaces[alias].subIntf.created = true;
             }
 
+            auto &child = interfaces.at(alias).subIntf;
             if (!mtu.empty())
             {
                 string subintf_mtu;
                 try
                 {
-                    string parentMtu = getIntfMtu(subIf.parentIntf());
+                    string parentMtu;
+                    if (!getParentState(parentAlias, "mtu", parentMtu))
+                    {
+                        parentMtu = "0";
+                    }
+                    else if (parentMtu.empty())
+                    {
+                        parentMtu = to_string(DEFAULT_MTU_STR);
+                    }
                     subintf_mtu = setHostSubIntfMtu(alias, mtu, parentMtu);
                     FieldValueTuple fvTuple("mtu", mtu);
                     std::remove(data.begin(), data.end(), fvTuple);
@@ -1041,13 +998,13 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
                     SWSS_LOG_NOTICE("Sub interface ip link set mtu failure. Runtime error: %s", e.what());
                     return false;
                 }
-                m_subIntfList[alias].mtu = mtu;
+                child.mtu = mtu;
             }
             else
             {
                 FieldValueTuple fvTuple("mtu", MTU_INHERITANCE);
                 data.push_back(fvTuple);
-                m_subIntfList[alias].mtu = MTU_INHERITANCE;
+                child.mtu = MTU_INHERITANCE;
             }
 
             if (adminStatus.empty())
@@ -1058,9 +1015,13 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
             }
             try
             {
-                string parentAdmin = getIntfAdminStatus(subIf.parentIntf());
+                string parentAdmin;
+                if (!getParentState(parentAlias, "admin_status", parentAdmin))
+                {
+                    parentAdmin = "down";
+                }
                 string subintf_admin = setHostSubIntfAdminStatus(alias, adminStatus, parentAdmin);
-                m_subIntfList[alias].currAdminStatus = subintf_admin;
+                child.currAdminStatus = subintf_admin;
                 FieldValueTuple fvTuple("admin_status", adminStatus);
                 std::remove(data.begin(), data.end(), fvTuple);
                 FieldValueTuple newAdminFvTuple("admin_status", subintf_admin);
@@ -1071,7 +1032,7 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
                 SWSS_LOG_NOTICE("Sub interface ip link set admin status %s failure. Runtime error: %s", adminStatus.c_str(), e.what());
                 return false;
             }
-            m_subIntfList[alias].adminStatus = adminStatus;
+            child.adminStatus = adminStatus;
 
             // set STATE_DB port state
             setSubIntfStateOk(alias);
@@ -1190,7 +1151,8 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
         if (!parentAlias.empty())
         {
             removeHostSubIntf(alias);
-            m_subIntfList.erase(alias);
+            m_mtuInterfaces[parentAlias][alias].subIntf = {};
+            removeEmptyMtuInterface(parentAlias, alias);
 
             removeSubIntfState(alias);
         }
@@ -1228,15 +1190,13 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
     return true;
 }
 
-bool IntfMgr::doIntfAddrTask(const vector<string>& keys,
-        const vector<FieldValueTuple>& data,
-        const string& op, bool mtuRecovery)
+bool IntfMgr::doIntfAddrTask(const string &alias, const string &prefix, const string &op, bool mtuRecovery)
 {
     SWSS_LOG_ENTER();
 
-    string alias(keys[0]);
-    IpPrefix ip_prefix(keys[1]);
-    string appKey = keys[0] + ":" + keys[1];
+    IpPrefix ip_prefix(prefix);
+    const auto appKey = alias + ":" + prefix;
+    const auto stateKey = alias + state_db_key_delimiter + prefix;
 
     if (op == SET_COMMAND)
     {
@@ -1270,7 +1230,7 @@ bool IntfMgr::doIntfAddrTask(const vector<string>& keys,
             fvVector.push_back(s);
             fvVector.push_back(f);
             m_appIntfTableProducer.set(appKey, fvVector);
-            m_stateIntfTable.hset(keys[0] + state_db_key_delimiter + keys[1], "state", "ok");
+            m_stateIntfTable.hset(stateKey, "state", "ok");
         }
     }
     else if (op == DEL_COMMAND)
@@ -1294,7 +1254,7 @@ bool IntfMgr::doIntfAddrTask(const vector<string>& keys,
         if ((ip_prefix.isV4() == false) || (ip_prefix.getIp().getAddrScope() != IpAddress::AddrScope::LINK_SCOPE))
         {
             m_appIntfTableProducer.del(appKey);
-            m_stateIntfTable.del(keys[0] + state_db_key_delimiter + keys[1]);
+            m_stateIntfTable.del(stateKey);
         }
     }
     else
@@ -1362,11 +1322,7 @@ void IntfMgr::doTask(Consumer &consumer)
         KeyOpFieldsValuesTuple t = it->second;
         if ((table_name == STATE_PORT_TABLE_NAME) || (table_name == STATE_LAG_TABLE_NAME))
         {
-            if (!doPortTableTask(kfvKey(t), kfvFieldsValues(t), kfvOp(t)))
-            {
-                ++it;
-                continue;
-            }
+            doPortTableTask(kfvKey(t), kfvFieldsValues(t), kfvOp(t));
         }
         else
         {
@@ -1407,7 +1363,8 @@ void IntfMgr::doTask(Consumer &consumer)
             }
             else if (keys.size() == 2)
             {
-                if (!doIntfAddrTask(keys, data, op))
+                indexIpv6Prefix(table_name, keys, op);
+                if (!doIntfAddrTask(keys[0], keys[1], op))
                 {
                     it++;
                     continue;
@@ -1433,71 +1390,161 @@ void IntfMgr::doTask(Consumer &consumer)
     }
 }
 
-bool IntfMgr::replayIpv6AddressesForHostIntf(const string &hostAlias)
+void IntfMgr::indexIpv6Prefix(const string &tableName, const vector<string> &keys, const string &op)
 {
-    bool replayed = true;
-    auto replay = [&](Table &table, bool subinterfaces)
+    if (keys.size() != 2 || !m_mtuConfigTables.count(tableName))
     {
-        vector<string> tableKeys;
-        table.getKeys(tableKeys);
-        for (const auto &key : tableKeys)
+        return;
+    }
+
+    const auto &alias = keys[0];
+    auto parent = alias;
+    if (tableName == CFG_VLAN_SUB_INTF_TABLE_NAME)
+    {
+        const subIntf child(alias);
+        if (!child.isValid())
         {
-            const auto keys = tokenize(key, config_db_key_delimiter);
-            if (keys.size() != 2)
-            {
-                continue;
-            }
+            return;
+        }
+        parent = child.parentIntf();
+    }
 
-            const auto &alias = keys[0];
-            if (subinterfaces)
+    const auto prefix = make_pair(keys[1], tableName);
+    if (op == SET_COMMAND)
+    {
+        try
+        {
+            if (!IpPrefix(keys[1]).isV4())
             {
-                const subIntf child(alias);
-                if (!child.isValid() || child.parentIntf() != hostAlias)
-                {
-                    continue;
-                }
-                const auto it = m_subIntfList.find(alias);
-                if (it != m_subIntfList.end() && !it->second.mtu.empty() &&
-                    it->second.mtu != MTU_INHERITANCE && stoul(it->second.mtu) < IPV6_MIN_MTU)
-                {
-                    continue;
-                }
-            }
-            else if (alias != hostAlias)
-            {
-                continue;
-            }
-
-            try
-            {
-                if (IpPrefix(keys[1]).isV4())
-                {
-                    continue;
-                }
-            }
-            catch (const std::invalid_argument &e)
-            {
-                SWSS_LOG_ERROR("Invalid interface address %s: %s", key.c_str(), e.what());
-                continue;
-            }
-
-            vector<FieldValueTuple> fields;
-            if (table.get(key, fields) && !doIntfAddrTask(keys, fields, SET_COMMAND, true))
-            {
-                SWSS_LOG_INFO("Retry IPv6 address %s after MTU recovery", key.c_str());
-                replayed = false;
+                m_mtuInterfaces[parent][alias].prefixes.insert(prefix);
             }
         }
-    };
+        catch (const invalid_argument &e)
+        {
+            SWSS_LOG_ERROR("Invalid interface address %s on %s: %s", keys[1].c_str(), alias.c_str(), e.what());
+        }
+    }
+    else if (op == DEL_COMMAND)
+    {
+        m_mtuInterfaces[parent][alias].prefixes.erase(prefix);
+        removeEmptyMtuInterface(parent, alias);
+    }
+}
 
-    replay(hostAlias.compare(0, strlen(LAG_PREFIX), LAG_PREFIX) == 0 ? m_cfgLagIntfTable : m_cfgIntfTable, false);
-    replay(m_cfgVlanSubIntfTable, true);
+void IntfMgr::removeEmptyMtuInterface(const string &parent, const string &alias)
+{
+    auto &interfaces = m_mtuInterfaces.at(parent);
+    const auto intf = interfaces.find(alias);
+    if (!intf->second.subIntf.created && intf->second.prefixes.empty())
+    {
+        interfaces.erase(intf);
+        if (interfaces.empty())
+        {
+            m_mtuInterfaces.erase(parent);
+        }
+    }
+}
+
+bool IntfMgr::replayIpv6Addresses(const string &alias, const Ipv6Prefixes &prefixes)
+{
+    bool replayed = true;
+    for (const auto &entry : prefixes)
+    {
+        const auto &prefix = entry.first;
+        auto &table = *m_mtuConfigTables.at(entry.second);
+        const auto key = alias + config_db_key_delimiter + prefix;
+
+        // CONFIG_DB may have deleted the row before its notification is processed.
+        vector<FieldValueTuple> fields;
+        if (table.get(key, fields) && !doIntfAddrTask(alias, prefix, SET_COMMAND, true))
+        {
+            SWSS_LOG_INFO("Retry IPv6 address %s after MTU recovery", key.c_str());
+            replayed = false;
+        }
+    }
     return replayed;
 }
 
-bool IntfMgr::doPortTableTask(const string& key, const vector<FieldValueTuple>& data, const string& op)
+bool IntfMgr::processMtuTasks(const string &parent, int mtu, bool retryOnly)
 {
-    bool processed = true;
+    const auto interfaces = m_mtuInterfaces.find(parent);
+    if (interfaces == m_mtuInterfaces.end())
+    {
+        return false;
+    }
+
+    bool pending = false;
+    for (auto &entry : interfaces->second)
+    {
+        const auto &alias = entry.first;
+        auto &intf = entry.second;
+        if (retryOnly && !intf.pending)
+        {
+            continue;
+        }
+
+        try
+        {
+            int effectiveMtu = mtu;
+            if (intf.subIntf.created)
+            {
+                auto configuredMtu = intf.subIntf.mtu;
+                if (configuredMtu.empty() || configuredMtu == MTU_INHERITANCE)
+                {
+                    configuredMtu = to_string(DEFAULT_MTU_STR);
+                }
+                const auto childMtu = setHostSubIntfMtu(alias, configuredMtu, to_string(mtu), true);
+                m_appIntfTableProducer.set(alias, {{"mtu", childMtu}});
+                effectiveMtu = stoi(childMtu);
+            }
+
+            intf.pending = false;
+            if (effectiveMtu >= IPV6_MIN_MTU && !intf.prefixes.empty())
+            {
+                const bool ready = alias == parent || intf.subIntf.created;
+                intf.pending = !ready || !replayIpv6Addresses(alias, intf.prefixes);
+            }
+        }
+        catch (const runtime_error &e)
+        {
+            SWSS_LOG_WARN("Retry MTU recovery on %s: %s", alias.c_str(), e.what());
+            intf.pending = true;
+        }
+        pending = pending || intf.pending;
+    }
+    return pending;
+}
+
+void IntfMgr::runMtuRetries(chrono::steady_clock::time_point now)
+{
+    if (now < m_nextMtuRetry)
+    {
+        return;
+    }
+    m_nextMtuRetry = now + chrono::seconds(1);
+
+    for (auto it = m_pendingMtuParents.begin(); it != m_pendingMtuParents.end();)
+    {
+        const auto &parent = *it;
+        string value;
+        const int mtu = getParentState(parent, "mtu", value) ? parsePortMtu(parent, value) : -1;
+        if (mtu >= 0 && processMtuTasks(parent, mtu, true))
+        {
+            ++it;
+        }
+        else
+        {
+            it = m_pendingMtuParents.erase(it);
+        }
+    }
+}
+
+void IntfMgr::doPortTableTask(const string& key, const vector<FieldValueTuple>& data, const string& op)
+{
+    if (op == DEL_COMMAND)
+    {
+        m_pendingMtuParents.erase(key);
+    }
     if (op == SET_COMMAND)
     {
         for (const auto &idx : data)
@@ -1517,42 +1564,25 @@ bool IntfMgr::doPortTableTask(const string& key, const vector<FieldValueTuple>& 
             }
             else if (field == "mtu")
             {
-                int mtu;
-                try
+                const int mtu = parsePortMtu(key, value);
+                if (mtu < 0)
                 {
-                    if (value.find_first_not_of("0123456789") != string::npos)
-                    {
-                        throw std::invalid_argument("Expected a decimal MTU");
-                    }
-                    mtu = stoi(value);
-                }
-                catch (const std::logic_error &e)
-                {
-                    SWSS_LOG_ERROR("Invalid MTU '%s' for %s: %s", value.c_str(), key.c_str(), e.what());
                     continue;
                 }
 
                 SWSS_LOG_INFO("Port %s MTU %s", key.c_str(), value.c_str());
-                try
-                {
-                    updateSubIntfMtu(key, value);
-                }
-                catch (const std::runtime_error &e)
-                {
-                    SWSS_LOG_WARN("Retry MTU update on %s: %s", key.c_str(), e.what());
-                    processed = false;
-                    continue;
-                }
-
                 // STATE_DB SETs can coalesce, so the low MTU may never have reached intfmgr.
-                if (mtu >= IPV6_MIN_MTU && !replayIpv6AddressesForHostIntf(key))
+                if (processMtuTasks(key, mtu, false))
                 {
-                    processed = false;
+                    m_pendingMtuParents.insert(key);
+                }
+                else
+                {
+                    m_pendingMtuParents.erase(key);
                 }
             }
         }
     }
-    return processed;
 }
 
 void IntfMgr::updateSagMac(const std::string &macAddr)
@@ -1618,17 +1648,11 @@ bool IntfMgr::enableIpv6Flag(const string &alias)
 {
     stringstream cmd;
     string temp_res;
-    if (alias.find(VLAN_SUB_INTERFACE_SEPARATOR) != string::npos)
-    {
-        cmd << "sysctl -w net/ipv6/conf/" << shellquote(alias) << "/disable_ipv6=0";
-    }
-    else
-    {
-        cmd << "sysctl -w net.ipv6.conf." << shellquote(alias) << ".disable_ipv6=0";
-    }
+    // Slash separators preserve dots in VLAN subinterface names.
+    cmd << "sysctl -w net/ipv6/conf/" << shellquote(alias) << "/disable_ipv6=0";
     int ret = swss::exec(cmd.str(), temp_res);
     SWSS_LOG_INFO("disable_ipv6 flag is set to 0 for iface: %s, cmd: %s, ret: %d", alias.c_str(), cmd.str().c_str(), ret);
-    return (ret == 0) ? true : false;
+    return ret == 0;
 }
 
 void IntfMgr::replayLLIntfAddresses(const string &alias)
