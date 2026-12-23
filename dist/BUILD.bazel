@@ -139,6 +139,7 @@ runtime_packages(
     debian_files = {"compat": "//:debian/compat"},
     dependencies = [
         "@libteam//:library_runtime_packages.json",
+        "@nexthopgroup//:runtime_packages.json",
         "@sonic_swss_common//:runtime_packages.json",
         "@sonic_sairedis//:library_runtime_packages.json",
         "@sonic_dash_api//:runtime_packages.json",
@@ -170,4 +171,14 @@ filegroup(
         "@libteam//:libteam_runtime.debug_symbols",
         "@libteam//:libteamdctl_runtime.debug_symbols",
     ],
+)
+
+filegroup(
+    name = "libnexthopgroup_runtime",
+    srcs = ["@nexthopgroup//:runtime"],
+)
+
+filegroup(
+    name = "libnexthopgroup_debug",
+    srcs = ["@nexthopgroup//:runtime.debug_symbols"],
 )
