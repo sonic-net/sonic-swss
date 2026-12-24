@@ -2619,7 +2619,7 @@ bool SwitchOrch::setSwitchFastLinkup(const FastLinkupConfig &cfg)
     if (!m_fastLinkupCap.supported)
     {
         SWSS_LOG_NOTICE("Fast link-up is not supported on this platform");
-        return false;
+        return true;
     }
 
     // Validate ranges if known
