@@ -9,11 +9,12 @@ keywords.workspace = true
 edition.workspace = true
 
 [features]
-# Local storage (--enable-local-storage) is built by default. Bazel does not
-# enable it yet: the shared sonic-rust-deps module has no Arrow crates.
-default = ["local-storage"]
+# Local storage (--enable-local-storage) and the ClickHouse export
+# (--enable-clickhouse) are built by default. Bazel does not enable them yet:
+# the shared sonic-rust-deps module has no Arrow and Zstd crates.
+default = ["clickhouse", "local-storage"]
 benchmark = []
-# ClickHouse export (--enable-clickhouse). TLS uses the platform's OpenSSL.
+# TLS uses the platform's OpenSSL.
 clickhouse = ["clap/env", "reqwest/native-tls", "reqwest/stream", "dep:bytes", "dep:tokio-stream", "dep:zstd"]
 local-storage = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:serde_json"]
 
