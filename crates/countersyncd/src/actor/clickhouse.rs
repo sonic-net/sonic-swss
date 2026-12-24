@@ -7,23 +7,8 @@
 //!
 //! `--help` describes the other options. The process list shows a password that is given as an
 //! option to every user of the switch. The environment variable `CLICKHOUSE_PASSWORD` avoids
-//! that. The tables have these names by default:
-//!
-//! ```sql
-//! CREATE TABLE hft.layouts (
-//!     source String, run_id String, layout_id UInt64,
-//!     fields Array(Tuple(object_name String, type_name String, stat_name String,
-//!         type_id UInt32, stat_id UInt32))
-//! ) ENGINE = MergeTree ORDER BY (source, run_id, layout_id);
-//!
-//! CREATE TABLE hft.samples (
-//!     source String, run_id String, block_no UInt64, layout_id UInt64,
-//!     timestamps_ns Array(UInt64),
-//!     origins Array(UInt64) EPHEMERAL, offsets32 Array(Array(UInt32)) EPHEMERAL,
-//!     counters Array(Array(UInt64)) DEFAULT
-//!         arrayMap(row -> arrayMap((o, d) -> o + d, origins, row), offsets32)
-//! ) ENGINE = MergeTree ORDER BY (source, run_id, block_no);
-//! ```
+//! that. `clickhouse/tables.sql` creates the tables on the server, with the names that are the
+//! default here, and views to query them.
 //!
 //! The actor receives the same batches as the other recipients of the IPFIX actor. It
 //! only collects them. All batches of a short time window become one INSERT, which is
