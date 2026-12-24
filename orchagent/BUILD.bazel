@@ -94,6 +94,7 @@ swss_cc_binary(
         "//lib:recorder.cpp",
         "//lib:orch_zmq_config.cpp",
         "orchdaemon.cpp",
+        "sighup.cpp",
         "orch.cpp",
         "notifications.cpp",
         "nhgorch.cpp",
