@@ -70,6 +70,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 swssnet_ut.cpp \
                 flowcounterrouteorch_ut.cpp \
                 orchdaemon_ut.cpp \
+                sighup_ut.cpp \
                 intfsorch_ut.cpp \
                 chassisorch_ut.cpp \
                 evpnmhorch_ut.cpp \
@@ -133,6 +134,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 $(top_srcdir)/lib/recorder.cpp \
                 $(top_srcdir)/lib/orch_zmq_config.cpp \
                 $(top_srcdir)/orchagent/orchdaemon.cpp \
+                $(top_srcdir)/orchagent/sighup.cpp \
                 $(top_srcdir)/orchagent/orch.cpp \
                 $(top_srcdir)/orchagent/notifications.cpp \
                 $(top_srcdir)/orchagent/routeorch.cpp \
