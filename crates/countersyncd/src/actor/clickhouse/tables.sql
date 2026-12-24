@@ -8,10 +8,11 @@
 --
 -- `samples` stores nothing itself. It passes each block on to `times`, which keeps the sampling times once, and to
 -- `curves`, which keeps a row for each counter. Values of the same counter are next to each other there. That takes a
--- third of the space of rows by time, and a query only reads the counters that it asks for.
+-- third of the space of rows by time, and a query only reads the counters that it asks for. `summaries` keeps four
+-- numbers instead of the values of each row. That takes a twentieth of the space.
 --
--- The server deletes counters 10 days after it received them. Change the TTL of `times` and `curves` to keep them
--- longer or shorter.
+-- The server deletes samples 3 days after it received them, and their summaries after 10 days. Change the TTL of
+-- `curves` and `summaries` to keep them longer or shorter. `times` has to stay as long as both.
 
 CREATE TABLE layouts
 (
@@ -51,20 +52,15 @@ CREATE TABLE curves
     block_no UInt64 CODEC(Delta(8), ZSTD(1)),
     first_ns UInt64 CODEC(Delta(8), ZSTD(1)),
     last_ns UInt64 CODEC(Delta(8), ZSTD(1)),
-    -- A summary of the values for `overview`. It takes 3% of the space.
-    first_value UInt64 CODEC(Delta(8), ZSTD(1)),
-    last_value UInt64 CODEC(Delta(8), ZSTD(1)),
-    largest_increase Int64 CODEC(ZSTD(1)),
-    highest_value UInt64 CODEC(Delta(8), ZSTD(1)),
     values Array(UInt64) CODEC(Delta(8), ZSTD(1)),
     received DateTime DEFAULT now()
 )
 ENGINE = MergeTree
 PARTITION BY toStartOfHour(toDateTime(intDiv(first_ns, 1000000000), 'UTC'))
 ORDER BY (source, run_id, layout_id, field_position, first_ns)
-TTL received + INTERVAL 10 DAY
+TTL received + INTERVAL 3 DAY
 SETTINGS
-    -- Delete whole parts, and look for them every 10 minutes.
+    -- Delete whole parts. ClickHouse before 26.3 only looks for them every 4 hours by default.
     ttl_only_drop_parts = 1, merge_with_ttl_timeout = 600,
     -- Merge more parts at once and none beyond 4 GiB, to write every value less often. Small parts are one file each.
     merge_selector_base = 12, max_bytes_to_merge_at_max_space_in_pool = 4294967296, min_bytes_for_wide_part = 536870912,
@@ -72,8 +68,31 @@ SETTINGS
     index_granularity_bytes = 1048576, use_primary_key_cache = 1,
     -- Otherwise a query with a JOIN first reads the statistics of all parts.
     auto_statistics_types = '';
+
+CREATE TABLE summaries
+(
+    source String,
+    run_id String,
+    layout_id UInt64,
+    field_position UInt32,
+    first_ns UInt64 CODEC(Delta(8), ZSTD(1)),
+    last_ns UInt64 CODEC(Delta(8), ZSTD(1)),
+    first_value UInt64 CODEC(Delta(8), ZSTD(1)),
+    last_value UInt64 CODEC(Delta(8), ZSTD(1)),
+    largest_increase Int64 CODEC(ZSTD(1)),
+    highest_value UInt64 CODEC(Delta(8), ZSTD(1)),
+    received DateTime
+)
+ENGINE = MergeTree
+PARTITION BY toStartOfHour(toDateTime(intDiv(first_ns, 1000000000), 'UTC'))
+ORDER BY (source, run_id, layout_id, field_position, first_ns)
+TTL received + INTERVAL 10 DAY
+SETTINGS ttl_only_drop_parts = 1, merge_with_ttl_timeout = 600, merge_selector_base = 12,
+    max_bytes_to_merge_at_max_space_in_pool = 4294967296, min_bytes_for_wide_part = 536870912,
+    use_primary_key_cache = 1, auto_statistics_types = '';
+
 -- As usual for ClickHouse, there is no fsync: a power failure of the server can lose the last seconds. Set
--- fsync_after_insert = 1 and fsync_part_directory = 1 for both tables to prevent that. INSERTs are then only fast on
+-- fsync_after_insert = 1 and fsync_part_directory = 1 for these tables to prevent that. INSERTs are then only fast on
 -- disks with a protected write cache.
 
 CREATE TABLE samples
@@ -89,7 +108,7 @@ CREATE TABLE samples
 )
 ENGINE = Null;
 
--- The two views have the rights of the user who creates them. countersyncd only needs INSERT on `layouts` and `samples`.
+-- These views have the rights of the user who creates them. countersyncd only needs INSERT on `layouts` and `samples`.
 CREATE MATERIALIZED VIEW samples_to_times TO times
 DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
 SELECT source, run_id, layout_id, block_no, timestamps_ns[1] AS first_ns, timestamps_ns[-1] AS last_ns, timestamps_ns
@@ -99,12 +118,16 @@ CREATE MATERIALIZED VIEW samples_to_curves TO curves
 DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
 SELECT
     source, run_id, layout_id, position AS field_position, block_no,
-    timestamps_ns[1] AS first_ns, timestamps_ns[-1] AS last_ns,
-    curve[1] AS first_value, curve[-1] AS last_value,
-    arrayMax(arrayDifference(curve)) AS largest_increase, arrayMax(curve) AS highest_value,
-    curve AS values
+    timestamps_ns[1] AS first_ns, timestamps_ns[-1] AS last_ns, curve AS values
 FROM samples
 ARRAY JOIN arrayTranspose(counters) AS curve, arrayEnumerate(counters[1]) AS position;
+
+CREATE MATERIALIZED VIEW curves_to_summaries TO summaries
+DEFINER = CURRENT_USER SQL SECURITY DEFINER AS
+SELECT
+    source, run_id, layout_id, field_position, first_ns, last_ns, values[1] AS first_value, values[-1] AS last_value,
+    arrayMax(arrayDifference(values)) AS largest_increase, arrayMax(values) AS highest_value, received
+FROM curves;
 
 -- Every sample of some counters in a range of time. They may belong to different layouts:
 --
@@ -114,7 +137,7 @@ CREATE VIEW series AS
 WITH
     wanted AS
     (
-        SELECT source, run_id, layout_id, toUInt32(position) AS field_position,
+        SELECT run_id, layout_id, toUInt32(position) AS field_position,
             field.object_name AS object_name, field.stat_name AS stat_name
         FROM layouts
         ARRAY JOIN fields AS field, arrayEnumerate(fields) AS position
@@ -123,28 +146,28 @@ WITH
     ),
     blocks AS
     (
-        SELECT source, run_id, layout_id, block_no, first_ns, timestamps_ns
+        SELECT run_id, layout_id, block_no, first_ns, timestamps_ns
         FROM times
-        WHERE (source, run_id, layout_id) IN (SELECT source, run_id, layout_id FROM wanted)
+        WHERE source = {src:String} AND (run_id, layout_id) IN (SELECT run_id, layout_id FROM wanted)
             AND first_ns <= {to_ns:UInt64} AND last_ns >= {from_ns:UInt64}
     )
 SELECT object_name, stat_name, timestamp_ns, value
 FROM
 (
-    SELECT source, run_id, layout_id, field_position, block_no, values
+    SELECT run_id, layout_id, field_position, block_no, values
     FROM curves
-    WHERE (source, run_id, layout_id, field_position)
-            IN (SELECT source, run_id, layout_id, field_position FROM wanted)
-        -- The first of these blocks may start before the range. Without this limit, ClickHouse would read all older ones.
+    WHERE source = {src:String}
+        AND (run_id, layout_id, field_position) IN (SELECT run_id, layout_id, field_position FROM wanted)
+        -- The first of these blocks may start before the range. Without this, ClickHouse would read all older ones.
         AND first_ns >= (SELECT if(count() > 0, min(first_ns), {to_ns:UInt64} + 1) FROM blocks)
         AND first_ns <= {to_ns:UInt64} AND last_ns >= {from_ns:UInt64}
 ) AS curve
-INNER JOIN blocks USING (source, run_id, layout_id, block_no)
-INNER JOIN wanted USING (source, run_id, layout_id, field_position)
+INNER JOIN blocks USING (run_id, layout_id, block_no)
+INNER JOIN wanted USING (run_id, layout_id, field_position)
 ARRAY JOIN timestamps_ns AS timestamp_ns, values AS value
 WHERE timestamp_ns BETWEEN {from_ns:UInt64} AND {to_ns:UInt64};
 
--- One row per counter and step, for long ranges or many counters:
+-- One row per counter and step, for long ranges, many counters, or samples that are already deleted:
 --
 --     SELECT * FROM overview(src = 'switch', objects = ['Ethernet0', 'Ethernet8'],
 --         stats = ['SAI_PORT_STAT_IF_IN_OCTETS'], from_ns = 1798070400000000000, to_ns = 1798071000000000000,
@@ -156,7 +179,7 @@ WHERE timestamp_ns BETWEEN {from_ns:UInt64} AND {to_ns:UInt64};
 CREATE VIEW overview AS
 WITH wanted AS
 (
-    SELECT source, run_id, layout_id, toUInt32(position) AS field_position,
+    SELECT run_id, layout_id, toUInt32(position) AS field_position,
         field.object_name AS object_name, field.stat_name AS stat_name
     FROM layouts
     ARRAY JOIN fields AS field, arrayEnumerate(fields) AS position
@@ -166,23 +189,26 @@ WITH wanted AS
 SELECT object_name, stat_name, step_start_ns, per_second, largest_increase, highest_value
 FROM
 (
-    SELECT source, run_id, layout_id, field_position,
+    SELECT run_id, layout_id, field_position,
         intDiv(first_ns, {step_ns:UInt64}) * {step_ns:UInt64} AS step_start_ns,
         toInt64(argMax(last_value, last_ns) - argMin(first_value, first_ns)) * 1e9
             / (max(last_ns) - min(first_ns)) AS per_second,
-        max(curves.largest_increase) AS largest_increase,
-        max(curves.highest_value) AS highest_value
-    FROM curves
-    WHERE (source, run_id, layout_id, field_position)
-            IN (SELECT source, run_id, layout_id, field_position FROM wanted)
+        max(summaries.largest_increase) AS largest_increase,
+        max(summaries.highest_value) AS highest_value
+    FROM summaries
+    WHERE source = {src:String}
+        -- Comparing names and numbers separately is faster. It can also match counters of another run with the same
+        -- layout_id, which the JOIN below removes.
+        AND run_id IN (SELECT run_id FROM wanted)
+        AND (layout_id, field_position) IN (SELECT layout_id, field_position FROM wanted)
         AND first_ns >=
         (
             SELECT if(count() > 0, min(first_ns), {to_ns:UInt64} + 1)
             FROM times
-            WHERE (source, run_id, layout_id) IN (SELECT source, run_id, layout_id FROM wanted)
+            WHERE source = {src:String} AND (run_id, layout_id) IN (SELECT run_id, layout_id FROM wanted)
                 AND first_ns <= {to_ns:UInt64} AND last_ns >= {from_ns:UInt64}
         )
         AND first_ns <= {to_ns:UInt64} AND last_ns >= {from_ns:UInt64}
-    GROUP BY source, run_id, layout_id, field_position, step_start_ns
+    GROUP BY run_id, layout_id, field_position, step_start_ns
 ) AS steps
-INNER JOIN wanted USING (source, run_id, layout_id, field_position);
+INNER JOIN wanted USING (run_id, layout_id, field_position);
