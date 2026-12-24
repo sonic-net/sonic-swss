@@ -2,12 +2,13 @@
 //!
 //! ```sh
 //! countersyncd --enable-clickhouse --clickhouse-endpoint https://clickhouse.example:8443 \
-//!     --clickhouse-user countersyncd --clickhouse-password secret
+//!     --clickhouse-user countersyncd --clickhouse-password-file /etc/sonic/hft/clickhouse.key
 //! ```
 //!
-//! `--help` describes the other options. The process list shows a password that is given as an
-//! option to every user of the switch. The environment variable `CLICKHOUSE_PASSWORD` avoids
-//! that. `clickhouse/tables.sql` creates the tables on the server, with the names that are the
+//! `--help` describes the other options. The file contains the password. With the option
+//! `--clickhouse-password`, the process list would show it to every user of the switch.
+//! `show techsupport` collects this list and `/etc`, but no files with a name like `*.key`.
+//! `clickhouse/tables.sql` creates the tables on the server, with the names that are the
 //! default here, and views to query them.
 //!
 //! The actor receives the same batches as the other recipients of the IPFIX actor. It
@@ -96,6 +97,10 @@ pub struct ClickHouseArgs {
         hide_env_values = true
     )]
     password: Option<String>,
+
+    /// File that contains the password of the user
+    #[arg(long = "clickhouse-password-file", conflicts_with = "password")]
+    password_file: Option<PathBuf>,
 
     /// Database of both tables
     #[arg(long = "clickhouse-database", default_value = "hft", value_parser = identifier)]
@@ -253,6 +258,11 @@ impl Endpoint {
             let certificate = Certificate::from_pem(read(path)?.as_bytes());
             client = client.add_root_certificate(certificate.map_err(|e| e.to_string())?);
         }
+        let password = match &config.password_file {
+            // Without the end of the line, which editors and `echo` add.
+            Some(path) => Some(read(path)?.trim_end_matches(['\r', '\n']).to_owned()),
+            None => config.password.clone(),
+        };
         let insert = |table: &str, columns: &str| {
             let database = &config.database;
             let query = format!("INSERT INTO {database}.{table} ({columns}) FORMAT Native");
@@ -274,7 +284,7 @@ impl Endpoint {
                 .build()
                 .map_err(|e| format!("ClickHouse client: {e}"))?,
             user: config.user.clone(),
-            password: config.password.clone(),
+            password,
         })
     }
 
@@ -922,6 +932,18 @@ mod tests {
         assert_eq!(config.zstd_level, -5);
     }
 
+    #[test]
+    fn reads_the_password_from_a_file() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        fs::write(&file, " from a file \r\n").unwrap();
+        let mut config = parse(&[]).unwrap();
+        config.password_file = Some(file.path().into());
+        let endpoint = Endpoint::new(&config).unwrap();
+        assert_eq!(endpoint.password.unwrap(), " from a file ");
+        config.password_file = Some("/missing".into());
+        assert!(Endpoint::new(&config).is_err());
+    }
+
     #[tokio::test]
     async fn large_batches_reduce_the_inserts_in_flight() {
         for (bytes, in_flight) in [("33554432", 128), ("268435456", 16)] {
@@ -941,6 +963,8 @@ mod tests {
             "transport-error-policy=ignore",
             "table=t; SELECT 1",
             "source=",
+            // Together with --clickhouse-password.
+            "password-file=name",
         ] {
             assert!(
                 parse(&[&format!("--clickhouse-{option}")]).is_err(),
