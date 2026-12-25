@@ -47,6 +47,7 @@ int main(int argc, char **argv)
         TableConnector conf_mst_global_table(&conf_db, "STP_MST");
         TableConnector conf_mst_inst_table(&conf_db, "STP_MST_INST");
         TableConnector conf_mst_inst_port_table(&conf_db, "STP_MST_PORT");
+        TableConnector conf_vlan_member_table(&conf_db, CFG_VLAN_MEMBER_TABLE_NAME);
         // VLAN DB Tables
         TableConnector state_vlan_member_table(&state_db, STATE_VLAN_MEMBER_TABLE_NAME);
 
@@ -58,6 +59,7 @@ int main(int argc, char **argv)
             conf_stp_vlan_port_table,
             conf_stp_port_table,
             conf_lag_member_table,
+            conf_vlan_member_table,
             state_vlan_member_table,
             conf_mst_global_table,
             conf_mst_inst_table,
@@ -75,7 +77,7 @@ int main(int argc, char **argv)
         STP_INIT_READY_MSG msg;
         memset(&msg, 0, sizeof(STP_INIT_READY_MSG));
         msg.max_stp_instances = stpmgr.getStpMaxInstances();
-        stpmgr.sendMsgStpd(STP_INIT_READY, sizeof(msg), (void *)&msg);
+        stpmgr.sendMsgStpd(STP_INIT_READY, sizeof(msg), (void *)&msg, L2_NONE);
 
         // Get Base MAC
         Table table(&conf_db, "DEVICE_METADATA");
