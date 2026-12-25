@@ -907,6 +907,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn waits_longer_after_every_failure() {
+        let (mut actor, _input, _server) = connect("drop-and-reconnect", &[]).await;
+        for seconds in [1, 2, 4, 8, 16, 30, 30] {
+            let longest = Duration::from_secs(seconds);
+            let start = Instant::now();
+            actor.suspend("test");
+            // Up to half of a delay is random.
+            let delay = actor.retry_at.unwrap() - start;
+            assert!(delay >= longest / 2 && delay < longest * 11 / 10);
+        }
+    }
+
+    #[tokio::test]
     async fn shutdown_does_not_wait_for_an_unavailable_server() {
         let (mut actor, input, _server) = connect("drop-and-reconnect", &[]).await;
         actor.inserts.spawn(std::future::pending());
@@ -952,6 +965,24 @@ mod tests {
             let (actor, _input) = ClickHouseActor::new(config).unwrap();
             assert_eq!(actor.config.in_flight, in_flight);
         }
+    }
+
+    #[tokio::test]
+    async fn never_exceeds_the_inserts_in_flight() {
+        let (mut actor, _input, _server) = connect("stop", &[]).await;
+        actor.config.in_flight = 2;
+        let (reply, replied) = tokio::sync::oneshot::channel();
+        actor.inserts.spawn(std::future::pending());
+        actor.inserts.spawn(async { replied.await.unwrap() });
+        let record = (1, &layout("port", 1), vec![1]);
+        actor.accept(batch(&[record])).await.unwrap();
+        let flush = tokio::time::timeout(Duration::ZERO, actor.flush());
+        assert!(flush.await.is_err());
+        assert_eq!((actor.sent.inserts, actor.inserts.len()), (0, 2));
+
+        reply.send((Counts::default(), Ok((1, 1)))).ok().unwrap();
+        actor.flush().await.unwrap();
+        assert_eq!((actor.sent.inserts, actor.inserts.len()), (1, 2));
     }
 
     #[test]
