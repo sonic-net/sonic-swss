@@ -833,6 +833,7 @@ mod tests {
         actor.run().await.unwrap();
         let requests = server.await.unwrap();
         let (first, second) = (samples(&requests[1].1), samples(&requests[3].1));
+        assert_eq!((first[0].block_no, second[0].block_no), (0, 1 << 32));
         assert_eq!(
             (first[0].layout_id, &first[0].records[..]),
             (1, &[(1, vec![1])][..])
@@ -866,7 +867,7 @@ mod tests {
                 "Fatal",
             ),
             (
-                &["307 Moved\r\nLocation: /\r\nContent-Length: 0\r\n\r\n"],
+                &["302 Found\r\nLocation: /\r\nContent-Length: 0\r\n\r\n"],
                 "Fatal",
             ),
             (

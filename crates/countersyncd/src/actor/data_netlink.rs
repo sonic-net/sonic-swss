@@ -529,7 +529,7 @@ impl DataNetlinkActor {
 
     /// Receives the next datagram if it holds exactly one message of this family. The
     /// kernel writes its payload straight into the vector for the recipients. A second copy
-    /// takes about a sixth more memory bandwidth, which is what limits a switch. Any other
+    /// takes about a fifth more memory bandwidth, which is what limits a switch. Any other
     /// datagram stays in the socket for `recv_netlink_datagram`.
     fn recv_single_payload(
         fd: RawFd,

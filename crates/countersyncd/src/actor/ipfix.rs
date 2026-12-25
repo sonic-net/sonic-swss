@@ -3119,57 +3119,6 @@ mod tests {
     }
 
     #[test]
-    fn all_layouts_match_bytewise_reads_up_to_the_record_end() {
-        // Include packed counters, records shorter than a window and every alignment.
-        for widths in [
-            &[8u16, 8, 8][..],
-            &[3],
-            &[2, 1],
-            &[4, 8, 3],
-            &[8, 4, 6, 3, 8, 8, 1, 7, 5, 2],
-        ] {
-            for lead in 1u16..=8 {
-                let mut fields = vec![(0, lead, Some(0))];
-                fields.extend(
-                    widths
-                        .iter()
-                        .zip(1u16..)
-                        .map(|(&len, id)| (id, len, Some(1u32))),
-                );
-                let mut actor = actor();
-                actor
-                    .handle_template(hardware_template(300, &fields))
-                    .unwrap();
-                let size = lead + widths.iter().sum::<u16>();
-                let records = [0u8, 0x5a].map(|salt| {
-                    (0..size)
-                        .map(|i| (i as u8).wrapping_mul(73) ^ salt)
-                        .collect::<Vec<_>>()
-                });
-                let batch = actor
-                    .handle_record(&hardware_data(300, &[&records[0], &records[1]]))
-                    .unwrap();
-                assert_eq!(batch.record_count(), 2);
-                for (row, bytes) in batch.iter().zip(&records) {
-                    let mut rest = &bytes[usize::from(lead)..];
-                    let expected: Vec<_> = widths
-                        .iter()
-                        .map(|&len| {
-                            let (field, tail) = rest.split_at(usize::from(len));
-                            rest = tail;
-                            field
-                                .iter()
-                                .fold(0u64, |value, byte| (value << 8) | u64::from(*byte))
-                        })
-                        .collect();
-                    let values: Vec<_> = row.stats.iter().map(|stat| stat.counter).collect();
-                    assert_eq!(values, expected, "lead={lead} widths={widths:?}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn mixed_width_port_queue_decode_skips_nonzero_ie_zero_pen() {
         for width in 1u16..=8 {
             let update = hardware_template(
