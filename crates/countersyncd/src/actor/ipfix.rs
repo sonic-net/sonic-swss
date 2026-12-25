@@ -2416,8 +2416,8 @@ mod tests {
     }
 
     #[test]
-    fn sn5640_split_timestamp_and_placeholder_layout_decodes_both_templates() {
-        // Minimized from the SN5640 capture: standard322/4 +325/4,
+    fn split_timestamp_and_placeholder_layout_decodes_both_templates() {
+        // Minimized from a hardware capture: standard322/4 +325/4,
         // enterprise325 is a counter, repeated zero-PEN slots, continuation
         // without timestamp. Placeholder payload is deliberately nonzero.
         let mut first = hardware_template(
@@ -2606,9 +2606,9 @@ mod tests {
     }
 
     #[test]
-    fn sn5640_capture_sized_concatenated_templates_decode_all_real_counters() {
+    fn capture_sized_concatenated_templates_decode_all_real_counters() {
         // Same field counts, widths, placeholder counts and message sizes as
-        // the captured SN5640 Queue snapshot; object IDs are normalized here.
+        // a captured Queue snapshot; object IDs are normalized here.
         let mut snapshot = None;
         let mut input = Vec::new();
         for (id, objects, placeholder8, placeholder4, wire_len, record_len) in [
