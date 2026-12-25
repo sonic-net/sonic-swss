@@ -1,6 +1,7 @@
 use std::{
     error::Error,
     fmt::{Display, Formatter},
+    ops::Range,
     sync::Arc,
     time::{Duration, SystemTime},
 };
@@ -92,6 +93,59 @@ struct CompiledCounter {
     stat_id: u32,
 }
 
+/// Where the counters of a record are, decided once per template.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum CounterLayout {
+    /// Consecutive 64-bit counters, which are decoded with vector instructions.
+    Packed(Range<usize>),
+    Windows(Arc<[CounterWindow]>),
+}
+
+impl CounterLayout {
+    fn new(counters: &[CompiledCounter], record_len: usize) -> Self {
+        let start = counters[0].offset;
+        let is_packed = counters
+            .iter()
+            .enumerate()
+            .all(|(i, counter)| counter.len == 8 && counter.offset == start + 8 * i);
+        if is_packed {
+            Self::Packed(start..start + 8 * counters.len())
+        } else {
+            let window = |counter| CounterWindow::new(counter, record_len);
+            Self::Windows(counters.iter().map(window).collect())
+        }
+    }
+}
+
+/// An 8-byte load inside the record and the shifts that isolate one counter, so
+/// every width from 1 to 8 bytes takes the same branch-free path. Kept apart from
+/// the much larger `CompiledCounter` because decoding walks it for every record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CounterWindow {
+    offset: u32,
+    left: u8,
+    right: u8,
+}
+
+impl CounterWindow {
+    fn new(counter: &CompiledCounter, record_len: usize) -> Self {
+        // Fields near the end of the record load the last 8 bytes instead.
+        let offset = counter.offset.min(record_len.saturating_sub(8));
+        Self {
+            offset: u32::try_from(offset).expect("field count bounds the record length"),
+            left: ((counter.offset - offset) * 8) as u8,
+            right: 64 - counter.len * 8,
+        }
+    }
+
+    #[inline]
+    fn read(self, record: &[u8]) -> u64 {
+        let start = self.offset as usize;
+        let word = record[start..start + 8].try_into().expect("8-byte window");
+        (u64::from_be_bytes(word) << self.left) >> self.right
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ObservationTime {
     RawNanoseconds {
@@ -148,6 +202,7 @@ struct CompiledTemplate {
     owner: Arc<str>,
     observation_time: ObservationTime,
     counters: Arc<[CompiledCounter]>,
+    layout: CounterLayout,
     metadata: Arc<[SAIStatMetadata]>,
     record_len: usize,
 }
@@ -890,13 +945,27 @@ impl IpfixActor {
                         .expect("System time should be after Unix epoch")
                         .as_nanos() as u64
                 });
-            batch.push_shared_record(
-                observation_time,
-                template.metadata.clone(),
-                template.counters.iter().map(|counter| read_be_u64(
-                        &record[counter.offset..counter.offset + counter.len as usize],
-                    )),
-            );
+            let metadata = template.metadata.clone();
+            match &template.layout {
+                CounterLayout::Packed(range) => {
+                    let words = record[range.clone()].chunks_exact(8);
+                    let values = words
+                        .map(|word| u64::from_be_bytes(word.try_into().expect("8-byte word")));
+                    batch.push_shared_record(observation_time, metadata, values);
+                }
+                CounterLayout::Windows(windows) => {
+                    // A record shorter than one window is padded, not read past.
+                    let mut short = [0u8; 8];
+                    let record = if record.len() < 8 {
+                        short[..record.len()].copy_from_slice(record);
+                        &short[..]
+                    } else {
+                        record
+                    };
+                    let values = windows.iter().map(|window| window.read(record));
+                    batch.push_shared_record(observation_time, metadata, values);
+                }
+            }
         }
     }
 
@@ -1335,6 +1404,7 @@ fn compile_template_set(
             key,
             owner: Arc::clone(owner),
             observation_time,
+            layout: CounterLayout::new(&counters, record_len),
             metadata: counters.iter().map(|counter|SAIStatMetadata::new(counter.object_name.clone(),counter.type_id,counter.stat_id)).collect::<Vec<_>>().into(),
             counters: counters.into(),
             record_len,
@@ -2416,8 +2486,8 @@ mod tests {
     }
 
     #[test]
-    fn sn5640_split_timestamp_and_placeholder_layout_decodes_both_templates() {
-        // Minimized from the SN5640 capture: standard322/4 +325/4,
+    fn split_timestamp_and_placeholder_layout_decodes_both_templates() {
+        // Minimized from a hardware capture: standard322/4 +325/4,
         // enterprise325 is a counter, repeated zero-PEN slots, continuation
         // without timestamp. Placeholder payload is deliberately nonzero.
         let mut first = hardware_template(
@@ -2606,9 +2676,9 @@ mod tests {
     }
 
     #[test]
-    fn sn5640_capture_sized_concatenated_templates_decode_all_real_counters() {
+    fn capture_sized_concatenated_templates_decode_all_real_counters() {
         // Same field counts, widths, placeholder counts and message sizes as
-        // the captured SN5640 Queue snapshot; object IDs are normalized here.
+        // a captured Queue snapshot; object IDs are normalized here.
         let mut snapshot = None;
         let mut input = Vec::new();
         for (id, objects, placeholder8, placeholder4, wire_len, record_len) in [
