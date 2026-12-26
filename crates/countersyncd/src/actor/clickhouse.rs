@@ -319,9 +319,9 @@ impl Endpoint {
         let code = code.and_then(|code| code.to_str().ok()?.parse().ok());
         Err(match (status.as_u16(), code) {
             (408 | 429 | 502 | 503 | 504, _) => InsertError::Unavailable(message),
-            // TOO_MANY_SIMULTANEOUS_QUERIES, MEMORY_LIMIT_EXCEEDED, TOO_MANY_PARTS,
-            // QUERY_WAS_CANCELLED (by a shutdown).
-            (500, Some(202 | 241 | 252 | 394)) => InsertError::Unavailable(message),
+            // TOO_MANY_SIMULTANEOUS_QUERIES, MEMORY_LIMIT_EXCEEDED, NOT_ENOUGH_SPACE,
+            // TOO_MANY_PARTS, QUERY_WAS_CANCELLED (by a shutdown).
+            (500, Some(202 | 241 | 243 | 252 | 394)) => InsertError::Unavailable(message),
             _ => InsertError::Fatal(message),
         })
     }
@@ -873,6 +873,10 @@ mod tests {
             (
                 &["500 No\r\nX-ClickHouse-Exception-Code: 60\r\nContent-Length: 0\r\n\r\n"],
                 "Fatal",
+            ),
+            (
+                &["500 No\r\nX-ClickHouse-Exception-Code: 243\r\nContent-Length: 0\r\n\r\n"],
+                "Unavailable",
             ),
             (
                 &["500 No\r\nX-ClickHouse-Exception-Code: 252\r\nContent-Length: 0\r\n\r\n"],

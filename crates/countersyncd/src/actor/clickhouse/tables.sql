@@ -11,8 +11,8 @@
 -- third of the space of rows by time, and a query only reads the counters that it asks for. `summaries` keeps four
 -- numbers instead of the values of each row. That takes a twentieth of the space.
 --
--- The server deletes samples 3 days after it received them, and their summaries after 10 days. Change the TTL of
--- `curves` and `summaries` to keep them longer or shorter. `times` has to stay as long as both.
+-- The server deletes samples and their summaries 3 days after it received them. Change the TTL of `curves` and
+-- `summaries` to keep them longer or shorter. `times` has to stay as long as both.
 
 CREATE TABLE layouts
 (
@@ -39,9 +39,10 @@ ENGINE = MergeTree
 -- Lets a query skip the parts that end before its range.
 PARTITION BY toStartOfHour(toDateTime(intDiv(last_ns, 1000000000), 'UTC'))
 ORDER BY (source, run_id, layout_id, first_ns)
-TTL received + INTERVAL 10 DAY
-SETTINGS ttl_only_drop_parts = 1, merge_with_ttl_timeout = 600, min_bytes_for_wide_part = 536870912,
-    index_granularity_bytes = 1048576, use_primary_key_cache = 1, auto_statistics_types = '';
+TTL received + INTERVAL 3 DAY
+SETTINGS ttl_only_drop_parts = 1, merge_with_ttl_timeout = 600, min_free_disk_bytes_to_perform_insert = 10737418240,
+    min_bytes_for_wide_part = 536870912, index_granularity_bytes = 1048576, use_primary_key_cache = 1,
+    auto_statistics_types = '';
 
 CREATE TABLE curves
 (
@@ -52,7 +53,9 @@ CREATE TABLE curves
     block_no UInt64 CODEC(Delta(8), ZSTD(1)),
     first_ns UInt64 CODEC(Delta(8), ZSTD(1)),
     last_ns UInt64 CODEC(Delta(8), ZSTD(1)),
-    values Array(UInt64) CODEC(Delta(8), ZSTD(1)),
+    -- T64 cuts the high bits that the increases do not use, and puts bytes of the same place together. ZSTD then
+    -- needs less time, and a tenth less space.
+    values Array(UInt64) CODEC(Delta(8), T64, ZSTD(1)),
     received DateTime DEFAULT now()
 )
 ENGINE = MergeTree
@@ -62,6 +65,8 @@ TTL received + INTERVAL 3 DAY
 SETTINGS
     -- Delete whole parts. ClickHouse before 26.3 only looks for them every 4 hours by default.
     ttl_only_drop_parts = 1, merge_with_ttl_timeout = 600,
+    -- Refuse INSERTs when less than 10 GiB are free. On a full disk, ClickHouse cannot even delete a partition.
+    min_free_disk_bytes_to_perform_insert = 10737418240,
     -- Merge more parts at once and none beyond 4 GiB, to write every value less often. Small parts are one file each.
     merge_selector_base = 12, max_bytes_to_merge_at_max_space_in_pool = 4294967296, min_bytes_for_wide_part = 536870912,
     -- Read 1 MB instead of 10 MB per counter for a short range. The cache limits the memory of the larger index.
@@ -86,10 +91,10 @@ CREATE TABLE summaries
 ENGINE = MergeTree
 PARTITION BY toStartOfHour(toDateTime(intDiv(first_ns, 1000000000), 'UTC'))
 ORDER BY (source, run_id, layout_id, field_position, first_ns)
-TTL received + INTERVAL 10 DAY
-SETTINGS ttl_only_drop_parts = 1, merge_with_ttl_timeout = 600, merge_selector_base = 12,
-    max_bytes_to_merge_at_max_space_in_pool = 4294967296, min_bytes_for_wide_part = 536870912,
-    use_primary_key_cache = 1, auto_statistics_types = '';
+TTL received + INTERVAL 3 DAY
+SETTINGS ttl_only_drop_parts = 1, merge_with_ttl_timeout = 600, min_free_disk_bytes_to_perform_insert = 10737418240,
+    merge_selector_base = 12, max_bytes_to_merge_at_max_space_in_pool = 4294967296,
+    min_bytes_for_wide_part = 536870912, use_primary_key_cache = 1, auto_statistics_types = '';
 
 -- As usual for ClickHouse, there is no fsync: a power failure of the server can lose the last seconds. Set
 -- fsync_after_insert = 1 and fsync_part_directory = 1 for these tables to prevent that. INSERTs are then only fast on
@@ -167,7 +172,7 @@ INNER JOIN wanted USING (run_id, layout_id, field_position)
 ARRAY JOIN timestamps_ns AS timestamp_ns, values AS value
 WHERE timestamp_ns BETWEEN {from_ns:UInt64} AND {to_ns:UInt64};
 
--- One row per counter and step, for long ranges, many counters, or samples that are already deleted:
+-- One row per counter and step, for long ranges or many counters:
 --
 --     SELECT * FROM overview(src = 'switch', objects = ['Ethernet0', 'Ethernet8'],
 --         stats = ['SAI_PORT_STAT_IF_IN_OCTETS'], from_ns = 1798070400000000000, to_ns = 1798071000000000000,
