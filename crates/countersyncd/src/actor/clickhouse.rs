@@ -233,7 +233,7 @@ struct Endpoint {
 
 impl Endpoint {
     fn new(config: &ClickHouseArgs) -> Result<Self, String> {
-        let url = Url::parse(config.endpoint.as_deref().unwrap_or_default())
+        let mut url = Url::parse(config.endpoint.as_deref().unwrap_or_default())
             .map_err(|e| format!("ClickHouse endpoint: {e}"))?;
         let has_extras = !url.username().is_empty()
             || url.password().is_some()
@@ -253,6 +253,9 @@ impl Endpoint {
             .pool_idle_timeout(Duration::from_secs(5));
         if let (Some(host), Some(address)) = (url.host_str(), config.connect_addr) {
             client = client.resolve(host, address);
+            // A port in the URL would take precedence over the one of the address.
+            url.set_port(Some(address.port()))
+                .expect("an HTTPS URL can have a port");
         }
         if let Some(path) = &config.ca_file {
             let certificate = Certificate::from_pem(read(path)?.as_bytes());
@@ -659,7 +662,6 @@ mod tests {
         let mut endpoint = Endpoint::new(&config).unwrap();
         for url in [&mut endpoint.samples, &mut endpoint.layouts] {
             url.set_scheme("http").unwrap();
-            url.set_port(Some(address.port())).unwrap();
         }
         let (actor, input) =
             ClickHouseActor::with_endpoint(config, Handle::current(), endpoint, "run");
@@ -812,6 +814,23 @@ mod tests {
             points: 40 * 5003,
         };
         assert_eq!((actor.sent, actor.committed), (expected, expected));
+    }
+
+    #[tokio::test]
+    async fn times_never_decrease_within_a_block() {
+        let (mut actor, input, server) = connect("stop", &[OK, OK]).await;
+        let port = layout("port", 1);
+        // The clock was set back once.
+        let records = [5, 7, 7, 3, 4].map(|time| (time, &port, vec![time]));
+        input.send(batch(&records)).await.unwrap();
+        drop(input);
+        actor.run().await.unwrap();
+        let requests = server.await.unwrap();
+        let blocks: Vec<Vec<_>> = samples(&requests[1].1)
+            .into_iter()
+            .map(|block| block.records.into_iter().map(|(time, _)| time).collect())
+            .collect();
+        assert_eq!(blocks, [vec![5, 7, 7], vec![3, 4]]);
     }
 
     #[tokio::test]

@@ -40,7 +40,7 @@ pub(super) fn layouts(batches: &[SAIStatsBatchMessage]) -> Vec<Fields> {
     layouts
 }
 
-/// Returns consecutive Zstd frames, one per block, and their number. `layouts` has the
+/// Returns the blocks, as consecutive Zstd frames, and their number. `layouts` has the
 /// ID of every layout, and blocks are numbered from `first_block_no`.
 pub(super) fn encode(
     batches: &[SAIStatsBatchMessage],
@@ -61,13 +61,7 @@ pub(super) fn encode(
         let mut rest = &records[..];
         while !rest.is_empty() {
             let ids = (first_block_no + blocks, *layout_id);
-            let start = body.len();
-            let mut count = rest.len();
-            // The length of a block comes first, so start again if it was too long.
-            while let Some(fitting) = encode_block(&mut body, &rest[..count], ids, run, level)? {
-                body.truncate(start);
-                count = fitting;
-            }
+            let count = encode_block(&mut body, rest, ids, run, level)?;
             rest = &rest[count..];
             blocks += 1;
         }
@@ -75,51 +69,58 @@ pub(super) fn encode(
     Ok((body, blocks))
 }
 
-/// Appends a block with all these records, or returns how many of them precede the
-/// first one with a value that is out of range. That one has to start another block,
-/// so every UInt64 value is stored exactly.
+/// Appends a block with as many of these records as possible, and returns their number.
+/// It ends before a value that is out of range, so every UInt64 value is stored exactly.
+/// It also ends before a record that is older than the last one, because the table finds
+/// blocks by the times of their first and last record.
 fn encode_block(
     body: &mut Vec<u8>,
     records: &[(u64, &[u64])],
     (block_no, layout_id): (u64, u64),
     run: &[u8],
     level: i32,
-) -> io::Result<Option<usize>> {
+) -> io::Result<usize> {
     // Wrapping arithmetic also covers counters that overflow.
     let first = records[0].1.iter();
     let origins: Vec<_> = first.map(|v| v.wrapping_sub(MAX_DECREASE)).collect();
+    let start = body.len();
+    let mut offsets = Encoder::new(&mut *body, level)?;
     let mut chunk = Vec::with_capacity(CHUNK_BYTES + 4 * origins.len());
-    varuint(&mut chunk, 7);
-    varuint(&mut chunk, 1);
-    chunk.extend_from_slice(run);
-    column(&mut chunk, "block_no", "UInt64");
-    uint64(&mut chunk, block_no);
-    column(&mut chunk, "layout_id", "UInt64");
-    uint64(&mut chunk, layout_id);
-    column(&mut chunk, "timestamps_ns", "Array(UInt64)");
-    uint64_array(&mut chunk, records.iter().map(|(time, _)| *time));
-    column(&mut chunk, "origins", "Array(UInt64)");
-    uint64_array(&mut chunk, origins.iter().copied());
-    column(&mut chunk, "offsets32", "Array(Array(UInt32))");
-    let ends = (0..records.len()).map(|row| ((row + 1) * origins.len()) as u64);
-    uint64_array(&mut chunk, ends);
-
-    let mut frame = Encoder::new(body, level)?;
-    for (row, (_, values)) in records.iter().enumerate() {
-        if !push_offsets(&mut chunk, values, &origins) {
-            return Ok(Some(row));
+    let (mut count, mut last) = (0, 0);
+    for (time, values) in records {
+        if *time < last || !push_offsets(&mut chunk, values, &origins) {
+            break;
         }
+        (count, last) = (count + 1, *time);
         if chunk.len() >= CHUNK_BYTES {
-            frame.write_all(&chunk)?;
+            offsets.write_all(&chunk)?;
             chunk.clear();
         }
     }
-    frame.write_all(&chunk)?;
-    frame.finish()?;
-    Ok(None)
+    offsets.write_all(&chunk)?;
+    offsets.finish()?;
+
+    // The rest of the block depends on the number of records, but precedes the offsets.
+    let mut head = Vec::new();
+    varuint(&mut head, 7);
+    varuint(&mut head, 1);
+    head.extend_from_slice(run);
+    column(&mut head, "block_no", "UInt64");
+    uint64(&mut head, block_no);
+    column(&mut head, "layout_id", "UInt64");
+    uint64(&mut head, layout_id);
+    column(&mut head, "timestamps_ns", "Array(UInt64)");
+    uint64_array(&mut head, records[..count].iter().map(|(time, _)| *time));
+    column(&mut head, "origins", "Array(UInt64)");
+    uint64_array(&mut head, origins.iter().copied());
+    column(&mut head, "offsets32", "Array(Array(UInt32))");
+    let ends = (0..count).map(|row| ((row + 1) * origins.len()) as u64);
+    uint64_array(&mut head, ends);
+    body.splice(start..start, zstd::bulk::compress(&head, level)?);
+    Ok(count)
 }
 
-/// Returns false if a value is out of range.
+/// Appends nothing and returns false if a value is out of range.
 fn push_offsets(chunk: &mut Vec<u8>, values: &[u64], origins: &[u64]) -> bool {
     let start = chunk.len();
     chunk.resize(start + 4 * values.len(), 0);
@@ -130,5 +131,9 @@ fn push_offsets(chunk: &mut Vec<u8>, values: &[u64], origins: &[u64]) -> bool {
         used |= offset;
         bytes.copy_from_slice(&(offset as u32).to_le_bytes());
     }
-    used <= u64::from(u32::MAX)
+    let fits = used <= u64::from(u32::MAX);
+    if !fits {
+        chunk.truncate(start);
+    }
+    fits
 }

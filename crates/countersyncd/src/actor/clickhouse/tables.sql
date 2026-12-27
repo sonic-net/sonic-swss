@@ -179,8 +179,8 @@ WHERE timestamp_ns BETWEEN {from_ns:UInt64} AND {to_ns:UInt64};
 --         step_ns = 1000000000)
 --
 -- `per_second` is the average increase, and `largest_increase` the highest one from a sample to the next in the same
--- block. A block counts for the step in which it starts, so a step should be much longer than a block, which usually
--- takes up to 100 ms.
+-- block. A restart of countersyncd within a step adds no other row. A block counts for the step in which it starts, so
+-- a step should be much longer than a block, which usually takes up to 100 ms.
 CREATE VIEW overview AS
 WITH wanted AS
 (
@@ -191,13 +191,14 @@ WITH wanted AS
     WHERE source = {src:String} AND field.object_name IN {objects:Array(String)}
         AND field.stat_name IN {stats:Array(String)}
 )
-SELECT object_name, stat_name, step_start_ns, per_second, largest_increase, highest_value
+SELECT object_name, stat_name, step_start_ns, sum(increase) * 1e9 / sum(duration_ns) AS per_second,
+    max(steps.largest_increase) AS largest_increase, max(steps.highest_value) AS highest_value
 FROM
 (
     SELECT run_id, layout_id, field_position,
         intDiv(first_ns, {step_ns:UInt64}) * {step_ns:UInt64} AS step_start_ns,
-        toInt64(argMax(last_value, last_ns) - argMin(first_value, first_ns)) * 1e9
-            / (max(last_ns) - min(first_ns)) AS per_second,
+        toInt64(argMax(last_value, last_ns) - argMin(first_value, first_ns)) AS increase,
+        max(last_ns) - min(first_ns) AS duration_ns,
         max(summaries.largest_increase) AS largest_increase,
         max(summaries.highest_value) AS highest_value
     FROM summaries
@@ -216,4 +217,5 @@ FROM
         AND first_ns <= {to_ns:UInt64} AND last_ns >= {from_ns:UInt64}
     GROUP BY run_id, layout_id, field_position, step_start_ns
 ) AS steps
-INNER JOIN wanted USING (run_id, layout_id, field_position);
+INNER JOIN wanted USING (run_id, layout_id, field_position)
+GROUP BY object_name, stat_name, step_start_ns;
