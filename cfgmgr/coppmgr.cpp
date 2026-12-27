@@ -300,7 +300,7 @@ CoppMgr::CoppMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, c
         m_cfgCoppTrapTable(cfgDb, CFG_COPP_TRAP_TABLE_NAME),
         m_cfgCoppGroupTable(cfgDb, CFG_COPP_GROUP_TABLE_NAME),
         m_cfgFeatureTable(cfgDb, CFG_FEATURE_TABLE_NAME),
-        m_cfgCoppTrapExcludePortsTable(cfgDb, CFG_COPP_TRAP_EXCLUDE_PORTS_TABLE_NAME),
+        m_cfgCoppTrapExcludeTable(cfgDb, CFG_COPP_TRAP_EXCLUDE_TABLE_NAME),
         m_cfgPortTable(cfgDb, CFG_PORT_TABLE_NAME),
         m_cfgLagMemberTable(cfgDb, CFG_LAG_MEMBER_TABLE_NAME),
         m_appCoppTable(appDb, APP_COPP_TABLE_NAME),
@@ -537,6 +537,7 @@ void CoppMgr::addTrap(string trap_ids, string trap_group)
     fvs.push_back(fv1);
     if (!checkTrapGroupPending(trap_group))
     {
+        addExcludePortsFv(trap_group, fvs);
         m_appCoppTable.set(trap_group, fvs);
         setCoppGroupStateOk(trap_group);
     }
@@ -906,7 +907,6 @@ void CoppMgr::doCoppGroupTask(Consumer &consumer)
                 m_appCoppTable.del(key);
                 delCoppGroupStateOk(key);
             }
-            m_groupExcludePorts.erase(key);
 
             /* If the COPP group was part of init config, it needs to be recreated
              * with field values from init. The configuration delete should just clear
@@ -935,6 +935,7 @@ void CoppMgr::doCoppGroupTask(Consumer &consumer)
             else
             {
                 m_coppGroupFvs.erase(key);
+                m_groupExcludePorts.erase(key);
             }
         }
         it = consumer.m_toSync.erase(it);
@@ -982,25 +983,18 @@ void CoppMgr::doFeatureTask(Consumer &consumer)
     }
 }
 
+/* Build exclude_ports: "<trap id>:<port>,...;<trap id>:<port>,...". Each list is final, so a
+ * trap id with its own list doesn't also use the one for all traps. The value is the same for
+ * every trap group, so moving a trap between groups doesn't change it.
+ */
 void CoppMgr::loadExcludePorts()
 {
-    vector<FieldValueTuple> fvs;
-    set<string> ports;
-    m_cfgCoppTrapExcludePortsTable.get("GLOBAL", fvs);
-    for (auto &fv : fvs)
-    {
-        if (fvField(fv) == "ports@" || fvField(fv) == "ports")
-        {
-            for (auto &port : tokenize(fvValue(fv), list_item_delimiter))
-            {
-                ports.insert(port);
-            }
-        }
-    }
+    vector<string> rules;
+    m_cfgCoppTrapExcludeTable.getKeys(rules);
 
     set<string> lag_members;
     vector<string> lag_member_keys;
-    if (!ports.empty())
+    if (!rules.empty())
     {
         m_cfgLagMemberTable.getKeys(lag_member_keys);
     }
@@ -1013,25 +1007,68 @@ void CoppMgr::loadExcludePorts()
         }
     }
 
-    m_excludePorts.clear();
-    for (auto &port : ports)
+    map<string, set<string>> trap_ports;
+    for (auto &rule : rules)
     {
-        vector<FieldValueTuple> port_fvs;
-        if (!m_cfgPortTable.get(port, port_fvs))
+        vector<FieldValueTuple> fvs;
+        vector<string> ports;
+        vector<string> traps;
+        m_cfgCoppTrapExcludeTable.get(rule, fvs);
+        for (auto &fv : fvs)
         {
-            SWSS_LOG_NOTICE("Ignoring trap exclude port %s, not a configured port", port.c_str());
+            if (fvField(fv) == "ports@" || fvField(fv) == "ports")
+            {
+                ports = tokenize(fvValue(fv), list_item_delimiter);
+            }
+            else if (fvField(fv) == "traps@" || fvField(fv) == "traps")
+            {
+                traps = tokenize(fvValue(fv), list_item_delimiter);
+            }
+        }
+        if (traps.empty())
+        {
+            traps.push_back(COPP_EXCLUDE_PORTS_ALL_TRAPS);
+        }
+
+        for (auto &port : ports)
+        {
+            vector<FieldValueTuple> port_fvs;
+            if (!m_cfgPortTable.get(port, port_fvs))
+            {
+                SWSS_LOG_NOTICE("Ignoring port %s in trap exclude rule %s, not a configured port",
+                                port.c_str(), rule.c_str());
+                continue;
+            }
+            if (lag_members.find(port) != lag_members.end())
+            {
+                SWSS_LOG_NOTICE("Ignoring port %s in trap exclude rule %s, it is a PortChannel member",
+                                port.c_str(), rule.c_str());
+                continue;
+            }
+            for (auto &trap : traps)
+            {
+                trap_ports[trap].insert(port);
+            }
+        }
+    }
+
+    const set<string> all_traps_ports = trap_ports[COPP_EXCLUDE_PORTS_ALL_TRAPS];
+    m_excludePorts.clear();
+    for (auto &it : trap_ports)
+    {
+        auto &ports = it.second;
+        ports.insert(all_traps_ports.begin(), all_traps_ports.end());
+        if (ports.empty() || (it.first != COPP_EXCLUDE_PORTS_ALL_TRAPS && ports == all_traps_ports))
+        {
             continue;
         }
-        if (lag_members.find(port) != lag_members.end())
+
+        string list;
+        for (auto &port : ports)
         {
-            SWSS_LOG_NOTICE("Ignoring trap exclude port %s, it is a PortChannel member", port.c_str());
-            continue;
+            list += (list.empty() ? "" : ",") + port;
         }
-        if (!m_excludePorts.empty())
-        {
-            m_excludePorts += list_item_delimiter;
-        }
-        m_excludePorts += port;
+        m_excludePorts += (m_excludePorts.empty() ? "" : ";") + it.first + ":" + list;
     }
 }
 
@@ -1069,7 +1106,8 @@ void CoppMgr::addExcludePortsFv(const string &trap_group, vector<FieldValueTuple
 
 void CoppMgr::updateGroupExcludePorts(const string &trap_group)
 {
-    if (checkTrapGroupPending(trap_group))
+    /* A pending group can still be in APPL_DB, and its list has to follow the rules to release ports */
+    if (checkTrapGroupPending(trap_group) && m_groupExcludePorts[trap_group].empty())
     {
         return;
     }
@@ -1085,9 +1123,9 @@ void CoppMgr::updateGroupExcludePorts(const string &trap_group)
     m_groupExcludePorts[trap_group] = ports;
 }
 
-void CoppMgr::doCoppTrapExcludePortsTask(Consumer &consumer)
+void CoppMgr::doCoppTrapExcludeTask(Consumer &consumer)
 {
-    /* The list is re-read from CONFIG_DB, so the entries themselves are not needed */
+    /* The rules are re-read from CONFIG_DB, so the entries themselves are not needed */
     consumer.m_toSync.clear();
 
     loadExcludePorts();
@@ -1114,9 +1152,9 @@ void CoppMgr::doTask(Consumer &consumer)
     {
         doFeatureTask(consumer);
     }
-    else if (table == CFG_COPP_TRAP_EXCLUDE_PORTS_TABLE_NAME || table == CFG_PORT_TABLE_NAME ||
+    else if (table == CFG_COPP_TRAP_EXCLUDE_TABLE_NAME || table == CFG_PORT_TABLE_NAME ||
              table == CFG_LAG_MEMBER_TABLE_NAME)
     {
-        doCoppTrapExcludePortsTask(consumer);
+        doCoppTrapExcludeTask(consumer);
     }
 }

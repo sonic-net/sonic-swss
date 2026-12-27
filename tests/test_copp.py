@@ -938,14 +938,17 @@ class TestCopp(object):
 
     def setup_exclude_ports(self, dvs):
         self.setup_copp(dvs)
-        self.exclude_ctbl = swsscommon.Table(self.cdb, "COPP_TRAP_EXCLUDE_PORTS")
+        self.exclude_ctbl = swsscommon.Table(self.cdb, "COPP_TRAP_EXCLUDE")
         self.port_oids = dvs.get_counters_db().get_entry("COUNTERS_PORT_NAME_MAP", "")
 
-    def set_exclude_ports(self, ports):
+    def set_exclude_ports(self, ports, traps=None, rule="fanout"):
         if ports is None:
-            self.exclude_ctbl._del("GLOBAL")
+            self.exclude_ctbl._del(rule)
         else:
-            self.exclude_ctbl.set("GLOBAL", swsscommon.FieldValuePairs([("ports@", ",".join(ports))]))
+            fvs = [("ports@", ",".join(ports))]
+            if traps:
+                fvs.append(("traps@", ",".join(traps)))
+            self.exclude_ctbl.set(rule, swsscommon.FieldValuePairs(fvs))
         time.sleep(2)
 
     def get_trap_exclude_ports(self, trap_id):
@@ -962,7 +965,7 @@ class TestCopp(object):
         for trap_id in trap_ids:
             assert self.get_trap_exclude_ports(trap_id) == expected, trap_id
 
-    def test_exclude_ports_global(self, dvs, testlog):
+    def test_exclude_ports_all_traps(self, dvs, testlog):
         self.setup_exclude_ports(dvs)
         (status, fvs) = self.capability_stbl.get("traps")
         assert status and dict(fvs).get("exclude_ports_supported") == "true"
@@ -970,6 +973,23 @@ class TestCopp(object):
         self.set_exclude_ports(["Ethernet4", "Ethernet0"])
         self.assert_excluded(["lacp", "arp_req", "ip2me", "udld"], ["Ethernet0", "Ethernet4"])
         self.set_exclude_ports(None)
+
+    def test_exclude_ports_per_trap(self, dvs, testlog):
+        self.setup_exclude_ports(dvs)
+        # arp_req and arp_resp are in the same group
+        self.set_exclude_ports(["Ethernet8"], ["arp_req", "ttl_error"], rule="some-traps")
+        self.assert_excluded(["arp_req", "ttl_error"], ["Ethernet8"])
+        self.assert_excluded(["lacp", "arp_resp"], [])
+
+        # Rules that cover the same trap add up
+        self.set_exclude_ports(["Ethernet0"])
+        self.assert_excluded(["arp_req", "ttl_error"], ["Ethernet0", "Ethernet8"])
+        self.assert_excluded(["lacp", "arp_resp"], ["Ethernet0"])
+
+        self.set_exclude_ports(None, rule="some-traps")
+        self.assert_excluded(["lacp", "arp_req", "arp_resp", "ttl_error"], ["Ethernet0"])
+        self.set_exclude_ports(None)
+        self.assert_excluded(["lacp", "arp_req", "arp_resp", "ttl_error"], [])
 
     def test_exclude_ports_update(self, dvs, testlog):
         self.setup_exclude_ports(dvs)

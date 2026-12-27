@@ -62,7 +62,8 @@ protected:
     DBConnector stateDb{"STATE_DB", 0};
     Table cfgPort{&cfgDb, CFG_PORT_TABLE_NAME};
     Table cfgLagMember{&cfgDb, CFG_LAG_MEMBER_TABLE_NAME};
-    Table cfgExclude{&cfgDb, CFG_COPP_TRAP_EXCLUDE_PORTS_TABLE_NAME};
+    Table cfgExclude{&cfgDb, CFG_COPP_TRAP_EXCLUDE_TABLE_NAME};
+    Table cfgTrap{&cfgDb, CFG_COPP_TRAP_TABLE_NAME};
     Table cfgGroup{&cfgDb, CFG_COPP_GROUP_TABLE_NAME};
     Table appCopp{&appDb, APP_COPP_TABLE_NAME};
 
@@ -82,7 +83,7 @@ protected:
             CFG_COPP_TRAP_TABLE_NAME,
             CFG_COPP_GROUP_TABLE_NAME,
             CFG_FEATURE_TABLE_NAME,
-            CFG_COPP_TRAP_EXCLUDE_PORTS_TABLE_NAME,
+            CFG_COPP_TRAP_EXCLUDE_TABLE_NAME,
             CFG_PORT_TABLE_NAME,
             CFG_LAG_MEMBER_TABLE_NAME,
         };
@@ -106,17 +107,39 @@ protected:
 TEST_F(CoppMgrExcludePortsTest, Validation)
 {
     // Duplicates are dropped, unknown ports and PortChannel members are skipped, the list is sorted
-    cfgExclude.set("GLOBAL", { { "ports@", "Ethernet4,Ethernet0,Ethernet4,Ethernet99,Ethernet8" } });
+    cfgExclude.set("fanout", { { "ports@", "Ethernet4,Ethernet0,Ethernet4,Ethernet99,Ethernet8" } });
     auto mgr = create();
 
-    EXPECT_EQ(excludePorts("queue4_group1"), "Ethernet0,Ethernet4");
-    EXPECT_EQ(excludePorts("default"), "Ethernet0,Ethernet4");
+    EXPECT_EQ(excludePorts("queue4_group1"), "*:Ethernet0,Ethernet4");
+    EXPECT_EQ(excludePorts("default"), "*:Ethernet0,Ethernet4");
     EXPECT_EQ(excludePorts("queue2_group1"), "<unset>");
+}
+
+TEST_F(CoppMgrExcludePortsTest, PerTrapRules)
+{
+    // Rules for the same trap add up
+    cfgExclude.set("dhcp", { { "ports@", "Ethernet4" }, { "traps@", "dhcp,dhcpv6" } });
+    cfgExclude.set("dhcp-lldp", { { "ports@", "Ethernet0" }, { "traps@", "dhcp,lldp" } });
+    // Only a PortChannel member, so the rule adds nothing
+    cfgExclude.set("member", { { "ports@", "Ethernet8" }, { "traps@", "bgp" } });
+    auto mgr = create();
+    EXPECT_EQ(excludePorts("queue4_group1"), "dhcp:Ethernet0,Ethernet4;dhcpv6:Ethernet4;lldp:Ethernet0");
+    EXPECT_EQ(excludePorts("default"), excludePorts("queue4_group1"));
+
+    // A rule for all traps is merged into each trap's own list
+    cfgExclude.set("fanout", { { "ports@", "Ethernet0" }, { "traps@", "" } });
+    notify(*mgr, cfgExclude);
+    EXPECT_EQ(excludePorts("queue4_group1"), "*:Ethernet0;dhcp:Ethernet0,Ethernet4;dhcpv6:Ethernet0,Ethernet4");
+
+    cfgExclude.del("dhcp");
+    cfgExclude.del("dhcp-lldp");
+    notify(*mgr, cfgPort);
+    EXPECT_EQ(excludePorts("queue4_group1"), "*:Ethernet0");
 }
 
 TEST_F(CoppMgrExcludePortsTest, NonTrapAction)
 {
-    cfgExclude.set("GLOBAL", { { "ports@", "Ethernet0" } });
+    cfgExclude.set("fanout", { { "ports@", "Ethernet0" } });
     auto mgr = create();
 
     cfgGroup.set("queue4_group1", { { "trap_action", "drop" } });
@@ -125,7 +148,7 @@ TEST_F(CoppMgrExcludePortsTest, NonTrapAction)
 
     cfgGroup.set("queue4_group1", { { "trap_action", "copy" } });
     notify(*mgr, cfgGroup);
-    EXPECT_EQ(excludePorts("queue4_group1"), "Ethernet0");
+    EXPECT_EQ(excludePorts("queue4_group1"), "*:Ethernet0");
 }
 
 TEST_F(CoppMgrExcludePortsTest, Dynamic)
@@ -133,9 +156,9 @@ TEST_F(CoppMgrExcludePortsTest, Dynamic)
     auto mgr = create();
     EXPECT_EQ(excludePorts("queue4_group1"), "<unset>");
 
-    cfgExclude.set("GLOBAL", { { "ports@", "Ethernet0" } });
+    cfgExclude.set("fanout", { { "ports@", "Ethernet0" } });
     notify(*mgr, cfgExclude);
-    EXPECT_EQ(excludePorts("queue4_group1"), "Ethernet0");
+    EXPECT_EQ(excludePorts("queue4_group1"), "*:Ethernet0");
 
     cfgLagMember.set("PortChannel1|Ethernet0", { { "NULL", "NULL" } });
     notify(*mgr, cfgLagMember);
@@ -143,16 +166,36 @@ TEST_F(CoppMgrExcludePortsTest, Dynamic)
 
     cfgLagMember.del("PortChannel1|Ethernet0");
     notify(*mgr, cfgLagMember);
-    EXPECT_EQ(excludePorts("queue4_group1"), "Ethernet0");
+    EXPECT_EQ(excludePorts("queue4_group1"), "*:Ethernet0");
 
-    cfgExclude.del("GLOBAL");
+    cfgExclude.del("fanout");
     notify(*mgr, cfgPort);
     EXPECT_EQ(excludePorts("queue4_group1"), "");
 }
 
+TEST_F(CoppMgrExcludePortsTest, TrapAlwaysEnabledChange)
+{
+    cfgExclude.set("fanout", { { "ports@", "Ethernet0" } });
+    auto mgr = create();
+
+    // Enabling the only trap of a group installs the group with the list
+    cfgTrap.set("sflow", { { "always_enabled", "true" } });
+    notify(*mgr, cfgTrap);
+    EXPECT_EQ(excludePorts("queue2_group1"), "*:Ethernet0");
+
+    // The group of a disabled trap stays in APPL_DB, so its list still has to follow the rules
+    cfgTrap.set("sflow", { { "always_enabled", "false" } });
+    cfgTrap.set("udld", { { "always_enabled", "false" } });
+    notify(*mgr, cfgTrap);
+    EXPECT_EQ(excludePorts("queue4_group3"), "*:Ethernet0");
+    cfgExclude.del("fanout");
+    notify(*mgr, cfgPort);
+    EXPECT_EQ(excludePorts("queue4_group3"), "");
+}
+
 TEST_F(CoppMgrExcludePortsTest, RestartNoChurn)
 {
-    cfgExclude.set("GLOBAL", { { "ports@", "Ethernet4,Ethernet0" } });
+    cfgExclude.set("fanout", { { "ports@", "Ethernet4,Ethernet0" } });
     auto mgr = create();
 
     auto sets = testing_db::getProducerSetCount(APP_COPP_TABLE_NAME);
@@ -160,5 +203,5 @@ TEST_F(CoppMgrExcludePortsTest, RestartNoChurn)
     mgr = create();
     EXPECT_EQ(testing_db::getProducerSetCount(APP_COPP_TABLE_NAME), sets);
     EXPECT_EQ(testing_db::getProducerDelCount(APP_COPP_TABLE_NAME), dels);
-    EXPECT_EQ(excludePorts("queue4_group1"), "Ethernet0,Ethernet4");
+    EXPECT_EQ(excludePorts("queue4_group1"), "*:Ethernet0,Ethernet4");
 }
