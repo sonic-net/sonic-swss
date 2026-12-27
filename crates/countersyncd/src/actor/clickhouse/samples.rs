@@ -6,6 +6,7 @@
 use super::native::{column, uint64, uint64_array, varuint};
 use crate::message::saistats::{SAIStatMetadata, SAIStatsBatchMessage, SAIStatsView};
 use std::{
+    collections::{HashMap, HashSet},
     io::{self, Write},
     sync::Arc,
 };
@@ -28,16 +29,18 @@ fn records(batches: &[SAIStatsBatchMessage]) -> impl Iterator<Item = (u64, &Fiel
     })
 }
 
+/// Identifies a layout. All its records share the allocation that belongs to their template.
+pub(super) fn address(fields: &Fields) -> usize {
+    Arc::as_ptr(fields).cast::<()>() as usize
+}
+
 /// The layouts of these batches, in order of their first record.
 pub(super) fn layouts(batches: &[SAIStatsBatchMessage]) -> Vec<Fields> {
-    let mut layouts: Vec<Fields> = Vec::new();
-    for (_, fields, _) in records(batches) {
-        // Records share the allocation that belongs to their template.
-        if !layouts.iter().any(|known| Arc::ptr_eq(known, fields)) {
-            layouts.push(Arc::clone(fields));
-        }
-    }
-    layouts
+    let mut known = HashSet::new();
+    records(batches)
+        .filter(|(_, fields, _)| known.insert(address(fields)))
+        .map(|(_, fields, _)| Arc::clone(fields))
+        .collect()
 }
 
 /// Returns the blocks, as consecutive Zstd frames, and their number. `layouts` has the
@@ -53,12 +56,13 @@ pub(super) fn encode(
     let points: usize = batches.iter().map(|batch| batch.counter_count()).sum();
     let mut body = Vec::with_capacity(4 * points / 3 * 2);
     let mut blocks = 0;
-    for (layout, layout_id) in layouts {
-        let records: Vec<_> = records(batches)
-            .filter(|(_, fields, _)| Arc::ptr_eq(fields, layout))
-            .map(|(time, _, values)| (time, values))
-            .collect();
-        let mut rest = &records[..];
+    let mut by_layout: HashMap<_, Vec<_>> = HashMap::new();
+    for (time, fields, values) in records(batches) {
+        let records = by_layout.entry(address(fields)).or_default();
+        records.push((time, values));
+    }
+    for (fields, layout_id) in layouts {
+        let mut rest = &by_layout[&address(fields)][..];
         while !rest.is_empty() {
             let ids = (first_block_no + blocks, *layout_id);
             let count = encode_block(&mut body, rest, ids, run, level)?;

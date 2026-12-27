@@ -871,6 +871,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn thousands_of_layouts_keep_their_order() {
+        let (mut actor, input, server) = connect("stop", &[OK, OK]).await;
+        // One template per queue.
+        let queues: Vec<_> = (0..4096).map(|_| layout("queue", 1)).collect();
+        for time in [1, 2] {
+            let records: Vec<_> = (0..)
+                .zip(&queues)
+                .map(|(i, fields)| (time, fields, vec![i + time]))
+                .collect();
+            input.send(batch(&records)).await.unwrap();
+        }
+        drop(input);
+        actor.run().await.unwrap();
+        let requests = server.await.unwrap();
+        let stored = samples(&requests[1].1);
+        assert_eq!(stored.len(), queues.len());
+        for (i, block) in (0..).zip(stored) {
+            assert_eq!((block.block_no, block.layout_id), (i, i + 1));
+            assert_eq!(block.records, [(1, vec![i + 1]), (2, vec![i + 2])]);
+        }
+    }
+
+    #[tokio::test]
     async fn loses_no_track_of_counters_while_the_server_is_unavailable() {
         let (mut actor, input, server) = connect("drop-and-reconnect", &[OK, LOST, OK, OK]).await;
         let port = layout("port", 1);

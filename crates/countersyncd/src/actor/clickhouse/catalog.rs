@@ -2,11 +2,11 @@
 //! them once, before the first samples that refer to them by ID.
 use super::{
     native::{column, string, uint64, varuint},
-    samples::Fields,
+    samples::{address, Fields},
     Endpoint, InsertError,
 };
 use crate::message::saistats::{SAIStat, SAIStatMetadata, SAIStatRef};
-use std::{io, sync::Arc};
+use std::{collections::HashMap, io, sync::Arc};
 use tokio::sync::OnceCell;
 
 const FIELDS_TYPE: &str = "Array(Tuple(object_name String, type_name String, stat_name String, type_id UInt32, stat_id UInt32))";
@@ -32,6 +32,7 @@ impl Registration {
 }
 
 struct Layout {
+    /// Also keeps their address from being used again.
     fields: Fields,
     id: u64,
     registration: Arc<Registration>,
@@ -40,7 +41,8 @@ struct Layout {
 pub(super) struct Catalog {
     /// The first two columns of every block: `source` and `run_id`.
     switch: Vec<u8>,
-    layouts: Vec<Layout>,
+    /// By the address of their fields.
+    layouts: HashMap<usize, Layout>,
     last_id: u64,
 }
 
@@ -52,7 +54,7 @@ impl Catalog {
         switch.extend_from_slice(run_column);
         Self {
             switch,
-            layouts: Vec::new(),
+            layouts: HashMap::new(),
             last_id: 0,
         }
     }
@@ -63,12 +65,6 @@ impl Catalog {
         self.layouts.clear();
     }
 
-    fn find(&self, fields: &Fields) -> Option<&Layout> {
-        self.layouts
-            .iter()
-            .find(|layout| Arc::ptr_eq(&layout.fields, fields))
-    }
-
     /// The ID of every layout, and the registration that its samples have to wait for.
     pub(super) fn resolve(
         &mut self,
@@ -77,11 +73,11 @@ impl Catalog {
     ) -> io::Result<Vec<(u64, Arc<Registration>)>> {
         // Forget layouts whose template and samples are gone.
         self.layouts
-            .retain(|layout| Arc::strong_count(&layout.fields) > 1);
+            .retain(|_, layout| Arc::strong_count(&layout.fields) > 1);
         let mut added = Vec::new();
         let mut body = Vec::new();
         for fields in layouts {
-            if self.find(fields).is_none() {
+            if !self.layouts.contains_key(&address(fields)) {
                 self.last_id += 1;
                 added.push((self.last_id, Arc::clone(fields)));
                 encode(&mut body, &self.switch, self.last_id, fields);
@@ -93,15 +89,17 @@ impl Catalog {
                 body: zstd::bulk::compress(&body, level)?,
                 result: OnceCell::new(),
             });
-            self.layouts
-                .extend(added.into_iter().map(|(id, fields)| Layout {
+            for (id, fields) in added {
+                let layout = Layout {
                     fields,
                     id,
                     registration: Arc::clone(&registration),
-                }));
+                };
+                self.layouts.insert(address(&layout.fields), layout);
+            }
         }
         let resolved = layouts.iter().map(|fields| {
-            let layout = self.find(fields).expect("registered above");
+            let layout = &self.layouts[&address(fields)];
             (layout.id, Arc::clone(&layout.registration))
         });
         Ok(resolved.collect())
