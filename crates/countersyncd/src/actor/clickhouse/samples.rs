@@ -102,7 +102,7 @@ fn encode_block(
 
     // The rest of the block depends on the number of records, but precedes the offsets.
     let mut head = Vec::new();
-    varuint(&mut head, 7);
+    varuint(&mut head, 6);
     varuint(&mut head, 1);
     head.extend_from_slice(run);
     column(&mut head, "block_no", "UInt64");

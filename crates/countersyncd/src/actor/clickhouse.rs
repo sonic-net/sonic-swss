@@ -8,8 +8,9 @@
 //! `--help` describes the other options. The file contains the password. With the option
 //! `--clickhouse-password`, the process list would show it to every user of the switch.
 //! `show techsupport` collects this list and `/etc`, but no files with a name like `*.key`.
-//! `clickhouse/tables.sql` creates the tables on the server, with the names that are the
-//! default here, and views to query them.
+//! `clickhouse/tables.sql` of this crate creates the tables on the server, with the names
+//! that are the default here, and views to query them. Several switches can use the same
+//! tables. The image of a switch has the file in `/usr/share/swss/clickhouse`.
 //!
 //! The actor receives the same batches as the other recipients of the IPFIX actor. It
 //! only collects them. All batches of a short time window become one INSERT, which is
@@ -38,6 +39,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use swss_common::DbConnector;
 use tokio::{
     runtime::{Builder, Handle},
     sync::mpsc::{channel, Receiver, Sender},
@@ -54,6 +56,10 @@ const THREADS: usize = 4;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(1);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(30);
+const SOCK_PATH: &str = "/var/run/redis/redis.sock";
+const CONFIG_DB_ID: i32 = 4;
+/// The host name of every switch until it gets another one.
+const DEFAULT_HOST_NAME: &str = "sonic";
 
 #[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
 enum TransportErrorPolicy {
@@ -114,7 +120,10 @@ pub struct ClickHouseArgs {
     #[arg(long = "clickhouse-layout-table", default_value = "layouts", value_parser = identifier)]
     layout_table: String,
 
-    /// Identifies this switch in both tables, by default with its host name
+    /// Name of this switch in the table of the counter names, by default its host name
+    ///
+    /// Several switches can have the default host name `sonic`. So the MAC address of
+    /// the switch is added to this name.
     #[arg(
         long = "clickhouse-source",
         default_value_t = host_name(),
@@ -133,7 +142,7 @@ pub struct ClickHouseArgs {
     /// Longest time in milliseconds to collect counters for an INSERT
     #[arg(
         long = "clickhouse-flush-ms",
-        default_value = "100",
+        default_value = "1000",
         value_parser = clap::value_parser!(u64).range(1..=5000)
     )]
     flush_ms: u64,
@@ -184,6 +193,29 @@ pub struct ClickHouseArgs {
 fn host_name() -> String {
     let name = read(Path::new("/proc/sys/kernel/hostname"));
     name.unwrap_or_default().trim().to_owned()
+}
+
+/// The views cannot tell switches with the same name apart, so the default one gets a suffix.
+fn unique_name(name: String, mac: impl FnOnce() -> Result<String, String>) -> String {
+    if name != DEFAULT_HOST_NAME {
+        return name;
+    }
+    match mac() {
+        Ok(mac) => format!("{name}-{}", mac.replace(':', "").to_lowercase()),
+        Err(e) => {
+            log::warn!("ClickHouse source {name} may not be unique: {e}");
+            name
+        }
+    }
+}
+
+fn mac_address() -> Result<String, String> {
+    let db = DbConnector::new_unix(CONFIG_DB_ID, SOCK_PATH, 0).map_err(|e| e.to_string())?;
+    let mac = db.hget("DEVICE_METADATA|localhost", "mac");
+    match mac.map_err(|e| e.to_string())? {
+        Some(mac) => Ok(mac.to_string_lossy().into_owned()),
+        None => Err("CONFIG_DB has no MAC address".into()),
+    }
 }
 
 /// The INSERT statements contain these names as they are.
@@ -280,7 +312,7 @@ impl Endpoint {
         Ok(Self {
             samples: insert(
                 &config.table,
-                "source,run_id,block_no,layout_id,timestamps_ns,origins,offsets32",
+                "run_id,block_no,layout_id,timestamps_ns,origins,offsets32",
             ),
             layouts: insert(&config.layout_table, "source,run_id,layout_id,fields"),
             client: client
@@ -369,8 +401,8 @@ pub struct ClickHouseActor {
     endpoint: Arc<Endpoint>,
     /// A new ID per process. Together with `layout_id` it identifies a layout.
     run: String,
-    /// The first two columns of every block: `source` and `run_id`.
-    run_columns: Arc<[u8]>,
+    /// The first column of every block of samples: `run_id`.
+    run_column: Arc<[u8]>,
     catalog: Catalog,
     /// The next INSERT, what it holds, and when to send it.
     batches: Vec<SAIStatsBatchMessage>,
@@ -392,6 +424,7 @@ impl ClickHouseActor {
     /// Returns the actor and the channel for its input.
     pub fn new(mut config: ClickHouseArgs) -> Result<(Self, Sender<SAIStatsBatchMessage>), String> {
         config.in_flight = config.in_flight.min(4096 * MIB / config.batch_bytes);
+        config.source = unique_name(config.source, mac_address);
         let endpoint = Endpoint::new(&config)?;
         let workers = start_workers().map_err(|e| e.to_string())?;
         let run = read(Path::new("/proc/sys/kernel/random/uuid"))?;
@@ -405,19 +438,18 @@ impl ClickHouseActor {
         run: &str,
     ) -> (Self, Sender<SAIStatsBatchMessage>) {
         let (sender, input) = channel(QUEUED_BATCHES);
-        let mut run_columns = Vec::new();
-        native::column(&mut run_columns, "source", "String");
-        native::string(&mut run_columns, &config.source);
-        native::column(&mut run_columns, "run_id", "String");
-        native::string(&mut run_columns, run);
+        let mut run_column = Vec::new();
+        native::column(&mut run_column, "run_id", "String");
+        native::string(&mut run_column, run);
+        let catalog = Catalog::new(&config.source, &run_column);
         let actor = Self {
             config,
             workers,
             input,
             endpoint: Arc::new(endpoint),
             run: run.to_owned(),
-            run_columns: run_columns.into(),
-            catalog: Catalog::default(),
+            run_column: run_column.into(),
+            catalog,
             batches: Vec::new(),
             size: Counts::default(),
             deadline: Instant::now(),
@@ -437,7 +469,8 @@ impl ClickHouseActor {
     /// Runs until the input is closed and everything is sent, or until an error.
     pub async fn run(&mut self) -> Result<(), String> {
         log::info!(
-            "ClickHouse actor ready run={} zstd_level={}",
+            "ClickHouse actor ready source={} run={} zstd_level={}",
+            self.config.source,
             self.run,
             self.config.zstd_level
         );
@@ -536,9 +569,9 @@ impl ClickHouseActor {
             inserts: 1,
             ..std::mem::take(&mut self.size)
         };
-        let (level, run_columns) = (self.config.zstd_level, Arc::clone(&self.run_columns));
+        let (level, run_column) = (self.config.zstd_level, Arc::clone(&self.run_column));
         let layouts = samples::layouts(&batches);
-        let resolved = self.catalog.resolve(&layouts, &run_columns, level);
+        let resolved = self.catalog.resolve(&layouts, level);
         let (ids, registrations): (Vec<_>, Vec<_>) = resolved
             .map_err(|e| format!("ClickHouse compression: {e}"))?
             .into_iter()
@@ -549,7 +582,7 @@ impl ClickHouseActor {
         let endpoint = Arc::clone(&self.endpoint);
         let insert = async move {
             let layouts: Vec<_> = layouts.into_iter().zip(ids).collect();
-            let encode = move || samples::encode(&batches, &layouts, block_no, &run_columns, level);
+            let encode = move || samples::encode(&batches, &layouts, block_no, &run_column, level);
             let (body, blocks) = spawn_blocking(encode)
                 .await
                 .unwrap_or_else(|panic| Err(io::Error::other(panic)))
@@ -720,9 +753,7 @@ mod tests {
         let mut body = Reader(body);
         let mut blocks = Vec::new();
         while !body.0.is_empty() {
-            assert_eq!((body.varuint(), body.varuint()), (7, 1));
-            body.expect_column("source", "String");
-            assert_eq!(body.string(), "switch");
+            assert_eq!((body.varuint(), body.varuint()), (6, 1));
             body.expect_column("run_id", "String");
             assert_eq!(body.string(), "run");
             body.expect_column("block_no", "UInt64");
@@ -787,9 +818,15 @@ mod tests {
         let options = "+FORMAT+Native&async_insert=0&wait_end_of_query=1";
         let query = "/?query=INSERT+INTO+hft.layouts+%28source%2Crun_id%2Clayout_id%2Cfields%29";
         assert_eq!(requests[0].0, format!("{query}{options}"));
+        let mut names = Reader(&requests[0].1);
+        assert_eq!((names.varuint(), names.varuint()), (4, 1));
+        names.expect_column("source", "String");
+        assert_eq!(names.string(), "switch");
+        names.expect_column("run_id", "String");
+        assert_eq!(names.string(), "run");
         assert!(requests[1]
             .0
-            .starts_with("/?query=INSERT+INTO+hft.samples+%28source"));
+            .starts_with("/?query=INSERT+INTO+hft.samples+%28run_id"));
         assert!(requests[1]
             .0
             .ends_with(&format!("origins%2Coffsets32%29{options}")));
@@ -963,10 +1000,21 @@ mod tests {
         let config = enabled(&["--clickhouse-endpoint", "https://host"]).unwrap();
         assert!(config.enable_clickhouse);
         assert_eq!(config.source, host_name());
-        assert_eq!((config.batch_bytes, config.zstd_level), (32 * MIB, -14));
+        assert_eq!((config.batch_bytes, config.flush_ms), (32 * MIB, 1000));
         let config = parse(&["--clickhouse-zstd-level", "-5"]).unwrap();
         assert!(!config.enable_clickhouse);
         assert_eq!(config.zstd_level, -5);
+    }
+
+    #[test]
+    fn the_default_host_name_gets_the_mac_address() {
+        let name = |name: &str, mac: Result<&str, &str>| {
+            unique_name(name.into(), || mac.map(Into::into).map_err(Into::into))
+        };
+        let mac = Ok("52:54:00:AB:CD:EF");
+        assert_eq!(name("sonic", mac), "sonic-525400abcdef");
+        assert_eq!(name("sonic", Err("no MAC address")), "sonic");
+        assert_eq!(name("switch-1", mac), "switch-1");
     }
 
     #[test]

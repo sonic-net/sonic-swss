@@ -1,5 +1,5 @@
-//! Names of the fields of each record layout. `layout_table` receives them once,
-//! before the first samples that refer to them by ID.
+//! Names of the switch and of the fields of each record layout. `layout_table` receives
+//! them once, before the first samples that refer to them by ID.
 use super::{
     native::{column, string, uint64, varuint},
     samples::Fields,
@@ -37,13 +37,26 @@ struct Layout {
     registration: Arc<Registration>,
 }
 
-#[derive(Default)]
 pub(super) struct Catalog {
+    /// The first two columns of every block: `source` and `run_id`.
+    switch: Vec<u8>,
     layouts: Vec<Layout>,
     last_id: u64,
 }
 
 impl Catalog {
+    pub(super) fn new(source: &str, run_column: &[u8]) -> Self {
+        let mut switch = Vec::new();
+        column(&mut switch, "source", "String");
+        string(&mut switch, source);
+        switch.extend_from_slice(run_column);
+        Self {
+            switch,
+            layouts: Vec::new(),
+            last_id: 0,
+        }
+    }
+
     /// Register everything again under new IDs, because the outcome of an earlier
     /// registration may be unknown.
     pub(super) fn clear(&mut self) {
@@ -60,7 +73,6 @@ impl Catalog {
     pub(super) fn resolve(
         &mut self,
         layouts: &[Fields],
-        run: &[u8],
         level: i32,
     ) -> io::Result<Vec<(u64, Arc<Registration>)>> {
         // Forget layouts whose template and samples are gone.
@@ -72,7 +84,7 @@ impl Catalog {
             if self.find(fields).is_none() {
                 self.last_id += 1;
                 added.push((self.last_id, Arc::clone(fields)));
-                encode(&mut body, run, self.last_id, fields);
+                encode(&mut body, &self.switch, self.last_id, fields);
             }
         }
         if !added.is_empty() {
@@ -96,10 +108,10 @@ impl Catalog {
     }
 }
 
-fn encode(out: &mut Vec<u8>, run: &[u8], id: u64, fields: &[SAIStatMetadata]) {
+fn encode(out: &mut Vec<u8>, switch: &[u8], id: u64, fields: &[SAIStatMetadata]) {
     varuint(out, 4);
     varuint(out, 1);
-    out.extend_from_slice(run);
+    out.extend_from_slice(switch);
     column(out, "layout_id", "UInt64");
     uint64(out, id);
     column(out, "fields", FIELDS_TYPE);
@@ -139,14 +151,16 @@ mod tests {
             ]
             .into()
         };
-        let mut catalog = Catalog::default();
+        let mut catalog = Catalog::new("switch", b"");
         let (a, b) = (layout("a"), layout("b"));
-        let first = catalog.resolve(&[a.clone(), b.clone()], b"", 1).unwrap();
+        let first = catalog.resolve(&[a.clone(), b.clone()], 1).unwrap();
         assert_eq!([first[0].0, first[1].0], [1, 2]);
         let native = zstd::decode_all(first[0].1.body.as_slice()).unwrap();
         let mut native = Reader(&native);
         for (id, name) in [(1, "a"), (2, "b")] {
             assert_eq!((native.varuint(), native.varuint()), (4, 1));
+            native.expect_column("source", "String");
+            assert_eq!(native.string(), "switch");
             native.expect_column("layout_id", "UInt64");
             assert_eq!(native.uint64(), id);
             native.expect_column("fields", FIELDS_TYPE);
@@ -164,10 +178,10 @@ mod tests {
         // Only the new layout is in the next registration, and unused ones are dropped.
         drop(a);
         let c = layout("c");
-        let next = catalog.resolve(&[c, b.clone()], b"", 1).unwrap();
+        let next = catalog.resolve(&[c, b.clone()], 1).unwrap();
         assert_eq!([next[0].0, next[1].0], [3, 2]);
         assert_eq!((next[0].1.layouts, catalog.layouts.len()), (1, 2));
         catalog.clear();
-        assert_eq!(catalog.resolve(&[b], b"", 1).unwrap()[0].0, 4);
+        assert_eq!(catalog.resolve(&[b], 1).unwrap()[0].0, 4);
     }
 }
