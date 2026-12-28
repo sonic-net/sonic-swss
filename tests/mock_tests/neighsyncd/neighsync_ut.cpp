@@ -20,7 +20,16 @@
 
 #include "../mock_table.h"
 #include "linkcache.h"
+#include "dbconnector.h"
+#include "producerstatetable.h"
+#include "subscriberstatetable.h"
+#include "netmsg.h"
+#include "warmRestartAssist.h"
+
+// Limit private-member access to NeighSync rather than its dependencies.
+#define private public
 #include "neighsyncd/neighsync.h"
+#undef private
 #include "neighsyncd/linklocalresyncstate.h"
 #include "redisutility.h"
 
