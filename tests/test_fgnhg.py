@@ -138,6 +138,20 @@ def validate_asic_nhg_regular_ecmp(asic_db, ipprefix):
     _, result = wait_for_result(_access_function, failure_message="SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP not found")
     return result
 
+def validate_asic_route_packet_action(asic_db, ipprefix, packet_action):
+    def _access_function():
+        for k in asic_db.get_keys(ASIC_ROUTE_TB):
+            if json.loads(k)['dest'] == ipprefix:
+                fvs = asic_db.get_entry(ASIC_ROUTE_TB, k)
+                # A route created without a packet action forwards
+                action = fvs.get("SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION", "SAI_PACKET_ACTION_FORWARD")
+                return (action == packet_action, fvs)
+        return (False, None)
+
+    _, result = wait_for_result(_access_function,
+        failure_message="Route %s with %s not found" % (ipprefix, packet_action))
+    return result
+
 def get_nh_oid_map(asic_db):
     nh_oid_map = {}
     keys = asic_db.get_keys(ASIC_NH_TB)
@@ -1464,6 +1478,92 @@ def fine_grained_ecmp_inactive_bank_link_down_test(dvs):
         shutdown_link(dvs, app_db, i)
         remove_entry(config_db, FG_NHG_MEMBER, "10.0.0." + str(1 + i*2))
 
+def fine_grained_ecmp_blackhole_route_test(dvs, match_mode):
+    app_db = dvs.get_app_db()
+    asic_db = dvs.get_asic_db()
+    config_db = dvs.get_config_db()
+    state_db = dvs.get_state_db()
+    fvs_nul = {"NULL": "NULL"}
+    NUM_NHs = 3
+    fg_nhg_name = "fgnhg_blackhole_v4"
+    fg_prefix = "5.5.5.0/24"
+    regular_prefix = "6.6.6.0/24"
+    bucket_size = 30
+
+    fvs = {"bucket_size": str(bucket_size), "match_mode": match_mode}
+    create_entry(config_db, FG_NHG, fg_nhg_name, fvs)
+    if match_mode == 'route-based':
+        fvs = {"FG_NHG": fg_nhg_name}
+        create_entry(config_db, FG_NHG_PREFIX, fg_prefix, fvs)
+
+    asic_nh_count = len(asic_db.get_keys(ASIC_NH_TB))
+    create_interface_n_fg_ecmp_config(dvs, 0, NUM_NHs, fg_nhg_name)
+
+    # 10.0.0.7 is not an FG_NHG member
+    create_entry(config_db, IF_TB, "Ethernet12", fvs_nul)
+    create_entry(config_db, IF_TB, "Ethernet12|10.0.0.6/31", fvs_nul)
+    dvs.port_admin_set("Ethernet12", "up")
+    shutdown_link(dvs, app_db, 3)
+    startup_link(dvs, app_db, 3)
+    state_db.wait_for_field_match("INTERFACE_TABLE", "Ethernet12|10.0.0.6/31", {"state": "ok"})
+    dvs.runcmd("arp -s 10.0.0.7 00:00:00:00:00:07")
+    asic_db.wait_for_n_keys(ASIC_NH_TB, asic_nh_count + NUM_NHs + 1)
+
+    ps = swsscommon.ProducerStateTable(app_db.db_connection, ROUTE_TB)
+    blackhole_fvs = swsscommon.FieldValuePairs([("blackhole", "true")])
+    regular_fvs = swsscommon.FieldValuePairs([("nexthop", "10.0.0.7"), ("ifname", "Ethernet12")])
+    fg_fvs = swsscommon.FieldValuePairs([("nexthop", "10.0.0.1,10.0.0.3,10.0.0.5"),
+        ("ifname", "Ethernet0,Ethernet4,Ethernet8")])
+
+    # Blackhole to regular route and back
+    ps.set(regular_prefix, blackhole_fvs)
+    validate_asic_route_packet_action(asic_db, regular_prefix, "SAI_PACKET_ACTION_DROP")
+    ps.set(regular_prefix, regular_fvs)
+    validate_asic_route_packet_action(asic_db, regular_prefix, "SAI_PACKET_ACTION_FORWARD")
+    ps.set(regular_prefix, blackhole_fvs)
+    validate_asic_route_packet_action(asic_db, regular_prefix, "SAI_PACKET_ACTION_DROP")
+
+    asic_rt_key = get_asic_route_key(asic_db, regular_prefix)
+    ps._del(regular_prefix)
+    asic_db.wait_for_deleted_entry(ASIC_ROUTE_TB, asic_rt_key)
+
+    # Blackhole to fine grained ECMP and back
+    ps.set(fg_prefix, blackhole_fvs)
+    validate_asic_route_packet_action(asic_db, fg_prefix, "SAI_PACKET_ACTION_DROP")
+    asic_db.wait_for_n_keys(ASIC_NHG_MEMB, 0)
+    assert fg_prefix not in state_db.get_keys("FG_ROUTE_TABLE")
+
+    ps.set(fg_prefix, fg_fvs)
+    asic_db.wait_for_n_keys(ASIC_NHG_MEMB, bucket_size)
+    nhgid = validate_asic_nhg_fine_grained_ecmp(asic_db, fg_prefix, bucket_size)
+    validate_asic_route_packet_action(asic_db, fg_prefix, "SAI_PACKET_ACTION_FORWARD")
+    state_db.wait_for_entry("FG_ROUTE_TABLE", fg_prefix)
+
+    ps.set(fg_prefix, blackhole_fvs)
+    validate_asic_route_packet_action(asic_db, fg_prefix, "SAI_PACKET_ACTION_DROP")
+    asic_db.wait_for_deleted_entry(ASIC_NHG, nhgid)
+    asic_db.wait_for_n_keys(ASIC_NHG_MEMB, 0)
+    state_db.wait_for_n_keys("FG_ROUTE_TABLE", 0)
+
+    ps.set(fg_prefix, fg_fvs)
+    asic_db.wait_for_n_keys(ASIC_NHG_MEMB, bucket_size)
+    validate_asic_nhg_fine_grained_ecmp(asic_db, fg_prefix, bucket_size)
+    validate_asic_route_packet_action(asic_db, fg_prefix, "SAI_PACKET_ACTION_FORWARD")
+
+    asic_rt_key = get_asic_route_key(asic_db, fg_prefix)
+    ps._del(fg_prefix)
+    asic_db.wait_for_deleted_entry(ASIC_ROUTE_TB, asic_rt_key)
+    asic_db.wait_for_n_keys(ASIC_NHG_MEMB, 0)
+    state_db.wait_for_n_keys("FG_ROUTE_TABLE", 0)
+
+    remove_entry(config_db, IF_TB, "Ethernet12|10.0.0.6/31")
+    remove_entry(config_db, IF_TB, "Ethernet12")
+    dvs.port_admin_set("Ethernet12", "down")
+    shutdown_link(dvs, app_db, 3)
+    if match_mode == 'route-based':
+        remove_entry(config_db, FG_NHG_PREFIX, fg_prefix)
+    remove_interface_n_fg_ecmp_config(dvs, 0, NUM_NHs, fg_nhg_name)
+
 
 class TestFineGrainedNextHopGroup(object):
     def test_fgnhg_matchmode_route(self, dvs, testlog):
@@ -1751,6 +1851,20 @@ class TestFineGrainedNextHopGroup(object):
         when the inactive bank's buckets hold only some of the active bank's next-hops
         '''
         fine_grained_ecmp_inactive_bank_link_down_test(dvs)
+
+    def test_fgnhg_blackhole_route_matchmode_route(self, dvs, testlog):
+        '''
+        Test that blackhole routes are programmed as drop routes in match_mode route-based,
+        on a regular prefix and on an FG_NHG_PREFIX prefix, including moves to and from FG ECMP
+        '''
+        fine_grained_ecmp_blackhole_route_test(dvs, 'route-based')
+
+    def test_fgnhg_blackhole_route_matchmode_nexthop(self, dvs, testlog):
+        '''
+        Test that blackhole routes are programmed as drop routes in match_mode nexthop-based,
+        including moves to and from FG ECMP
+        '''
+        fine_grained_ecmp_blackhole_route_test(dvs, 'nexthop-based')
 
 # Add Dummy always-pass test at end as workaroud
 # for issue when Flaky fail on final test it invokes module tear-down before retrying

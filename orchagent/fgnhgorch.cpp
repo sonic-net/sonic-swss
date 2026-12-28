@@ -1336,6 +1336,13 @@ bool FgNhgOrch::isRouteFineGrained(sai_object_id_t vrf_id, const IpPrefix &ipPre
         return false;
     }
 
+    /* A blackhole route is programmed as a drop route, also on an FG_NHG_PREFIX prefix */
+    if (nextHops.getSize() == 0)
+    {
+        SWSS_LOG_DEBUG("Route %s has no next hops, NOT fine grained ECMP", ipPrefix.to_string().c_str());
+        return false;
+    }
+
     FgNhgEntry *fgNhgEntry = 0;
     set<NextHopKey> next_hop_set = nextHops.getNextHops();
     auto prefix_entry = m_fgNhgPrefixes.find(ipPrefix);
