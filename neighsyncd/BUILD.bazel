@@ -28,6 +28,7 @@ swss_cc_binary(
         # do not sort
         "neighsyncd.cpp",
         "neighsync.cpp",
+        "linklocalresyncstate.cpp",
         "//warmrestart:warmRestartAssist.cpp",
     ],
     local_include_directories = NEIGHSYNCD_INCLUDE_DIRECTORIES,
