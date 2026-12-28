@@ -906,4 +906,128 @@ TEST_F(Srv6OrchMySidTest, SaiRemoveFailureRetriesWithoutDoubleCleanup)
     EXPECT_TRUE(pending.empty());
 }
 
+TEST_F(Srv6OrchMySidTest, PendingDeletePreservesOtherSidOnSameNeighbor)
+{
+    const string deleted_key = "32:16:16:0:fc00:0:1:32::";
+    const string retained_key = "32:16:16:0:fc00:0:1:33::";
+    const NextHopKey neighbor("2001:db8::1@Ethernet0");
+    auto* retry = static_cast<Orch*>(gSrv6Orch)->getRetryCache(APP_SRV6_MY_SID_TABLE_NAME);
+    EXPECT_CALL(*mock_sai_srv6_api, create_my_sid_entry(_, _, _))
+        .WillOnce(Return(SAI_STATUS_SUCCESS));
+    EXPECT_CALL(*mock_sai_srv6_api, remove_my_sid_entry(_)).Times(0);
+
+    runAppMySidTask(deleted_key, "end.x", "", neighbor.to_string());
+    runAppMySidTask(retained_key, "end.x", "", neighbor.to_string());
+    ASSERT_EQ(retry->getRetryMap().count(deleted_key), 1u);
+    ASSERT_EQ(retry->getRetryMap().count(retained_key), 1u);
+
+    runAppMySidTask(deleted_key, "", "", "", false);
+    runAppMySidTask(deleted_key, "", "", "", false);
+    EXPECT_EQ(retry->getRetryMap().count(deleted_key), 0u);
+    EXPECT_EQ(retry->getRetryMap().count(retained_key), 1u);
+
+    addNextHop(neighbor, 0x9001);
+    notifyNextHopAvailable(neighbor);
+    retryMySidTasks();
+    EXPECT_EQ(gNeighOrch->getNextHopRefCount(neighbor), 1);
+}
+
+TEST_F(Srv6OrchMySidTest, OldNeighborDeleteDoesNotQueueSupersededRequest)
+{
+    const string key = "32:16:16:0:fc00:0:1:34::";
+    const NextHopKey old_neighbor("2001:db8::1@Ethernet0");
+    const NextHopKey new_neighbor("2001:db8::2@Ethernet4");
+    auto* retry = static_cast<Orch*>(gSrv6Orch)->getRetryCache(APP_SRV6_MY_SID_TABLE_NAME);
+    EXPECT_CALL(*mock_sai_srv6_api, create_my_sid_entry(_, _, _))
+        .WillOnce(Return(SAI_STATUS_SUCCESS));
+    EXPECT_CALL(*mock_sai_srv6_api, remove_my_sid_entry(_))
+        .WillOnce(Return(SAI_STATUS_SUCCESS));
+
+    addNextHop(old_neighbor, 0x9001);
+    runAppMySidTask(key, "end.x", "", old_neighbor.to_string());
+    runAppMySidTask(key, "end.x", "", new_neighbor.to_string());
+    ASSERT_EQ(retry->getRetryMap().count(key), 1u);
+
+    NeighborUpdate update{old_neighbor, MacAddress("00:11:22:33:44:55"), false};
+    gSrv6Orch->update(SUBJECT_TYPE_NEIGH_CHANGE, &update);
+    ASSERT_EQ(retry->getRetryMap().count(key), 1u);
+    EXPECT_EQ(retry->getRetryMap().find(key)->second.first,
+              make_constraint(RETRY_CST_MYSID_NEXTHOP, new_neighbor.ip_address.to_string()));
+
+    runAppMySidTask(key, "", "", "", false);
+    EXPECT_EQ(retry->getRetryMap().count(key), 0u);
+    addNextHop(new_neighbor, 0x9002);
+    notifyNextHopAvailable(old_neighbor);
+    notifyNextHopAvailable(new_neighbor);
+    retryMySidTasks();
+    EXPECT_EQ(gNeighOrch->getNextHopRefCount(old_neighbor), 0);
+    EXPECT_EQ(gNeighOrch->getNextHopRefCount(new_neighbor), 0);
+}
+
+TEST_F(Srv6OrchMySidTest, PendingDeleteBeforeNeighborDoesNotReplay)
+{
+    const string key = "32:16:16:0:fc00:0:1:35::";
+    const NextHopKey neighbor("2001:db8::1@Ethernet0");
+    auto* retry = static_cast<Orch*>(gSrv6Orch)->getRetryCache(APP_SRV6_MY_SID_TABLE_NAME);
+    EXPECT_CALL(*mock_sai_srv6_api, create_my_sid_entry(_, _, _)).Times(0);
+    EXPECT_CALL(*mock_sai_srv6_api, remove_my_sid_entry(_)).Times(0);
+    runAppMySidTask(key, "end.x", "", neighbor.to_string());
+    ASSERT_EQ(retry->getRetryMap().count(key), 1u);
+    runAppMySidRawTask(key, DEL_COMMAND, {});
+    addNextHop(neighbor, 0x9001);
+    notifyNextHopAvailable(neighbor);
+    retryMySidTasks();
+    EXPECT_EQ(retry->getRetryMap().count(key), 0u);
+    EXPECT_EQ(gNeighOrch->getNextHopRefCount(neighbor), 0);
+}
+
+TEST_F(Srv6OrchMySidTest, PendingReplacementUsesLatestNeighbor)
+{
+    const string key = "32:16:16:0:fc00:0:1:36::";
+    const NextHopKey a("2001:db8::1@Ethernet0");
+    const NextHopKey b("2001:db8::2@Ethernet4");
+    auto* retry = static_cast<Orch*>(gSrv6Orch)->getRetryCache(APP_SRV6_MY_SID_TABLE_NAME);
+    EXPECT_CALL(*mock_sai_srv6_api, create_my_sid_entry(_, _, _)).Times(0);
+    runAppMySidTask(key, "end.x", "", a.to_string());
+    runAppMySidTask(key, "end.x", "", b.to_string());
+    addNextHop(a, 0x9001);
+    notifyNextHopAvailable(a);
+    retryMySidTasks();
+    EXPECT_EQ(gNeighOrch->getNextHopRefCount(a), 0);
+    ASSERT_EQ(retry->getRetryMap().count(key), 1u);
+    EXPECT_CALL(*mock_sai_srv6_api, create_my_sid_entry(_, _, _))
+        .WillOnce(Return(SAI_STATUS_SUCCESS));
+    addNextHop(b, 0x9002);
+    notifyNextHopAvailable(b);
+    retryMySidTasks();
+    EXPECT_EQ(gNeighOrch->getNextHopRefCount(b), 1);
+    EXPECT_EQ(retry->getRetryMap().count(key), 0u);
+}
+
+TEST_F(Srv6OrchMySidTest, OldNeighborDeleteRespectsQueuedDelete)
+{
+    const string key = "32:16:16:0:fc00:0:1:37::";
+    const NextHopKey neighbor("2001:db8::1@Ethernet0");
+    auto* orch = static_cast<Orch*>(gSrv6Orch);
+    auto* consumer = dynamic_cast<Consumer*>(orch->getExecutor(APP_SRV6_MY_SID_TABLE_NAME));
+    ASSERT_NE(consumer, nullptr);
+    auto* retry = orch->getRetryCache(APP_SRV6_MY_SID_TABLE_NAME);
+    EXPECT_CALL(*mock_sai_srv6_api, create_my_sid_entry(_, _, _))
+        .WillOnce(Return(SAI_STATUS_SUCCESS));
+    EXPECT_CALL(*mock_sai_srv6_api, remove_my_sid_entry(_))
+        .WillOnce(Return(SAI_STATUS_SUCCESS));
+
+    addNextHop(neighbor, 0x9001);
+    runAppMySidTask(key, "end.x", "", neighbor.to_string());
+    deque<KeyOpFieldsValuesTuple> entries = {{key, DEL_COMMAND, {}}};
+    consumer->addToSync(entries);
+    NeighborUpdate update{neighbor, MacAddress(), false};
+    gSrv6Orch->update(SUBJECT_TYPE_NEIGH_CHANGE, &update);
+    EXPECT_EQ(retry->getRetryMap().count(key), 0u);
+    orch->doTask(*consumer);
+    notifyNextHopAvailable(neighbor);
+    retryMySidTasks();
+    EXPECT_EQ(gNeighOrch->getNextHopRefCount(neighbor), 0);
+}
+
 } // namespace srv6orch_test
