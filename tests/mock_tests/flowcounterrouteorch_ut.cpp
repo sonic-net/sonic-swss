@@ -358,6 +358,13 @@ namespace flowcounterrouteorch_test
             ut_helper::uninitSaiApi();
             return;
         }
+
+        void processRoutePatternBatch(const std::deque<KeyOpFieldsValuesTuple> &entries)
+        {
+            auto consumer = dynamic_cast<Consumer *>(gFlowCounterRouteOrch->getExecutor(CFG_FLOW_COUNTER_ROUTE_PATTERN_TABLE_NAME));
+            consumer->addToSync(entries);
+            static_cast<Orch *>(gFlowCounterRouteOrch)->doTask();
+        }
     };
 
     TEST_F(FlowcounterRouteOrchTest, FlowcounterRouteOrchTestPatternAddDel)
@@ -378,6 +385,20 @@ namespace flowcounterrouteorch_test
         static_cast<Orch *>(gFlowCounterRouteOrch)->doTask();
         ASSERT_TRUE(current_counter_num - num_created_counter == 1);
 
+    }
+
+    TEST_F(FlowcounterRouteOrchTest, ReplaceWithOverlappingPatternInOneBatch)
+    {
+        auto initial_counter_num = num_created_counter;
+        processRoutePatternBatch({{"1.1.0.0/16", "SET", {{"max_match_count", "10"}}}});
+        ASSERT_EQ(num_created_counter - initial_counter_num, 1);
+
+        processRoutePatternBatch({{"1.1.0.0/16", "DEL", {}},
+                                  {"1.0.0.0/8", "SET", {{"max_match_count", "10"}}}});
+        ASSERT_EQ(num_created_counter - initial_counter_num, 1);
+
+        processRoutePatternBatch({{"1.0.0.0/8", "DEL", {}}});
+        ASSERT_EQ(num_created_counter - initial_counter_num, 0);
     }
 
     TEST_F(FlowcounterRouteOrchTest, DelayAddVRF)

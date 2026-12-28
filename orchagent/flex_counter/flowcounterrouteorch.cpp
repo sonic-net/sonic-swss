@@ -60,6 +60,8 @@ void FlowCounterRouteOrch::doTask(Consumer &consumer)
         return;
     }
 
+    handleDeletes(consumer);
+
     auto it = consumer.m_toSync.begin();
     while (it != consumer.m_toSync.end())
     {
@@ -88,11 +90,26 @@ void FlowCounterRouteOrch::doTask(Consumer &consumer)
 
             addRoutePattern(key, maxMatchCount);
         }
-        else if (op == DEL_COMMAND)
-        {
-            removeRoutePattern(key);
-        }
         consumer.m_toSync.erase(it++);
+    }
+}
+
+void FlowCounterRouteOrch::handleDeletes(Consumer &consumer)
+{
+    SWSS_LOG_ENTER();
+
+    auto it = consumer.m_toSync.begin();
+    while (it != consumer.m_toSync.end())
+    {
+        if (kfvOp(it->second) == DEL_COMMAND)
+        {
+            removeRoutePattern(kfvKey(it->second));
+            consumer.m_toSync.erase(it++);
+        }
+        else
+        {
+            ++it;
+        }
     }
 }
 
