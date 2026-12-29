@@ -1552,7 +1552,8 @@ sai_object_id_t QosOrch::getSchedulerGroup(const Port &port, const sai_object_id
         m_scheduler_group_port_info[port.m_port_id] = {
             .groups = std::move(groups),
             .child_groups = std::vector<std::vector<sai_object_id_t>>(groups_count),
-            .group_has_been_initialized = std::vector<bool>(groups_count)
+            .group_has_been_initialized = std::vector<bool>(groups_count),
+            .scheduler_owners = {}
         };
 
         SWSS_LOG_INFO("Port %s has been initialized with %u group(s)", port.m_alias.c_str(), groups_count);
@@ -1627,14 +1628,16 @@ sai_object_id_t QosOrch::getSchedulerGroup(const Port &port, const sai_object_id
     return SAI_NULL_OBJECT_ID;
 }
 
-bool QosOrch::applySchedulerToQueueSchedulerGroup(Port &port, size_t queue_ind, sai_object_id_t scheduler_profile_id)
+bool QosOrch::applySchedulerToQueueSchedulerGroup(Port &port, size_t queue_ind, sai_object_id_t scheduler_profile_id,
+                                                 const string &queue_key)
 {
     SWSS_LOG_ENTER();
     sai_object_id_t queue_id;
     Port input_port = port;
     sai_object_id_t group_id = 0;
+    const bool isVoq = gMySwitchType == "voq";
 
-    if (gMySwitchType == "voq") 
+    if (isVoq)
     {
         if(port.m_system_port_info.type == SAI_SYSTEM_PORT_TYPE_REMOTE)
         {
@@ -1682,7 +1685,17 @@ bool QosOrch::applySchedulerToQueueSchedulerGroup(Port &port, size_t queue_ind, 
         }
     }
     
-    /* Apply scheduler profile to all port groups  */
+    auto *owners = isVoq ? nullptr : &m_scheduler_group_port_info.at(port.m_port_id).scheduler_owners;
+    if (owners && scheduler_profile_id == SAI_NULL_OBJECT_ID)
+    {
+        // A delayed clear must not overwrite another queue key's binding.
+        const auto owner = owners->find(group_id);
+        if (owner != owners->end() && owner->second != queue_key)
+        {
+            return true;
+        }
+    }
+
     sai_attribute_t attr;
     sai_status_t    sai_status;
 
@@ -1697,6 +1710,18 @@ bool QosOrch::applySchedulerToQueueSchedulerGroup(Port &port, size_t queue_ind, 
         if (handle_status != task_success)
         {
             return parseHandleSaiStatusFailure(handle_status);
+        }
+    }
+
+    if (owners && sai_status == SAI_STATUS_SUCCESS)
+    {
+        if (scheduler_profile_id == SAI_NULL_OBJECT_ID)
+        {
+            owners->erase(group_id);
+        }
+        else
+        {
+            (*owners)[group_id] = queue_key;
         }
     }
 
@@ -1819,6 +1844,7 @@ task_process_status QosOrch::handleQueueTable(Consumer& consumer, KeyOpFieldsVal
     if (op == SET_COMMAND)
     {
         string scheduler_profile_name;
+        bool removeSchedulerRef = false;
         resolve_result = resolveFieldRefValue(m_qos_maps, scheduler_field_name,
                                               qos_to_ref_table_map.at(scheduler_field_name), tuple,
                                               sai_scheduler_profile, scheduler_profile_name);
@@ -1838,7 +1864,7 @@ task_process_status QosOrch::handleQueueTable(Consumer& consumer, KeyOpFieldsVal
             if (doesObjectExist(m_qos_maps, CFG_QUEUE_TABLE_NAME, key, scheduler_field_name, scheduler_profile_name))
             {
                 SWSS_LOG_NOTICE("QUEUE|%s %s was configured but is not any more. Remove it", key.c_str(), scheduler_field_name.c_str());
-                removeMeFromObjsReferencedByMe(m_qos_maps, CFG_QUEUE_TABLE_NAME, key, scheduler_field_name, scheduler_profile_name);
+                removeSchedulerRef = true;
                 sai_scheduler_profile = SAI_NULL_OBJECT_ID;
             }
             else
@@ -1885,6 +1911,11 @@ task_process_status QosOrch::handleQueueTable(Consumer& consumer, KeyOpFieldsVal
         {
             setObjectReference(m_qos_maps, CFG_QUEUE_TABLE_NAME, key, wred_profile_field_name, wred_profile_name);
         }
+
+        if (removeSchedulerRef)
+        {
+            removeMeFromObjsReferencedByMe(m_qos_maps, CFG_QUEUE_TABLE_NAME, key, scheduler_field_name, scheduler_profile_name);
+        }
     }
     else if (op == DEL_COMMAND)
     {
@@ -1921,7 +1952,7 @@ task_process_status QosOrch::handleQueueTable(Consumer& consumer, KeyOpFieldsVal
 
             if (!donotChangeScheduler)
             {
-                result = applySchedulerToQueueSchedulerGroup(port, queue_ind, sai_scheduler_profile);
+                result = applySchedulerToQueueSchedulerGroup(port, queue_ind, sai_scheduler_profile, key);
 
                 if (!result)
                 {
