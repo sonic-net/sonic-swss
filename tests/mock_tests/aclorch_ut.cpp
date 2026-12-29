@@ -3167,6 +3167,53 @@ namespace aclorch_test
         ASSERT_TRUE(validateAclRuleByConfOp(*it_rule->second, kfvFieldsValues(kvfAclRule.front())));
     }
 
+    // An L2 table matches the outer SRC_MAC/DST_MAC, each a MAC alone (exact)
+    // or <mac>/<mask>, with the outer VLAN and the ether type.
+    TEST_F(AclOrchTest, L2Acl_Mac_Matches)
+    {
+        string acl_table_id = "l2_table_1";
+        string acl_rule_id = "l2_rule_1";
+
+        auto orch = createAclOrch();
+
+        auto kvfAclTable = deque<KeyOpFieldsValuesTuple>(
+            { { acl_table_id,
+                SET_COMMAND,
+                { { ACL_TABLE_DESCRIPTION, "filter MAC" },
+                  { ACL_TABLE_TYPE, TABLE_TYPE_L2 },
+                  { ACL_TABLE_STAGE, STAGE_INGRESS },
+                  { ACL_TABLE_PORTS, "1,2" } } } });
+
+        orch->doAclTableTask(kvfAclTable);
+
+        auto acl_table_oid = orch->getTableById(acl_table_id);
+        ASSERT_NE(acl_table_oid, SAI_NULL_OBJECT_ID);
+        const auto &acl_tables = orch->getAclTables();
+        auto it_table = acl_tables.find(acl_table_oid);
+        ASSERT_NE(it_table, acl_tables.end());
+
+        auto rule = make_shared<AclRulePacket>(orch->m_aclOrch, acl_rule_id, acl_table_id, true);
+        ASSERT_TRUE(rule->validateAddPriority(RULE_PRIORITY, "9998"));
+        ASSERT_TRUE(rule->validateAddMatch(MATCH_SRC_MAC, "02:00:00:00:00:00/ff:ff:ff:ff:ff:00"));
+        ASSERT_TRUE(rule->validateAddMatch(MATCH_DST_MAC, "02:00:00:00:00:02"));
+        ASSERT_TRUE(rule->validateAddMatch(MATCH_VLAN_ID, "4010"));
+        ASSERT_TRUE(rule->validateAddMatch(MATCH_ETHER_TYPE, "0x0806"));
+        ASSERT_TRUE(rule->validateAddAction(ACTION_PACKET_ACTION, PACKET_ACTION_DROP));
+
+        ASSERT_TRUE(orch->m_aclOrch->addAclRule(rule, acl_table_id));
+        ASSERT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_FIELD_SRC_MAC), "02:00:00:00:00:00&mask:FF:FF:FF:FF:FF:00");
+        ASSERT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_FIELD_DST_MAC), "02:00:00:00:00:02&mask:FF:FF:FF:FF:FF:FF");
+        ASSERT_EQ(getAclRuleSaiAttribute(*rule, SAI_ACL_ENTRY_ATTR_ACTION_PACKET_ACTION), "SAI_PACKET_ACTION_DROP");
+
+        // Malformed values are refused, not matched loosely.
+        auto bad = make_shared<AclRulePacket>(orch->m_aclOrch, "l2_rule_bad", acl_table_id, true);
+        ASSERT_FALSE(bad->validateAddMatch(MATCH_SRC_MAC, "02:00:00:00:00:01/ff:ff"));
+        ASSERT_FALSE(bad->validateAddMatch(MATCH_SRC_MAC, "02:00:00:00:00:01/ff:ff:ff:ff:ff:ff/00"));
+        ASSERT_FALSE(bad->validateAddMatch(MATCH_DST_MAC, "any"));
+
+        ASSERT_TRUE(orch->m_aclOrch->removeAclRule(acl_table_id, acl_rule_id));
+    }
+
     TEST_F(AclOrchTest, AclInnerSourceMacRewriteTableValidation)
     {
         const string aclTableTypeName = "INNER_SRC_MAC_REWRITE_TABLE_TYPE";
