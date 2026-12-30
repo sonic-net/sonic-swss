@@ -89,6 +89,8 @@ acl_rule_attr_lookup_t aclMatchLookup =
     { MATCH_INNER_IP_PROTOCOL, SAI_ACL_ENTRY_ATTR_FIELD_INNER_IP_PROTOCOL },
     { MATCH_INNER_SRC_MAC,     SAI_ACL_ENTRY_ATTR_FIELD_INNER_SRC_MAC },
     { MATCH_INNER_DST_MAC,     SAI_ACL_ENTRY_ATTR_FIELD_INNER_DST_MAC },
+    { MATCH_SRC_MAC,           SAI_ACL_ENTRY_ATTR_FIELD_SRC_MAC },
+    { MATCH_DST_MAC,           SAI_ACL_ENTRY_ATTR_FIELD_DST_MAC },
     { MATCH_INNER_SRC_IP,      SAI_ACL_ENTRY_ATTR_FIELD_INNER_SRC_IP},
     { MATCH_INNER_SRC_IPV6,    SAI_ACL_ENTRY_ATTR_FIELD_INNER_SRC_IPV6},
     { MATCH_INNER_L4_SRC_PORT, SAI_ACL_ENTRY_ATTR_FIELD_INNER_L4_SRC_PORT },
@@ -205,6 +207,26 @@ static acl_table_action_list_lookup_t defaultAclActionList =
     {
         // L3
         TABLE_TYPE_L3,
+        {
+            {
+                ACL_STAGE_INGRESS,
+                {
+                    SAI_ACL_ACTION_TYPE_PACKET_ACTION,
+                    SAI_ACL_ACTION_TYPE_REDIRECT
+                }
+            },
+            {
+                ACL_STAGE_EGRESS,
+                {
+                    SAI_ACL_ACTION_TYPE_PACKET_ACTION,
+                    SAI_ACL_ACTION_TYPE_REDIRECT
+                }
+            }
+        }
+    },
+    {
+        // L2
+        TABLE_TYPE_L2,
         {
             {
                 ACL_STAGE_INGRESS,
@@ -1045,6 +1067,21 @@ bool AclRule::validateAddMatch(string attr_name, string attr_value)
         {
             swss::MacAddress mac(attr_value);
             swss::MacAddress mask(MAC_EXACT_MATCH);
+            memcpy(matchData.data.mac, mac.getMac(), sizeof(sai_mac_t));
+            memcpy(matchData.mask.mac, mask.getMac(), sizeof(sai_mac_t));
+        }
+        else if (attr_name == MATCH_SRC_MAC || attr_name == MATCH_DST_MAC)
+        {
+            // <mac> or <mac>/<mask>, as sonic-acl.yang's mac-addr-and-mask
+            // allows; a MAC alone matches exactly.
+            auto macAndMask = tokenize(attr_value, '/');
+            if (macAndMask.empty() || macAndMask.size() > 2)
+            {
+                SWSS_LOG_ERROR("Invalid %s %s: expected <mac> or <mac>/<mask>", attr_name.c_str(), attr_value.c_str());
+                return false;
+            }
+            swss::MacAddress mac(macAndMask[0]);
+            swss::MacAddress mask(macAndMask.size() == 2 ? macAndMask[1] : MAC_EXACT_MATCH);
             memcpy(matchData.data.mac, mac.getMac(), sizeof(sai_mac_t));
             memcpy(matchData.mask.mac, mask.getMac(), sizeof(sai_mac_t));
         }
@@ -4083,6 +4120,19 @@ void AclOrch::initDefaultTableTypes(const string& platform, const string& sub_pl
             .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_L4_SRC_PORT))
             .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_L4_DST_PORT))
             .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_TCP_FLAGS))
+            .build()
+    );
+
+    // L2: Ethernet header fields only, every packet type (sonic-acl.yang
+    // allows SRC_MAC/DST_MAC only on a table of this type).
+    addAclTableType(
+        builder.withName(TABLE_TYPE_L2)
+            .withBindPointType(SAI_ACL_BIND_POINT_TYPE_PORT)
+            .withBindPointType(SAI_ACL_BIND_POINT_TYPE_LAG)
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_SRC_MAC))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_DST_MAC))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_ETHER_TYPE))
+            .withMatch(make_shared<AclTableMatch>(SAI_ACL_TABLE_ATTR_FIELD_OUTER_VLAN_ID))
             .build()
     );
 
