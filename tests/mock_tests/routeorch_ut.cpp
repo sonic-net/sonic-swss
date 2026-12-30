@@ -3206,10 +3206,9 @@ namespace routeorch_test
         ASSERT_EQ(gRouteOrch->getSyncdRouteNhgKey(gVirtualRouterId, IpPrefix("2.2.2.0/24")), NextHopGroupKey());
     }
 
-    TEST_F(RouteOrchTest, IntfsOrchKeepsRifOnSameVrfReAddAfterFoldedRoute)
+    TEST_F(RouteOrchTest, IntfsOrchKeepsRifOnSameVrfReAdd)
     {
         auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
-        auto routeConsumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
         auto rif = gIntfsOrch->getRouterIntfsId("Ethernet0");
         ASSERT_NE(rif, SAI_NULL_OBJECT_ID);
 
@@ -3219,10 +3218,6 @@ namespace routeorch_test
         static_cast<Orch *>(gIntfsOrch)->doTask();
         ASSERT_TRUE(gIntfsOrch->isIntfChangeInProgress("Ethernet0"));
 
-        entries.clear();
-        entries.push_back({"1.1.1.0/24", "SET", { {"ifname", "Ethernet0"}, {"nexthop", "10.0.0.2"} }});
-        routeConsumer->addToSync(entries);
-        static_cast<Orch *>(gRouteOrch)->doTask();
         entries.clear();
         entries.push_back({"Ethernet0", "SET", { {"NULL", "NULL"}, {"mac_addr", "00:00:00:00:00:00"} }});
         intfConsumer->addToSync(entries);
