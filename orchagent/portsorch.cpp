@@ -7647,6 +7647,29 @@ bool PortsOrch::addVlan(string vlan_alias)
 
     SWSS_LOG_NOTICE("Create an empty VLAN %s vid:%hu vlan_oid:%" PRIx64, vlan_alias.c_str(), vlan_id, vlan_oid);
 
+    /*
+     * An external spanning tree places the VLAN (StpOrch, CONFIG_DB
+     * STP_EXTERNAL): until it does, the VLAN is held in an STP instance where
+     * no port forwards, not in the default one, where every port does. Done
+     * before the VLAN can have a member; if the chip refuses it, the VLAN is
+     * removed and created again on the next try rather than left forwarding.
+     */
+    sai_object_id_t hold_stp = gStpOrch ? gStpOrch->getHoldStpInstance() : SAI_NULL_OBJECT_ID;
+    if (hold_stp != SAI_NULL_OBJECT_ID)
+    {
+        attr.id = SAI_VLAN_ATTR_STP_INSTANCE;
+        attr.value.oid = hold_stp;
+        status = sai_vlan_api->set_vlan_attribute(vlan_oid, &attr);
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Failed to hold VLAN %s in the holding STP instance status %d: removed, retried", vlan_alias.c_str(), status);
+            sai_vlan_api->remove_vlan(vlan_oid);
+            return false;
+        }
+        gStpOrch->addHeldVlan(vlan_alias);
+        SWSS_LOG_NOTICE("VLAN %s held until an external spanning tree maps it", vlan_alias.c_str());
+    }
+
     Port vlan(vlan_alias, Port::VLAN);
     vlan.m_vlan_info.vlan_oid = vlan_oid;
     vlan.m_vlan_info.vlan_id = vlan_id;
@@ -7723,6 +7746,10 @@ bool PortsOrch::removeVlan(Port vlan)
     }
 
     removeAclTableGroup(vlan);
+    if (gStpOrch)
+    {
+        gStpOrch->removeHeldVlan(vlan.m_alias);
+    }
 
     SWSS_LOG_NOTICE("Remove VLAN %s vid:%hu", vlan.m_alias.c_str(),
             vlan.m_vlan_info.vlan_id);

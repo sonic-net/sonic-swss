@@ -3,6 +3,8 @@
 #include "logger.h"
 #include "fdborch.h"
 #include "stporch.h"
+#include "sai_serialize.h"
+#include "subscriberstatetable.h"
 
 extern sai_stp_api_t *sai_stp_api;
 extern sai_vlan_api_t *sai_vlan_api;
@@ -14,7 +16,7 @@ extern PortsOrch *gPortsOrch;
 
 extern sai_object_id_t gSwitchId;
 
-StpOrch::StpOrch(DBConnector * db, DBConnector * stateDb, vector<string> &tableNames) :
+StpOrch::StpOrch(DBConnector * db, DBConnector * stateDb, vector<string> &tableNames, DBConnector *cfgDb) :
     Orch(db, tableNames)
 {
     SWSS_LOG_ENTER();
@@ -40,8 +42,162 @@ StpOrch::StpOrch(DBConnector * db, DBConnector * stateDb, vector<string> &tableN
     }
 
     SWSS_LOG_NOTICE("StpOrch initialization %s", (ret == true)?"success":"failure");
+
+    /* The holding instance an earlier orchagent published is gone with it. */
+    m_stpTable->hdel("GLOBAL", STATE_STP_HOLD_INSTANCE_FIELD);
+
+    if (cfgDb != nullptr)
+    {
+        /*
+         * Read here, before PortsOrch creates the first VLAN: a VLAN created
+         * before the hold would sit in the default instance, where every
+         * port forwards, until the external spanning tree maps it.
+         */
+        if (readHoldConfig(cfgDb))
+        {
+            startHold();
+        }
+        Orch::addExecutor(new Consumer(new SubscriberStateTable(cfgDb, CFG_STP_EXTERNAL_TABLE_NAME,
+                    TableConsumable::DEFAULT_POP_BATCH_SIZE, 0), this, CFG_STP_EXTERNAL_TABLE_NAME));
+    }
 };
 
+bool StpOrch::readHoldConfig(DBConnector *cfgDb)
+{
+    Table table(cfgDb, CFG_STP_EXTERNAL_TABLE_NAME);
+    string hold;
+
+    return table.hget(STP_EXTERNAL_GLOBAL_KEY, STP_EXTERNAL_HOLD_FIELD, hold) && hold == "enabled";
+}
+
+/*
+ * The holding instance: an STP instance with no STP port, so no port forwards
+ * in it. New VLANs, and VLANs taken out of their own instance, go into it
+ * until the external spanning tree maps them. VLANs that exist already stay
+ * where they are.
+ */
+bool StpOrch::startHold()
+{
+    SWSS_LOG_ENTER();
+
+    if (m_holdStpId != SAI_NULL_OBJECT_ID)
+    {
+        return true;
+    }
+
+    sai_object_id_t stp_oid;
+    sai_attribute_t attr;
+
+    attr.id  = 0;
+    attr.value.u32 = 0;
+
+    sai_status_t status = sai_stp_api->create_stp(&stp_oid, gSwitchId, 0, &attr);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("Failed to create the holding STP instance status %u: new VLANs go into the default instance", status);
+        return false;
+    }
+
+    m_holdStpId = stp_oid;
+    m_stpTable->hset("GLOBAL", STATE_STP_HOLD_INSTANCE_FIELD, sai_serialize_object_id(stp_oid));
+    SWSS_LOG_NOTICE("Holding STP instance oid:%" PRIx64 ": new VLANs are held until an external spanning tree maps them", stp_oid);
+    return true;
+}
+
+/*
+ * Every held VLAN back to the default instance, then the holding instance
+ * removed: what a switch without the hold has.
+ */
+bool StpOrch::stopHold()
+{
+    SWSS_LOG_ENTER();
+
+    if (m_holdStpId == SAI_NULL_OBJECT_ID)
+    {
+        return true;
+    }
+
+    for (auto it = m_heldVlans.begin(); it != m_heldVlans.end(); )
+    {
+        Port vlan;
+        if (!gPortsOrch->getPort(*it, vlan))
+        {
+            it = m_heldVlans.erase(it);
+            continue;
+        }
+
+        sai_attribute_t attr;
+        attr.id = SAI_VLAN_ATTR_STP_INSTANCE;
+        attr.value.oid = m_defaultStpId;
+
+        sai_status_t status = sai_vlan_api->set_vlan_attribute(vlan.m_vlan_info.vlan_oid, &attr);
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Failed to move held VLAN %s to the default STP instance status %u", it->c_str(), status);
+            return false;
+        }
+        SWSS_LOG_NOTICE("Released held VLAN %s to the default STP instance", it->c_str());
+        it = m_heldVlans.erase(it);
+    }
+
+    sai_status_t status = sai_stp_api->remove_stp(m_holdStpId);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("Failed to remove the holding STP instance oid:%" PRIx64 " status %u", m_holdStpId, status);
+        return false;
+    }
+
+    SWSS_LOG_NOTICE("Removed the holding STP instance oid:%" PRIx64, m_holdStpId);
+    m_holdStpId = SAI_NULL_OBJECT_ID;
+    m_stpTable->hdel("GLOBAL", STATE_STP_HOLD_INSTANCE_FIELD);
+    return true;
+}
+
+void StpOrch::addHeldVlan(const string &vlan_alias)
+{
+    m_heldVlans.insert(vlan_alias);
+}
+
+void StpOrch::removeHeldVlan(const string &vlan_alias)
+{
+    m_heldVlans.erase(vlan_alias);
+}
+
+void StpOrch::doStpExternalTask(Consumer &consumer)
+{
+    SWSS_LOG_ENTER();
+
+    auto it = consumer.m_toSync.begin();
+    while (it != consumer.m_toSync.end())
+    {
+        auto &t = it->second;
+
+        if (kfvKey(t) != STP_EXTERNAL_GLOBAL_KEY)
+        {
+            it = consumer.m_toSync.erase(it);
+            continue;
+        }
+
+        bool hold = false;
+        if (kfvOp(t) == SET_COMMAND)
+        {
+            for (auto i : kfvFieldsValues(t))
+            {
+                if (fvField(i) == STP_EXTERNAL_HOLD_FIELD)
+                {
+                    hold = (fvValue(i) == "enabled");
+                }
+            }
+        }
+
+        if (!(hold ? startHold() : stopHold()))
+        {
+            it++;
+            continue;
+        }
+        it = consumer.m_toSync.erase(it);
+    }
+}
 
 sai_object_id_t StpOrch::getStpInstanceOid(sai_uint16_t stp_instance)
 {
@@ -145,6 +301,7 @@ bool StpOrch::addVlanToStpInstance(string vlan_alias, sai_uint16_t stp_instance)
 
     vlan.m_stp_id = stp_instance;
     gPortsOrch->setPort(vlan_alias, vlan);
+    m_heldVlans.erase(vlan_alias);
 
     // Update the new map structure
     auto it = m_vlanAliasToStpInstanceMap.find(stp_instance);
@@ -174,8 +331,11 @@ bool StpOrch::removeVlanFromStpInstance(string vlan_alias, sai_uint16_t stp_inst
         return false;
     }
 
+    /* With the hold on, a VLAN leaving its instance is held again, not forwarded on every port. */
+    sai_object_id_t to = (m_holdStpId != SAI_NULL_OBJECT_ID) ? m_holdStpId : m_defaultStpId;
+
     attr.id = SAI_VLAN_ATTR_STP_INSTANCE;
-    attr.value.oid = m_defaultStpId;
+    attr.value.oid = to;
 
     sai_status_t status = sai_vlan_api->set_vlan_attribute(vlan.m_vlan_info.vlan_oid, &attr);
     if (status != SAI_STATUS_SUCCESS)
@@ -184,7 +344,11 @@ bool StpOrch::removeVlanFromStpInstance(string vlan_alias, sai_uint16_t stp_inst
         return false;
     }
 
-    SWSS_LOG_INFO("Remove %s from instance:%d add instance:%" PRIx64 "", vlan_alias.c_str(), vlan.m_stp_id, m_defaultStpId);
+    SWSS_LOG_INFO("Remove %s from instance:%d add instance:%" PRIx64 "", vlan_alias.c_str(), vlan.m_stp_id, to);
+    if (m_holdStpId != SAI_NULL_OBJECT_ID)
+    {
+        m_heldVlans.insert(vlan_alias);
+    }
 
     // Update the new map structure
     auto it = m_vlanAliasToStpInstanceMap.find(stp_instance);
@@ -575,12 +739,19 @@ void StpOrch::doTask(Consumer &consumer)
 {
     SWSS_LOG_ENTER();
 
+    string table_name = consumer.getTableName();
+    if (table_name == CFG_STP_EXTERNAL_TABLE_NAME)
+    {
+        /* Not behind allPortsReady: the hold must be in place before the first VLAN. */
+        doStpExternalTask(consumer);
+        return;
+    }
+
     if (!gPortsOrch->allPortsReady())
     {
         return;
     }
 
-    string table_name = consumer.getTableName();
     if (table_name == APP_STP_VLAN_INSTANCE_TABLE_NAME)
     {
         doStpTask(consumer);
