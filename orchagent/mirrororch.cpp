@@ -63,6 +63,7 @@ static constexpr uint32_t TRUNCATE_SIZE_MAX = 9216;
 extern sai_switch_api_t *sai_switch_api;
 extern sai_mirror_api_t *sai_mirror_api;
 extern sai_port_api_t *sai_port_api;
+extern sai_lag_api_t *sai_lag_api;
 extern sai_samplepacket_api_t *sai_samplepacket_api;
 
 extern sai_object_id_t  gSwitchId;
@@ -1813,11 +1814,16 @@ bool MirrorOrch::clearSampleAttachment(const string& key, SampleBinding& binding
     sai_attribute_t attr{};
     if (attachment.mirrorSet)
     {
-        attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLE_MIRROR_SESSION :
-                                   SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION;
+        if (attachment.lag)
+            attr.id = binding.ingress ? SAI_LAG_ATTR_INGRESS_SAMPLE_MIRROR_SESSION_LIST :
+                                       SAI_LAG_ATTR_EGRESS_SAMPLE_MIRROR_SESSION_LIST;
+        else
+            attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLE_MIRROR_SESSION :
+                                       SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION;
         attr.value.objlist.count = 0;
         attr.value.objlist.list = nullptr;
-        if (sai_port_api->set_port_attribute(port, &attr) != SAI_STATUS_SUCCESS)
+        if ((attachment.lag ? sai_lag_api->set_lag_attribute(port, &attr) :
+                              sai_port_api->set_port_attribute(port, &attr)) != SAI_STATUS_SUCCESS)
         {
             return false;
         }
@@ -1825,10 +1831,15 @@ bool MirrorOrch::clearSampleAttachment(const string& key, SampleBinding& binding
     }
     if (attachment.sampleSet)
     {
-        attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE :
-                                   SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+        if (attachment.lag)
+            attr.id = binding.ingress ? SAI_LAG_ATTR_INGRESS_SAMPLEPACKET_ENABLE :
+                                       SAI_LAG_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+        else
+            attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE :
+                                       SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
         attr.value.oid = SAI_NULL_OBJECT_ID;
-        if (sai_port_api->set_port_attribute(port, &attr) != SAI_STATUS_SUCCESS)
+        if ((attachment.lag ? sai_lag_api->set_lag_attribute(port, &attr) :
+                              sai_port_api->set_port_attribute(port, &attr)) != SAI_STATUS_SUCCESS)
         {
             return false;
         }
@@ -1874,7 +1885,34 @@ bool MirrorOrch::clearSampleBinding(const string& key, SampleBinding& binding)
     return true;
 }
 
-MirrorOrch::SamplePorts MirrorOrch::resolveSamplePorts(const string& alias) const
+// SAI forbids member port sampling, in either direction, while the LAG samples. So where the SAI can
+// sample at the LAG in either direction, an HWSFLOW binding on the LAG never falls back to the members.
+bool MirrorOrch::isSampledLag(const SampleBinding& binding, const MirrorEntry& session) const
+{
+    Port source;
+    return session.type == MIRROR_SESSION_HWSFLOW &&
+           m_portsOrch->getPort(binding.port, source) && source.m_type == Port::LAG &&
+           (m_switchOrch->isLagIngressSampleMirrorSupported() || m_switchOrch->isLagEgressSampleMirrorSupported());
+}
+
+bool MirrorOrch::bindsLagObject(const SampleBinding& binding, const MirrorEntry& session) const
+{
+    return isSampledLag(binding, session) &&
+           (binding.ingress ? m_switchOrch->isLagIngressSampleMirrorSupported() :
+                              m_switchOrch->isLagEgressSampleMirrorSupported());
+}
+
+// Where the SAI samples at the LAG, a member port cannot be bound on its own.
+bool MirrorOrch::isSampledLagMember(const SampleBinding& binding, const MirrorEntry& session) const
+{
+    Port source;
+    return session.type == MIRROR_SESSION_HWSFLOW &&
+           m_portsOrch->getPort(binding.port, source) && source.m_type == Port::PHY &&
+           source.m_lag_member_id != SAI_NULL_OBJECT_ID &&
+           (m_switchOrch->isLagIngressSampleMirrorSupported() || m_switchOrch->isLagEgressSampleMirrorSupported());
+}
+
+MirrorOrch::SamplePorts MirrorOrch::resolveSamplePorts(const string& alias, bool lagBind) const
 {
     SamplePorts desired;
     Port source;
@@ -1886,6 +1924,10 @@ MirrorOrch::SamplePorts MirrorOrch::resolveSamplePorts(const string& alias) cons
     if (source.m_type == Port::PHY)
     {
         desired.emplace(source.m_port_id, source.m_alias);
+    }
+    else if (lagBind)
+    {
+        desired.emplace(source.m_lag_id, source.m_alias);
     }
     else if (source.m_type == Port::LAG)
     {
@@ -1902,7 +1944,8 @@ MirrorOrch::SamplePorts MirrorOrch::resolveSamplePorts(const string& alias) cons
     return desired;
 }
 
-bool MirrorOrch::samplePortsAvailable(const string& key, const SampleBinding& binding, const SamplePorts& ports) const
+bool MirrorOrch::samplePortsAvailable(const string& key, const SampleBinding& binding, const SamplePorts& ports,
+                                      bool lagBind) const
 {
     for (const auto& port : ports)
     {
@@ -1911,14 +1954,45 @@ bool MirrorOrch::samplePortsAvailable(const string& key, const SampleBinding& bi
         {
             return false;
         }
+        // SAI forbids member port sampling, in either direction, while the LAG samples.
+        Port source;
+        vector<Port> members;
+        if (lagBind && m_portsOrch->getPort(port.second, source))
+        {
+            m_portsOrch->getLagMember(source, members);
+        }
+        else if (!lagBind && m_portsOrch->getPort(port.second, source) && source.m_lag_id != SAI_NULL_OBJECT_ID)
+        {
+            members.emplace_back(source);
+        }
+        for (const auto& member : members)
+        {
+            const auto conflict = lagBind ? member.m_port_id : member.m_lag_id;
+            for (bool ingress : {true, false})
+            {
+                const auto other = m_sampleOwners.find({conflict, ingress});
+                if (other != m_sampleOwners.end() && other->second != key)
+                {
+                    return false;
+                }
+            }
+        }
         if (binding.attachments.count(port.first) || m_isWarmRestoreStage)
         {
             continue;
         }
 
         sai_attribute_t attr{};
-        attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
-        if (sai_port_api->get_port_attribute(port.first, 1, &attr) == SAI_STATUS_SUCCESS &&
+        if (lagBind)
+        {
+            attr.id = binding.ingress ? SAI_LAG_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_LAG_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+        }
+        else
+        {
+            attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+        }
+        if ((lagBind ? sai_lag_api->get_lag_attribute(port.first, 1, &attr) :
+                       sai_port_api->get_port_attribute(port.first, 1, &attr)) == SAI_STATUS_SUCCESS &&
             attr.value.oid != SAI_NULL_OBJECT_ID && attr.value.oid != binding.samplepacketId)
         {
             return false;
@@ -1928,27 +2002,35 @@ bool MirrorOrch::samplePortsAvailable(const string& key, const SampleBinding& bi
 }
 
 sai_status_t MirrorOrch::attachSamplePort(const string& key, SampleBinding& binding, sai_object_id_t oid,
-                                          const string& alias, sai_object_id_t sessionId)
+                                          const string& alias, sai_object_id_t sessionId, bool lagBind)
 {
     m_sampleOwners[{oid, binding.ingress}] = key;
     auto& attachment = binding.attachments[oid];
     attachment.alias = alias;
+    attachment.lag = lagBind;
     m_portsOrch->increasePortRefCount(alias);
 
     sai_attribute_t attr{};
-    attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+    if (lagBind)
+        attr.id = binding.ingress ? SAI_LAG_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_LAG_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
+    else
+        attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE : SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE;
     attr.value.oid = binding.samplepacketId;
-    auto status = sai_port_api->set_port_attribute(oid, &attr);
+    auto status = lagBind ? sai_lag_api->set_lag_attribute(oid, &attr) : sai_port_api->set_port_attribute(oid, &attr);
     if (status != SAI_STATUS_SUCCESS)
     {
         return status;
     }
     attachment.sampleSet = true;
 
-    attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLE_MIRROR_SESSION : SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION;
+    if (lagBind)
+        attr.id = binding.ingress ? SAI_LAG_ATTR_INGRESS_SAMPLE_MIRROR_SESSION_LIST :
+                                   SAI_LAG_ATTR_EGRESS_SAMPLE_MIRROR_SESSION_LIST;
+    else
+        attr.id = binding.ingress ? SAI_PORT_ATTR_INGRESS_SAMPLE_MIRROR_SESSION : SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION;
     attr.value.objlist.count = 1;
     attr.value.objlist.list = &sessionId;
-    status = sai_port_api->set_port_attribute(oid, &attr);
+    status = lagBind ? sai_lag_api->set_lag_attribute(oid, &attr) : sai_port_api->set_port_attribute(oid, &attr);
     if (status != SAI_STATUS_SUCCESS)
     {
         return status;
@@ -1970,12 +2052,30 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
         return false;
     }
 
+    if (isSampledLagMember(binding, session->second))
+    {
+        if (!binding.lagMemberLogged)
+        {
+            SWSS_LOG_ERROR("Sampled binding %s: %s is a PortChannel member; bind the PortChannel",
+                           key.c_str(), binding.port.c_str());
+        }
+        binding.lagMemberLogged = true;
+        return clearSampleBinding(key, binding);
+    }
+    binding.lagMemberLogged = false;
+
+    const bool lagBind = bindsLagObject(binding, session->second);
     const char *reason = nullptr;
-    if (binding.ingress && !m_switchOrch->isPortIngressSampleMirrorSupported())
+    if (!lagBind && isSampledLag(binding, session->second))
+    {
+        reason = binding.ingress ? "the SAI does not support ingress sample mirroring on a PortChannel" :
+                                   "the SAI does not support egress sample mirroring on a PortChannel";
+    }
+    else if (!lagBind && binding.ingress && !m_switchOrch->isPortIngressSampleMirrorSupported())
     {
         reason = "the SAI does not support ingress sample mirroring on a port";
     }
-    else if (!binding.ingress && !m_switchOrch->isPortEgressSampleMirrorSupported())
+    else if (!lagBind && !binding.ingress && !m_switchOrch->isPortEgressSampleMirrorSupported())
     {
         reason = "the SAI does not support egress sample mirroring on a port";
     }
@@ -2002,7 +2102,7 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
         return true;
     }
 
-    const auto desired = resolveSamplePorts(binding.port);
+    const auto desired = resolveSamplePorts(binding.port, lagBind);
     if (desired.empty())
     {
         return clearSampleBinding(key, binding);
@@ -2015,10 +2115,21 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
             binding.cleanupPending = true;
         }
     }
-    if (binding.cleanupPending || !samplePortsAvailable(key, binding, desired))
+    if (binding.cleanupPending)
     {
         return false;
     }
+    if (!samplePortsAvailable(key, binding, desired, lagBind))
+    {
+        if (!binding.waitLogged)
+        {
+            SWSS_LOG_NOTICE("Sampled binding %s waits: %s, its PortChannel or a member is already sampled",
+                            key.c_str(), binding.port.c_str());
+        }
+        binding.waitLogged = true;
+        return false;
+    }
+    binding.waitLogged = false;
 
     auto status = createSamplePacket(key, binding, session->second);
     if (status != SAI_STATUS_SUCCESS)
@@ -2032,7 +2143,7 @@ bool MirrorOrch::reconcileSampleBinding(const string& key, SampleBinding& bindin
         {
             continue;
         }
-        status = attachSamplePort(key, binding, port.first, port.second, session->second.sessionId);
+        status = attachSamplePort(key, binding, port.first, port.second, session->second.sessionId, lagBind);
         if (status != SAI_STATUS_SUCCESS)
         {
             SWSS_LOG_ERROR("Failed to attach sampled binding %s on %s: %d; rolling back",

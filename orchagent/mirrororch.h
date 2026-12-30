@@ -184,6 +184,7 @@ private:
     struct SampleAttachment
     {
         string alias;
+        bool lag = false;
         bool sampleSet = false;
         bool mirrorSet = false;
     };
@@ -197,6 +198,8 @@ private:
         bool cleanupPending = false;
         bool programmingRejected = false;
         bool unsupportedLogged = false;
+        bool lagMemberLogged = false;
+        bool waitLogged = false;
         uint32_t rate = 0;
         uint32_t truncate = 0;
         sai_object_id_t samplepacketId = SAI_NULL_OBJECT_ID;
@@ -217,10 +220,14 @@ private:
     bool isRemovingExport(const string& name) const;
     map<std::pair<sai_object_id_t, bool>, string> m_sampleOwners;
     using SamplePorts = map<sai_object_id_t, string>;
-    SamplePorts resolveSamplePorts(const string& alias) const;
-    bool samplePortsAvailable(const string& key, const SampleBinding& binding, const SamplePorts& ports) const;
+    bool isSampledLag(const SampleBinding& binding, const MirrorEntry& session) const;
+    bool bindsLagObject(const SampleBinding& binding, const MirrorEntry& session) const;
+    bool isSampledLagMember(const SampleBinding& binding, const MirrorEntry& session) const;
+    SamplePorts resolveSamplePorts(const string& alias, bool lagBind) const;
+    bool samplePortsAvailable(const string& key, const SampleBinding& binding, const SamplePorts& ports,
+                              bool lagBind) const;
     sai_status_t attachSamplePort(const string& key, SampleBinding& binding, sai_object_id_t oid, const string& alias,
-                                  sai_object_id_t sessionId);
+                                  sai_object_id_t sessionId, bool lagBind);
     bool reconcileSampleBinding(const string& key, SampleBinding& binding);
     void syncSampleBinding(const string& key, SampleBinding& binding);
     task_process_status setSampleBinding(const string&, const vector<FieldValueTuple>&);

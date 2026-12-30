@@ -95,7 +95,9 @@ class TestHwsflowMirror:
         cap = self.dvs.state_db.wait_for_entry('SWITCH_CAPABILITY', 'switch')
         assert cap.get('MIRROR_SESSION_HWSFLOW_CAPABLE') == 'true'
         for field in ('MIRROR_SESSION_SAMPLE_RATE_CAPABLE',
-                      'MIRROR_SESSION_TRUNCATION_CAPABLE'):
+                      'MIRROR_SESSION_TRUNCATION_CAPABLE',
+                      'LAG_INGRESS_SAMPLE_MIRROR_CAPABLE',
+                      'LAG_EGRESS_SAMPLE_MIRROR_CAPABLE'):
             assert cap.get(field) in ('true', 'false')
 
     def test_session_create_and_port_source(self):
