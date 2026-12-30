@@ -77,9 +77,8 @@ class TestBfd(object):
         tbl._del(key)
 
     def check_asic_bfd_session_value(self, key, expected_values):
-        fvs = self.adb.get_entry("ASIC_STATE:SAI_OBJECT_TYPE_BFD_SESSION", key)
-        for k, v in expected_values.items():
-            assert fvs[k] == v
+        # syncd writes the attributes one by one, so the key can show up before all of them are set
+        self.adb.wait_for_field_match("ASIC_STATE:SAI_OBJECT_TYPE_BFD_SESSION", key, expected_values)
 
     def wait_for_asic_bfd_session_value(self, key, expected_values):
         for field, value in expected_values.items():
@@ -95,9 +94,7 @@ class TestBfd(object):
         assert False, "next hop for {} not found in ASIC_DB".format(ip)
 
     def check_state_bfd_session_value(self, key, expected_values):
-        fvs = self.sdb.get_entry("BFD_SESSION_TABLE", key)
-        for k, v in expected_values.items():
-            assert fvs[k] == v
+        self.sdb.wait_for_field_match("BFD_SESSION_TABLE", key, expected_values)
 
     def update_bfd_session_state(self, dvs, session, state):
         bfd_sai_state = {"Admin_Down":  "SAI_BFD_SESSION_STATE_ADMIN_DOWN",
@@ -719,7 +716,7 @@ class TestBfd(object):
         self.check_asic_bfd_session_value(session, expected_adb_values)
 
         state_db_key = "default|Ethernet0|10.0.0.2"
-        sdb_fvs = self.sdb.get_entry("BFD_SESSION_TABLE", state_db_key)
+        sdb_fvs = self.sdb.wait_for_entry("BFD_SESSION_TABLE", state_db_key)
         expected_sdb_values = {"state": "Down", "type": "async_active", "local_addr" : "10.0.0.1", "tx_interval" :"1000",
                                         "rx_interval" : "1000", "multiplier" : "10", "multihop": "false",
                                         "local_discriminator" : sdb_fvs["local_discriminator"]}
@@ -770,7 +767,7 @@ class TestBfd(object):
             "SAI_BFD_SESSION_ATTR_NEXT_HOP_ID": next_hop_id
         })
 
-        sdb_fvs = self.sdb.get_entry("BFD_SESSION_TABLE", state_db_key)
+        sdb_fvs = self.sdb.wait_for_entry("BFD_SESSION_TABLE", state_db_key)
         expected_sdb_values = {"state": "Down", "type": "async_active", "local_addr" : "10.0.0.1", "tx_interval" :"1000",
                                         "rx_interval" : "1000", "multiplier" : "10", "multihop": "false",
                                         "local_discriminator" : sdb_fvs["local_discriminator"]}
