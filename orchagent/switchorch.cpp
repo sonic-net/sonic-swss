@@ -2507,54 +2507,6 @@ void SwitchOrch::querySwitchSamplePacketCapability()
         SWSS_LOG_NOTICE("mirror session truncation capability %d", capability.create_implemented);
     }
 
-    // The SAI samples at the LAG if the LAG sample attributes are
-    // set_implemented. Otherwise MirrorOrch binds each LAG member port.
-    status = sai_query_attribute_capability(gSwitchId, SAI_OBJECT_TYPE_LAG,
-                            SAI_LAG_ATTR_INGRESS_SAMPLE_MIRROR_SESSION_LIST, &capability);
-    if (status != SAI_STATUS_SUCCESS)
-    {
-        SWSS_LOG_WARN("Could not query LAG ingress sample mirror capability %d", status);
-        fvVector.emplace_back(SWITCH_CAPABILITY_TABLE_LAG_INGRESS_SAMPLE_MIRROR_CAPABLE, "false");
-        m_lagIngressSampleMirrorSupported = false;
-    }
-    else
-    {
-        if (capability.set_implemented)
-        {
-            fvVector.emplace_back(SWITCH_CAPABILITY_TABLE_LAG_INGRESS_SAMPLE_MIRROR_CAPABLE, "true");
-            m_lagIngressSampleMirrorSupported = true;
-        }
-        else
-        {
-            fvVector.emplace_back(SWITCH_CAPABILITY_TABLE_LAG_INGRESS_SAMPLE_MIRROR_CAPABLE, "false");
-            m_lagIngressSampleMirrorSupported = false;
-        }
-        SWSS_LOG_NOTICE("LAG ingress sample mirror capability %d", capability.set_implemented);
-    }
-
-    status = sai_query_attribute_capability(gSwitchId, SAI_OBJECT_TYPE_LAG,
-                            SAI_LAG_ATTR_EGRESS_SAMPLE_MIRROR_SESSION_LIST, &capability);
-    if (status != SAI_STATUS_SUCCESS)
-    {
-        SWSS_LOG_WARN("Could not query LAG egress sample mirror capability %d", status);
-        fvVector.emplace_back(SWITCH_CAPABILITY_TABLE_LAG_EGRESS_SAMPLE_MIRROR_CAPABLE, "false");
-        m_lagEgressSampleMirrorSupported = false;
-    }
-    else
-    {
-        if (capability.set_implemented)
-        {
-            fvVector.emplace_back(SWITCH_CAPABILITY_TABLE_LAG_EGRESS_SAMPLE_MIRROR_CAPABLE, "true");
-            m_lagEgressSampleMirrorSupported = true;
-        }
-        else
-        {
-            fvVector.emplace_back(SWITCH_CAPABILITY_TABLE_LAG_EGRESS_SAMPLE_MIRROR_CAPABLE, "false");
-            m_lagEgressSampleMirrorSupported = false;
-        }
-        SWSS_LOG_NOTICE("LAG egress sample mirror capability %d", capability.set_implemented);
-    }
-
     set_switch_capability(fvVector);
 }
 
