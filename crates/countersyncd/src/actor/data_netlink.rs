@@ -1370,20 +1370,25 @@ pub mod test {
         NEXT_RECV_ERRNO.store(errno as usize, Ordering::SeqCst);
     }
 
+    // Takes one injected failure if any is left. Rust 1.99 deprecates fetch_update, and its
+    // replacement try_update is unstable before Rust 1.95, so the CAS loop is written out.
+    fn take_injected_failure(pending: &AtomicUsize) -> bool {
+        let mut left = pending.load(Ordering::SeqCst);
+        while let Some(next) = left.checked_sub(1) {
+            match pending.compare_exchange_weak(left, next, Ordering::SeqCst, Ordering::SeqCst) {
+                Ok(_) => return true,
+                Err(current) => left = current,
+            }
+        }
+        false
+    }
+
     pub(super) fn fail_socket_registration() -> bool {
-        SOCKET_REGISTRATION_FAILURES
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
+        take_injected_failure(&SOCKET_REGISTRATION_FAILURES)
     }
 
     pub(super) fn fail_socket_open() -> bool {
-        SOCKET_OPEN_FAILURES
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
-                remaining.checked_sub(1)
-            })
-            .is_ok()
+        take_injected_failure(&SOCKET_OPEN_FAILURES)
     }
 
     pub(super) fn socket_has_membership(socket_id: usize, group_id: u32) -> bool {

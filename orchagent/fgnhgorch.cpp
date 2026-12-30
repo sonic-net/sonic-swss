@@ -1081,7 +1081,26 @@ bool FgNhgOrch::setInactiveBankHashBucketChanges(FGNextHopGroupEntry *syncd_fg_r
         /* Previously inactive bank remains inactive */
         uint32_t active_bank = syncd_fg_route_entry->inactive_to_active_map[bank];
         SWSS_LOG_INFO("Previously inactive bank remains inactive bank %u active bank %u", bank, active_bank);
-        if (bank_member_changes[active_bank].active_nhs.size() == 0)
+        const BankMemberChanges &active_bank_changes = bank_member_changes[active_bank];
+        const FGNextHopGroupMap &bank_fgnhg_map = syncd_fg_route_entry->syncd_fgnhg_map[bank];
+
+        /* This bank's map holds only the active bank's next-hops that fit in its buckets.
+         * setActiveBankHashBucketChanges looks up every active and deleted next-hop in it,
+         * so a change to the active bank rebuilds this bank when one of them is missing. */
+        bool bank_map_has_all_nhs = true;
+        for (const auto &nh : active_bank_changes.active_nhs)
+        {
+            bank_map_has_all_nhs &= (bank_fgnhg_map.find(nh) != bank_fgnhg_map.end());
+        }
+        for (const auto &nh : active_bank_changes.nhs_to_del)
+        {
+            bank_map_has_all_nhs &= (bank_fgnhg_map.find(nh) != bank_fgnhg_map.end());
+        }
+        bool active_bank_changed = !active_bank_changes.nhs_to_add.empty() ||
+                                   !active_bank_changes.nhs_to_del.empty();
+
+        if (active_bank_changes.active_nhs.size() == 0 ||
+            (active_bank_changed && !bank_map_has_all_nhs))
         {
             if (!setInactiveBankToNextAvailableActiveBank(syncd_fg_route_entry, fgNhgEntry,
                         bank, bank_member_changes, nhopgroup_members_set, key, ipPrefix))

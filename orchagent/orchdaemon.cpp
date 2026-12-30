@@ -24,7 +24,6 @@ using namespace swss;
 
 /* select() function timeout retry time */
 #define SELECT_TIMEOUT 1000
-#define PFC_WD_POLL_MSECS 100
 
 #define APP_FABRIC_MONITOR_PORT_TABLE_NAME      "FABRIC_PORT_TABLE"
 #define APP_FABRIC_MONITOR_DATA_TABLE_NAME      "FABRIC_MONITOR_TABLE"
@@ -384,6 +383,17 @@ bool OrchDaemon::init()
     gNhgOrch = new NhgOrch(m_applDb, APP_NEXTHOP_GROUP_TABLE_NAME);
     gCbfNhgOrch = new CbfNhgOrch(m_applDb, APP_CLASS_BASED_NEXT_HOP_GROUP_TABLE_NAME);
 
+    /*
+     * Force the protection-NHG capability probe during init. The accessors
+     * self-probe on first call and the probe publishes the NHG_PROTECTION_*
+     * fields to STATE_DB|SWITCH_CAPABILITY; without this they would not appear
+     * until the first protected route arrived. There is no global enable -- the
+     * real gate is the per-call-site isProtectionSupported() check.
+     */
+    SWSS_LOG_NOTICE("Protection NHG capability: protection=%d, hw_switchover=%d",
+                    gNhgOrch->isProtectionSupported() ? 1 : 0,
+                    gNhgOrch->isHwSwitchoverSupported() ? 1 : 0);
+
     gCoppOrch = new CoppOrch(m_applDb, APP_COPP_TABLE_NAME);
 
     vector<string> tunnel_tables = {
@@ -450,6 +460,7 @@ bool OrchDaemon::init()
     TableConnector stateDbMirrorSession(m_stateDb, STATE_MIRROR_SESSION_TABLE_NAME);
     TableConnector confDbMirrorSession(m_configDb, CFG_MIRROR_SESSION_TABLE_NAME);
     gMirrorOrch = new MirrorOrch(stateDbMirrorSession, confDbMirrorSession, gPortsOrch, gRouteOrch, gNeighOrch, gFdbOrch, gPolicerOrch, gSwitchOrch);
+    gDirectory.set(gMirrorOrch);
 
     TableConnector confDbAclTable(m_configDb, CFG_ACL_TABLE_TABLE_NAME);
     TableConnector confDbAclTableType(m_configDb, CFG_ACL_TABLE_TYPE_TABLE_NAME);
@@ -547,7 +558,7 @@ bool OrchDaemon::init()
      */
     m_orchList = { gSwitchOrch, gCrmOrch, gPortsOrch, gEvpnMhOrch, gBufferOrch, gFlowCounterRouteOrch, gIntfsOrch, gNeighOrch, gNhgMapOrch, gNhgOrch, gCbfNhgOrch, gFgNhgOrch, gRouteOrch, gCoppOrch, gQosOrch, wm_orch, gPolicerOrch, gTunneldecapOrch, sflow_orch, gDebugCounterOrch, gMacsecOrch, bgp_global_state_orch, gBfdOrch, gIcmpOrch, gSrv6Orch, gMuxOrch, mux_cb_orch, gMonitorOrch, gBfdMonitorOrch, gStpOrch, gL2NhgOrch, gNotifConsumerStatsOrch};
     bool initialize_dtel = false;
-    if (platform == BFN_PLATFORM_SUBSTRING || platform == VS_PLATFORM_SUBSTRING)
+    if (platform == VS_PLATFORM_SUBSTRING)
     {
         sai_attr_capability_t capability;
         capability.create_implemented = true;
@@ -728,8 +739,7 @@ bool OrchDaemon::init()
     }
     else if ((platform == MRVL_TL_PLATFORM_SUBSTRING)
 	     || (platform == MRVL_PRST_PLATFORM_SUBSTRING)
-             || (platform == CLX_PLATFORM_SUBSTRING)
-             || (platform == BFN_PLATFORM_SUBSTRING))
+             || (platform == CLX_PLATFORM_SUBSTRING))
     {
 
         static const vector<sai_port_stat_t> portStatIds =
@@ -772,16 +782,6 @@ bool OrchDaemon::init()
                         queueAttrIds,
                         PFC_WD_POLL_MSECS));
         }
-        else if (platform == BFN_PLATFORM_SUBSTRING)
-        {
-            m_orchList.push_back(new PfcWdSwOrch<PfcWdAclHandler, PfcWdLossyHandler>(
-                        m_configDb,
-                        pfc_wd_tables,
-                        portStatIds,
-                        queueStatIds,
-                        queueAttrIds,
-                        PFC_WD_POLL_MSECS));
-        }
     }
     else if (platform == BRCM_PLATFORM_SUBSTRING)
     {
@@ -817,6 +817,7 @@ bool OrchDaemon::init()
         };
 
         bool pfcDlrInit = gSwitchOrch->checkPfcDlrInitEnable();
+        bool pfcDldrEnable = gSwitchOrch->checkPfcDldrEnable();
 
         // Override pfcDlrInit if needed, and this change is only for PFC tests.
         if(getenv("PFC_DLR_INIT_ENABLE"))
@@ -830,19 +831,31 @@ bool OrchDaemon::init()
             else if(envPfcDlrInit == "0")
             {
                 pfcDlrInit = false;
+                // Asking for a software handler also rules out the hardware
+                // watchdog, which would otherwise take precedence below. The
+                // virtual switch advertises every queue attribute, DLDR
+                // included, so without this the software handlers are
+                // unreachable there and the tests that set this variable cannot
+                // exercise them.
+                pfcDldrEnable = false;
                 SWSS_LOG_NOTICE("Override PfcDlrInitEnable to false");
             }
         }
 
-        // Complete hardware recovery needs deadlock detection and recovery in
-        // hardware, which SAI_QUEUE_ATTR_ENABLE_PFC_DLDR reports. A hybrid
-        // platform only advertises SAI_QUEUE_ATTR_PFC_DLR_INIT.
-        if (gSwitchOrch->checkPfcDldrEnable())
-        {
-            SWSS_LOG_NOTICE("Switch supports PFC hardware watchdog");
-        }
+        // Both DLDR and DLR_INIT select hardware; DLR_INIT alone selects hybrid.
+        const PfcWdRecoveryMode pfcWdMode = selectPfcWdRecoveryMode(pfcDldrEnable, pfcDlrInit);
 
-        if(pfcDlrInit)
+        if (pfcWdMode == PfcWdRecoveryMode::Hardware)
+        {
+            SWSS_LOG_NOTICE("Starting hardware-based pfc watchdog");
+            // The hardware watchdog reads a queue from SAI while that queue is
+            // in storm, so it registers no counters for polling.
+            m_orchList.push_back(new PfcWdHwOrch(
+                        m_configDb,
+                        pfc_wd_tables,
+                        portStatIds));
+        }
+        else if (pfcWdMode == PfcWdRecoveryMode::HybridDlr)
         {
             SWSS_LOG_NOTICE("Starting dlr init handler for pfc watchdog");
             m_orchList.push_back(new PfcWdSwOrch<PfcWdDlrHandler, PfcWdDlrHandler>(
@@ -864,7 +877,7 @@ bool OrchDaemon::init()
                         queueAttrIds,
                         PFC_WD_POLL_MSECS));
         }
-    } else if (platform == CISCO_8000_PLATFORM_SUBSTRING)
+    } else if (isCiscoPlatform(platform))
     {
         static const vector<sai_port_stat_t> portStatIds =
         {
@@ -999,7 +1012,7 @@ void OrchDaemon::initTaskStatsChannel()
 {
     SWSS_LOG_ENTER();
 
-    m_taskStatsDb = std::make_unique<swss::DBConnector>("APPL_DB", 0);
+    m_taskStatsDb = std::make_unique<swss::DBConnector>("APPL_DB", 0, false, "", true);
     m_taskStatsQuery = std::make_unique<swss::NotificationConsumer>(
             m_taskStatsDb.get(), "ORCH_TASK_STATS_QUERY");
     m_taskStatsReply = std::make_unique<swss::NotificationProducer>(

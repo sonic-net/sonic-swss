@@ -99,12 +99,12 @@ static int getPrefixLenFromAddrMask(const uint8_t *addr, int len)
     }
     else
     {
-        int j = 2;
+        int j = 0;
         while(((non_zero >> j) & 0x1) == 0)
         {
             ++j;
         }
-        return (i + 1) * 8 - (j + 1);
+        return (i + 1) * 8 - j;
     }
     
 }

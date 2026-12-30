@@ -6,6 +6,7 @@
 #include "drop_counter.h"
 #include <memory>
 #include "observer.h"
+#include "warm_restart.h"
 
 using std::string;
 using std::unordered_map;
@@ -27,9 +28,9 @@ static const unordered_map<string, CounterType> flex_counter_type_lookup = {
 DebugCounterOrch::DebugCounterOrch(DBConnector *db, const vector<string>& table_names, int poll_interval) :
         Orch(db, table_names),
         flex_counter_manager(DEBUG_COUNTER_FLEX_COUNTER_GROUP, StatsMode::READ, poll_interval, true),
-        m_stateDb(new DBConnector("STATE_DB", 0)),
+        m_stateDb(new DBConnector("STATE_DB", 0, false, "", true)),
         m_debugCapabilitiesTable(new Table(m_stateDb.get(), STATE_DEBUG_COUNTER_CAPABILITIES_NAME)),
-        m_countersDb(new DBConnector("COUNTERS_DB", 0)),
+        m_countersDb(new DBConnector("COUNTERS_DB", 0, false, "", true)),
         m_counterNameToPortStatMap(new Table(m_countersDb.get(), COUNTERS_DEBUG_NAME_PORT_STAT_MAP)),
         m_counterNameToSwitchStatMap(new Table(m_countersDb.get(), COUNTERS_DEBUG_NAME_SWITCH_STAT_MAP))
 {
@@ -765,7 +766,13 @@ std::string DebugCounterOrch::getDebugCounterType(const vector<FieldValueTuple>&
 void DebugCounterOrch::createDropCounter(const string& counter_name, const string& counter_type, const unordered_set<string>& drop_reasons)
 {
     auto counter = std::unique_ptr<DropCounter>(new DropCounter(counter_name, counter_type, drop_reasons));
-    std::string counter_stat = counter->getDebugCounterSAIStat();
+    std::string counter_stat;
+    auto counter_stat_map = (counter_type == PORT_INGRESS_DROPS || counter_type == PORT_EGRESS_DROPS) ? m_counterNameToPortStatMap : m_counterNameToSwitchStatMap;
+    // syncd rejects a GET on an object created in INIT_VIEW, so on warm start reuse the stat saved before the restart.
+    if (!WarmStart::isWarmStart() || !counter_stat_map->hget("", counter_name, counter_stat))
+    {
+        counter_stat = counter->getDebugCounterSAIStat();
+    }
     debug_counters.emplace(counter_name, std::move(counter));
     installDebugFlexCounters(counter_type, counter_stat);
 

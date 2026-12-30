@@ -86,6 +86,23 @@ namespace
     // __wrap_sai_query_attribute_capability so any orch UT (e.g. the ACL
     // match-field gate) can inject a result regardless of object type.
     thread_local sai_cap_ut::AttrCapabilityOverride g_attr_cap_override;
+
+    // Generic object type availability override (sai_availability_ut), checked
+    // first in __wrap_sai_object_type_get_availability.
+    thread_local sai_availability_ut::ObjectTypeAvailabilityOverride g_availability_override;
+
+    namespace mirror
+    {
+        enum class Hook
+        {
+            None = 0,
+            QueryFail,
+            CreateUnsupported,
+            CreateSupported,
+        };
+
+        thread_local Hook g_hook = Hook::None;
+    }
 }
 
 static const sai_attr_metadata_t g_nonEnumMetadataTest{};
@@ -113,6 +130,38 @@ extern "C"
             _In_ sai_object_type_t object_type,
             _In_ sai_attr_id_t attr_id,
             _Out_ sai_attr_capability_t *attr_capability);
+
+    sai_status_t __real_sai_object_type_get_availability(
+            _In_ sai_object_id_t switch_id,
+            _In_ sai_object_type_t object_type,
+            _In_ uint32_t attr_count,
+            _In_ const sai_attribute_t *attr_list,
+            _Out_ uint64_t *count);
+
+    sai_status_t __wrap_sai_object_type_get_availability(
+            _In_ sai_object_id_t switch_id,
+            _In_ sai_object_type_t object_type,
+            _In_ uint32_t attr_count,
+            _In_ const sai_attribute_t *attr_list,
+            _Out_ uint64_t *count)
+    {
+        if (g_availability_override)
+        {
+            uint64_t availCount = 0;
+            sai_status_t st = SAI_STATUS_SUCCESS;
+            if (g_availability_override(object_type, &availCount, &st))
+            {
+                if (count)
+                {
+                    *count = availCount;
+                }
+                return st;
+            }
+        }
+
+        return __real_sai_object_type_get_availability(
+                switch_id, object_type, attr_count, attr_list, count);
+    }
 
     const sai_attr_metadata_t* __wrap_sai_metadata_get_attr_metadata(
             _In_ sai_object_type_t object_type,
@@ -281,6 +330,26 @@ extern "C"
                 }
                 return st;
             }
+        }
+
+        if (object_type == SAI_OBJECT_TYPE_MIRROR_SESSION &&
+            attr_id == SAI_MIRROR_SESSION_ATTR_LABEL &&
+            mirror::g_hook != mirror::Hook::None)
+        {
+            if (mirror::g_hook == mirror::Hook::QueryFail)
+            {
+                return SAI_STATUS_NOT_SUPPORTED;
+            }
+
+            if (!attr_capability)
+            {
+                return SAI_STATUS_INVALID_PARAMETER;
+            }
+
+            std::memset(attr_capability, 0, sizeof(*attr_capability));
+            attr_capability->create_implemented =
+                mirror::g_hook == mirror::Hook::CreateSupported;
+            return SAI_STATUS_SUCCESS;
         }
 
         // ICMP echo session selective-counter capability (IcmpOrch via the shared
@@ -533,6 +602,30 @@ namespace sai_cap_ut
     }
 }
 
+namespace sai_availability_ut
+{
+    void setObjectTypeAvailabilityOverride(ObjectTypeAvailabilityOverride fn)
+    {
+        g_availability_override = std::move(fn);
+    }
+
+    void clearObjectTypeAvailabilityOverride()
+    {
+        g_availability_override = nullptr;
+    }
+
+    ObjectTypeAvailabilityOverrideGuard::ObjectTypeAvailabilityOverrideGuard(
+            ObjectTypeAvailabilityOverride fn)
+    {
+        setObjectTypeAvailabilityOverride(std::move(fn));
+    }
+
+    ObjectTypeAvailabilityOverrideGuard::~ObjectTypeAvailabilityOverrideGuard()
+    {
+        clearObjectTypeAvailabilityOverride();
+    }
+}
+
 namespace sai_enum_cap_ut
 {
     void setEnumValuesCapabilityOverride(EnumValuesCapabilityOverride fn)
@@ -554,5 +647,38 @@ namespace sai_enum_cap_ut
     EnumValuesCapabilityOverrideGuard::~EnumValuesCapabilityOverrideGuard()
     {
         clearEnumValuesCapabilityOverride();
+    }
+}
+
+namespace mirrororch_sai_wrap_ut
+{
+    void setSaiHookNone()
+    {
+        mirror::g_hook = mirror::Hook::None;
+    }
+
+    void setSaiHookQueryFail()
+    {
+        mirror::g_hook = mirror::Hook::QueryFail;
+    }
+
+    void setSaiHookCreateUnsupported()
+    {
+        mirror::g_hook = mirror::Hook::CreateUnsupported;
+    }
+
+    void setSaiHookCreateSupported()
+    {
+        mirror::g_hook = mirror::Hook::CreateSupported;
+    }
+
+    MirrorSaiHookGuard::MirrorSaiHookGuard(void (*apply)())
+    {
+        apply();
+    }
+
+    MirrorSaiHookGuard::~MirrorSaiHookGuard()
+    {
+        setSaiHookNone();
     }
 }

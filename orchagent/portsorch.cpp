@@ -489,6 +489,13 @@ static bool isValidPortTypeForLagMember(const Port& port)
     return (port.m_type == Port::Type::PHY || port.m_type == Port::Type::SYSTEM);
 }
 
+/* The DF role attributes are optional: a platform may implement neither. */
+static bool isDfAttrUnsupported(sai_status_t status)
+{
+    return status == SAI_STATUS_NOT_SUPPORTED || status == SAI_STATUS_NOT_IMPLEMENTED ||
+           SAI_STATUS_IS_ATTR_NOT_SUPPORTED(status) || SAI_STATUS_IS_ATTR_NOT_IMPLEMENTED(status);
+}
+
 // Generic helper function to extract serdes attributes from any serdes instance
 static void getPortSerdesAttr(PortSerdesAttrMap_t &map, const decltype(PortConfig::serdes) &serdes)
 {
@@ -788,7 +795,7 @@ PortsOrch::PortsOrch(DBConnector *db, DBConnector *stateDb, vector<table_name_wi
     SWSS_LOG_ENTER();
 
     /* Initialize counter table */
-    m_counter_db = shared_ptr<DBConnector>(new DBConnector("COUNTERS_DB", 0));
+    m_counter_db = shared_ptr<DBConnector>(new DBConnector("COUNTERS_DB", 0, false, "", true));
     m_counterNameMapUpdater = unique_ptr<CounterNameMapUpdater>(new CounterNameMapUpdater("COUNTERS_DB", COUNTERS_PORT_NAME_MAP));
     m_counterSysPortTable = unique_ptr<Table>(
                     new Table(m_counter_db.get(), COUNTERS_SYSTEM_PORT_NAME_MAP));
@@ -819,7 +826,7 @@ PortsOrch::PortsOrch(DBConnector *db, DBConnector *stateDb, vector<table_name_wi
     m_pgPortTable = unique_ptr<Table>(new Table(m_counter_db.get(), COUNTERS_PG_PORT_MAP));
     m_pgIndexTable = unique_ptr<Table>(new Table(m_counter_db.get(), COUNTERS_PG_INDEX_MAP));
 
-    m_state_db = shared_ptr<DBConnector>(new DBConnector("STATE_DB", 0));
+    m_state_db = shared_ptr<DBConnector>(new DBConnector("STATE_DB", 0, false, "", true));
     m_stateBufferMaximumValueTable = unique_ptr<Table>(new Table(m_state_db.get(), STATE_BUFFER_MAXIMUM_VALUE_TABLE));
 
     /* Initialize counter capability table*/
@@ -1079,8 +1086,11 @@ PortsOrch::PortsOrch(DBConnector *db, DBConnector *stateDb, vector<table_name_wi
         // Get System ports
         getSystemPorts();
 
-        removeDefaultVlanMembers();
-        removeDefaultBridgePorts();
+        if (!m_isWarmRestoreStage)
+        {
+            removeDefaultVlanMembers();
+            removeDefaultBridgePorts();
+        }
     }
 
     // Enable fdb event notifications after all ports are removed from default 1Q bridge
@@ -3512,7 +3522,7 @@ bool PortsOrch::setGearboxPortAttr(const Port &port, dest_port_type_t port_type,
             {
                 if (id == SAI_PORT_ATTR_SPEED)
                 {
-                    string key = "phy:"+to_string(m_gearboxInterfaceMap[port.m_index].phy_id)+":ports:"+to_string(port.m_index);
+                    string key = "phy:"+to_string(m_gearboxInterfaceMap[gearboxInterfaceKey(port)].phy_id)+":ports:"+gearboxPortKey(port);
                     m_gearboxTable->hset(key, speed_attr, to_string(speed));
                     SWSS_LOG_NOTICE("BOX: Updated APPL_DB key:%s %s %d", key.c_str(), speed_attr.c_str(), speed);
                 }
@@ -4240,7 +4250,8 @@ void PortsOrch::registerPort(Port &p)
 
     /* Get Port Serdes Id of this port*/
     sai_object_id_t port_serdes_id = SAI_NULL_OBJECT_ID;
-    if (p.m_type == Port::Type::PHY) {
+    if (p.m_type == Port::Type::PHY &&
+        p.m_role != Port::Role::Rec && p.m_role != Port::Role::Inb) {
         port_serdes_id = getPortSerdesIdFromPortId(p.m_port_id);
     }
 
@@ -4268,12 +4279,7 @@ void PortsOrch::registerPort(Port &p)
         port_stat_manager.setCounterIdList(p.m_port_id,
                 CounterType::PORT, port_counter_stats);
         auto gbport_counter_stats = generateCounterStats(gbport_stat_ids, sai_serialize_port_stat);
-        if (p.m_system_side_id)
-            gb_port_stat_manager.setCounterIdList(p.m_system_side_id,
-                    CounterType::PORT, gbport_counter_stats, p.m_switch_id);
-        if (p.m_line_side_id)
-            gb_port_stat_manager.setCounterIdList(p.m_line_side_id,
-                    CounterType::PORT, gbport_counter_stats, p.m_switch_id);
+        addGearboxPortCounters(p, gbport_counter_stats);
     }
     if (flex_counters_orch->getPortPhyAttrCounterState())
     {
@@ -7374,15 +7380,15 @@ bool PortsOrch::addBridgePort(Port &port)
 {
     SWSS_LOG_ENTER();
 
-    if (port.m_bridge_port_id != SAI_NULL_OBJECT_ID)
-    {
-        return true;
-    }
-
     if (port.m_rif_id != 0)
     {
         SWSS_LOG_NOTICE("Cannot create bridge port, interface %s is a router port", port.m_alias.c_str());
         return false;
+    }
+
+    if (port.m_bridge_port_id != SAI_NULL_OBJECT_ID)
+    {
+        return true;
     }
 
     sai_attribute_t attr;
@@ -7453,14 +7459,6 @@ bool PortsOrch::addBridgePort(Port &port)
     attr.value.s32 = port.m_learn_mode;
     attrs.push_back(attr);
 
-    /* If the interface is associated with an ethernet segment, set the DF role */
-    if (gEvpnMhOrch && gEvpnMhOrch->isPortInterfaceAssociatedToEs(port.m_alias)) {
-        /* TODO FIXME: sridsant : Use proper attribute once its available in SAI */
-        attr.id = SAI_BRIDGE_PORT_ATTR_EGRESS_FILTERING;
-        attr.value.booldata = gEvpnMhOrch->isInterfaceDF(port.m_alias, DEFAULT_PORT_VLAN_ID);
-        attrs.push_back(attr);
-    }
-
     sai_status_t status = sai_bridge_api->create_bridge_port(&port.m_bridge_port_id, gSwitchId, (uint32_t)attrs.size(), attrs.data());
     if (status != SAI_STATUS_SUCCESS)
     {
@@ -7472,6 +7470,40 @@ bool PortsOrch::addBridgePort(Port &port)
             return parseHandleSaiStatusFailure(handle_status);
         }
         return false;
+    }
+
+    /* Set after create: the DF role is optional, and a platform that does not
+     * implement it must not lose the bridge port along with it. */
+    if (gEvpnMhOrch && gEvpnMhOrch->isPortInterfaceAssociatedToEs(port.m_alias)) {
+        /* TODO FIXME: sridsant : Use proper attribute once its available in SAI */
+        sai_attribute_t df_attr;
+        df_attr.id = SAI_BRIDGE_PORT_ATTR_EGRESS_FILTERING;
+        df_attr.value.booldata = gEvpnMhOrch->isInterfaceDF(port.m_alias, DEFAULT_PORT_VLAN_ID);
+
+        sai_status_t df_status = sai_bridge_api->set_bridge_port_attribute(port.m_bridge_port_id, &df_attr);
+        if (isDfAttrUnsupported(df_status))
+        {
+            SWSS_LOG_WARN("Bridge port %s: DF role attribute unavailable on this platform, "
+                          "non-DF BUM suppression not applied", port.m_alias.c_str());
+        }
+        else if (df_status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("Bridge port %s: failed to set DF role, rv:%d",
+                           port.m_alias.c_str(), df_status);
+            /* On a retryable status, remove the bridge port so the retry creates it and sets
+             * the role again; otherwise keep it, as a port without its DF role still forwards. */
+            if (handleSaiSetStatus(SAI_API_BRIDGE, df_status) == task_need_retry)
+            {
+                sai_status_t rm_status = sai_bridge_api->remove_bridge_port(port.m_bridge_port_id);
+                if (rm_status == SAI_STATUS_SUCCESS)
+                {
+                    port.m_bridge_port_id = SAI_NULL_OBJECT_ID;
+                    return false;
+                }
+                SWSS_LOG_ERROR("Bridge port %s: failed to remove it for a retry, keeping it, rv:%d",
+                               port.m_alias.c_str(), rm_status);
+            }
+        }
     }
 
     if (!setHostIntfsStripTag(port, SAI_HOSTIF_VLAN_TAG_KEEP))
@@ -7732,6 +7764,13 @@ bool PortsOrch::addVlanMember(Port &vlan, Port &port, string &tagging_mode, stri
         return addVlanFloodGroups(vlan, port, end_point_ip);
     }
 
+    // The PHY and LAG callers' addBridgePort() refuses a router port first; this covers any other caller.
+    if (port.m_rif_id != SAI_NULL_OBJECT_ID)
+    {
+        SWSS_LOG_INFO("Cannot add %s to VLAN %s, it is a router port", port.m_alias.c_str(), vlan.m_alias.c_str());
+        return false;
+    }
+
     sai_attribute_t attr;
     vector<sai_attribute_t> attrs;
 
@@ -7756,15 +7795,7 @@ bool PortsOrch::addVlanMember(Port &vlan, Port &port, string &tagging_mode, stri
     attr.value.s32 = sai_tagging_mode;
     attrs.push_back(attr);
 
-    /* If the interface is associated with an ethernet segment, send the SAI vlan DF attribute */
-    if (gEvpnMhOrch && gEvpnMhOrch->isPortAndVlanAssociatedToEs(port.m_alias, vlan.m_vlan_info.vlan_id)) {
-        /* TODO: Use proper attribute once its available in SAI */
-        attr.id = SAI_VLAN_MEMBER_ATTR_TUNNEL_TERM_BUM_TX_DROP;
-        attr.value.booldata = gEvpnMhOrch->isInterfaceDF(port.m_alias, vlan.m_vlan_info.vlan_id);
-        attrs.push_back(attr);
-    }
-
-    sai_object_id_t vlan_member_id;
+    sai_object_id_t vlan_member_id = SAI_NULL_OBJECT_ID;
     sai_status_t status = sai_vlan_api->create_vlan_member(&vlan_member_id, gSwitchId, (uint32_t)attrs.size(), attrs.data());
     if (status != SAI_STATUS_SUCCESS)
     {
@@ -7774,6 +7805,40 @@ bool PortsOrch::addVlanMember(Port &vlan, Port &port, string &tagging_mode, stri
         if (handle_status != task_success)
         {
             return parseHandleSaiStatusFailure(handle_status);
+        }
+    }
+
+    /* Set after create, for the same reason as the bridge port DF role above, and only on a
+     * member this call created. */
+    if (status == SAI_STATUS_SUCCESS && gEvpnMhOrch &&
+        gEvpnMhOrch->isPortAndVlanAssociatedToEs(port.m_alias, vlan.m_vlan_info.vlan_id)) {
+        /* TODO: Use proper attribute once its available in SAI */
+        sai_attribute_t df_attr;
+        df_attr.id = SAI_VLAN_MEMBER_ATTR_TUNNEL_TERM_BUM_TX_DROP;
+        df_attr.value.booldata = gEvpnMhOrch->isTunnelTermBumDropped(port.m_alias, vlan.m_vlan_info.vlan_id);
+
+        sai_status_t df_status = sai_vlan_api->set_vlan_member_attribute(vlan_member_id, &df_attr);
+        if (isDfAttrUnsupported(df_status))
+        {
+            SWSS_LOG_WARN("VLAN member %s on %s: DF role attribute unavailable on this platform, "
+                          "non-DF BUM suppression not applied", port.m_alias.c_str(), vlan.m_alias.c_str());
+        }
+        else if (df_status != SAI_STATUS_SUCCESS)
+        {
+            SWSS_LOG_ERROR("VLAN member %s on %s: failed to set DF role, rv:%d",
+                           port.m_alias.c_str(), vlan.m_alias.c_str(), df_status);
+            /* As for the bridge port: remove the member on a retryable status so the retry
+             * creates it again, and keep it otherwise. */
+            if (handleSaiSetStatus(SAI_API_VLAN, df_status) == task_need_retry)
+            {
+                sai_status_t rm_status = sai_vlan_api->remove_vlan_member(vlan_member_id);
+                if (rm_status == SAI_STATUS_SUCCESS)
+                {
+                    return false;
+                }
+                SWSS_LOG_ERROR("VLAN member %s on %s: failed to remove it for a retry, keeping it, rv:%d",
+                               port.m_alias.c_str(), vlan.m_alias.c_str(), rm_status);
+            }
         }
     }
     SWSS_LOG_NOTICE("Add member %s to VLAN %s vid:%hu pid%" PRIx64,
@@ -8092,8 +8157,38 @@ bool PortsOrch::removeVlanMember(Port &vlan, Port &port, string end_point_ip)
     sai_vlan_tagging_mode_t sai_tagging_mode;
     auto vlan_member = m_portVlanMember[port.m_alias].find(vlan.m_vlan_info.vlan_id);
 
-    /* Assert the port belongs to this VLAN */
-    assert (vlan_member != m_portVlanMember[port.m_alias].end());
+    if (vlan_member == m_portVlanMember[port.m_alias].end())
+    {
+        /* The SAI member is already gone (an earlier attempt removed it, then failed before
+         * updating vlan.m_members): finish the bookkeeping instead of removing a stale id. */
+        if (m_portVlanMember[port.m_alias].empty())
+        {
+            m_portVlanMember.erase(port.m_alias);
+        }
+        SWSS_LOG_WARN("No VLAN member id for %s in VLAN %s, completing the removal",
+                port.m_alias.c_str(), vlan.m_alias.c_str());
+
+        /* The earlier attempt may have failed on the PVID restore itself */
+        if (port.m_type != Port::TUNNEL && !port.m_rif_id &&
+            port.m_port_vlan_id == vlan.m_vlan_info.vlan_id &&
+            !setPortPvid(port, DEFAULT_PORT_VLAN_ID))
+        {
+            return false;
+        }
+
+        m_portList[port.m_alias] = port;
+        vlan.m_members.erase(port.m_alias);
+        m_portList[vlan.m_alias] = vlan;
+        if (m_bridge_port_ref_count[port.m_alias] > 0)
+        {
+            decreaseBridgePortRefCount(port);
+        }
+
+        VlanMemberUpdate update = { vlan, port, false };
+        notify(SUBJECT_TYPE_VLAN_MEMBER_CHANGE, static_cast<void *>(&update));
+
+        return true;
+    }
     sai_tagging_mode = vlan_member->second.vlan_mode;
     vlan_member_id = vlan_member->second.vlan_member_id;
 
@@ -9336,6 +9431,34 @@ void PortsOrch::deletePortBufferPgCounters(const Port& port, uint32_t startIndex
     CounterCheckOrch::getInstance().removePort(port);
 }
 
+void PortsOrch::addGearboxPortCounters(const Port &port, const std::unordered_set<std::string> &counter_stats)
+{
+    if (!port.m_system_side_id && !port.m_line_side_id)
+    {
+        return;
+    }
+
+    const auto *phy = getGearboxPhy(port);
+    if (!phy)
+    {
+        SWSS_LOG_ERROR("Cannot determine gearbox port statistics capability for %s", port.m_alias.c_str());
+        return;
+    }
+
+    if (port.m_system_side_id &&
+        (phy->port_stats_supported_sides == "both" || phy->port_stats_supported_sides == "system"))
+    {
+        gb_port_stat_manager.setCounterIdList(port.m_system_side_id,
+                CounterType::PORT, counter_stats, port.m_switch_id);
+    }
+    if (port.m_line_side_id &&
+        (phy->port_stats_supported_sides == "both" || phy->port_stats_supported_sides == "line"))
+    {
+        gb_port_stat_manager.setCounterIdList(port.m_line_side_id,
+                CounterType::PORT, counter_stats, port.m_switch_id);
+    }
+}
+
 void PortsOrch::generatePortCounterMap()
 {
     if (m_isPortCounterMapGenerated)
@@ -9354,12 +9477,7 @@ void PortsOrch::generatePortCounterMap()
         }
         port_stat_manager.setCounterIdList(it.second.m_port_id,
                 CounterType::PORT, port_counter_stats);
-        if (it.second.m_system_side_id)
-            gb_port_stat_manager.setCounterIdList(it.second.m_system_side_id,
-                    CounterType::PORT, gbport_counter_stats, it.second.m_switch_id);
-        if (it.second.m_line_side_id)
-            gb_port_stat_manager.setCounterIdList(it.second.m_line_side_id,
-                    CounterType::PORT, gbport_counter_stats, it.second.m_switch_id);
+        addGearboxPortCounters(it.second, gbport_counter_stats);
     }
 
     m_isPortCounterMapGenerated = true;
@@ -9513,7 +9631,9 @@ void PortsOrch::clearPortPhyAttrCounterMap()
     for (const auto& it: m_portList)
     {
         // Clear counter stats only for PHY ports that were previously configured
-        if (it.second.m_type != Port::Type::PHY)
+        if (it.second.m_type != Port::Type::PHY ||
+            it.second.m_role == Port::Role::Rec ||
+            it.second.m_role == Port::Role::Inb)
         {
             continue;
         }
@@ -9639,7 +9759,9 @@ void PortsOrch::generatePortPhySerdesAttrCounterMap()
 
     for (const auto& it: m_portList)
     {
-        if (it.second.m_type == Port::Type::PHY)
+        if (it.second.m_type == Port::Type::PHY &&
+            it.second.m_role != Port::Role::Rec &&
+            it.second.m_role != Port::Role::Inb)
         {
             const char *port_name = it.second.m_alias.c_str();
             sai_object_id_t port_id = it.second.m_port_id;
@@ -9879,12 +10001,22 @@ void PortsOrch::flushCounters()
 
 uint32_t PortsOrch::getNumberOfPortSupportedPgCounters(string port)
 {
-    return static_cast<uint32_t>(m_portList[port].m_priority_group_ids.size());
+    auto it = m_portList.find(port);
+    if (it == m_portList.end())
+    {
+        return 0;
+    }
+    return static_cast<uint32_t>(it->second.m_priority_group_ids.size());
 }
 
 uint32_t PortsOrch::getNumberOfPortSupportedQueueCounters(string port)
 {
-    return static_cast<uint32_t>(m_portList[port].m_queue_ids.size());
+    auto it = m_portList.find(port);
+    if (it == m_portList.end())
+    {
+        return 0;
+    }
+    return static_cast<uint32_t>(it->second.m_queue_ids.size());
 }
 
 void PortsOrch::doTask(NotificationConsumer &consumer)
@@ -10680,7 +10812,7 @@ void PortsOrch::initGearbox()
         SWSS_LOG_NOTICE("BOX: m_gearboxLaneMap size      = %d.", (int) m_gearboxLaneMap.size());
         SWSS_LOG_NOTICE("BOX: m_gearboxPortMap size      = %d.", (int) m_gearboxPortMap.size());
 
-        m_gb_counter_db = shared_ptr<DBConnector>(new DBConnector("GB_COUNTERS_DB", 0));
+        m_gb_counter_db = shared_ptr<DBConnector>(new DBConnector("GB_COUNTERS_DB", 0, false, "", true));
         m_gbcounterTable = unique_ptr<Table>(new Table(m_gb_counter_db.get(), COUNTERS_PORT_NAME_MAP));
     }
 }
@@ -10709,11 +10841,14 @@ bool PortsOrch::initGearboxPort(Port &port)
 
     if (m_gearboxEnabled)
     {
-        if (m_gearboxInterfaceMap.find(port.m_index) != m_gearboxInterfaceMap.end())
+        string gb_intf_key = gearboxInterfaceKey(port);
+        if (m_gearboxInterfaceMap.find(gb_intf_key) != m_gearboxInterfaceMap.end())
         {
-            SWSS_LOG_NOTICE("BOX: port_id:0x%" PRIx64 " index:%d alias:%s", port.m_port_id, port.m_index, port.m_alias.c_str());
+            string gb_port_key = gearboxPortKey(port);
+            SWSS_LOG_NOTICE("BOX: port_id:0x%" PRIx64 " index:%d alias:%s gb_intf_key:%s gb_port_key:%s", port.m_port_id, port.m_index, port.m_alias.c_str(),
+                    gb_intf_key.c_str(), gb_port_key.c_str());
 
-            phy_id = m_gearboxInterfaceMap[port.m_index].phy_id;
+            phy_id = m_gearboxInterfaceMap[gb_intf_key].phy_id;
             phyOidStr = m_gearboxPhyMap[phy_id].phy_oid;
 
             if (phyOidStr.size() == 0)
@@ -10735,7 +10870,7 @@ bool PortsOrch::initGearboxPort(Port &port)
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_HW_LANE_LIST;
-            lanes.assign(m_gearboxInterfaceMap[port.m_index].system_lanes.begin(), m_gearboxInterfaceMap[port.m_index].system_lanes.end());
+            lanes.assign(m_gearboxInterfaceMap[gb_intf_key].system_lanes.begin(), m_gearboxInterfaceMap[gb_intf_key].system_lanes.end());
             attr.value.u32list.list = lanes.data();
             attr.value.u32list.count = static_cast<uint32_t>(lanes.size());
             attrs.push_back(attr);
@@ -10746,20 +10881,20 @@ bool PortsOrch::initGearboxPort(Port &port)
             }
 
             attr.id = SAI_PORT_ATTR_SPEED;
-            attr.value.u32 = (uint32_t) m_gearboxPortMap[port.m_index].system_speed * (uint32_t) lanes.size();
+            attr.value.u32 = (uint32_t) m_gearboxPortMap[gb_port_key].system_speed * (uint32_t) lanes.size();
             if (isSpeedSupported(port.m_alias, port.m_port_id, attr.value.u32))
             {
                 attrs.push_back(attr);
             }
 
             attr.id = SAI_PORT_ATTR_AUTO_NEG_MODE;
-            attr.value.booldata = m_gearboxPortMap[port.m_index].system_auto_neg;
+            attr.value.booldata = m_gearboxPortMap[gb_port_key].system_auto_neg;
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_FEC_MODE;
-            if (!m_portHlpr.fecToSaiFecMode(m_gearboxPortMap[port.m_index].system_fec, sai_fec))
+            if (!m_portHlpr.fecToSaiFecMode(m_gearboxPortMap[gb_port_key].system_fec, sai_fec))
             {
-                SWSS_LOG_ERROR("Invalid system FEC mode %s", m_gearboxPortMap[port.m_index].system_fec.c_str());
+                SWSS_LOG_ERROR("Invalid system FEC mode %s", m_gearboxPortMap[gb_port_key].system_fec.c_str());
                 return false;
             }
             attr.value.s32 = sai_fec;
@@ -10769,16 +10904,16 @@ bool PortsOrch::initGearboxPort(Port &port)
             {
                 attr.id = SAI_PORT_ATTR_AUTO_NEG_FEC_MODE_OVERRIDE;
 
-                attr.value.booldata = m_portHlpr.fecIsOverrideRequired(m_gearboxPortMap[port.m_index].system_fec);
+                attr.value.booldata = m_portHlpr.fecIsOverrideRequired(m_gearboxPortMap[gb_port_key].system_fec);
                 attrs.push_back(attr);
             }
 
             attr.id = SAI_PORT_ATTR_INTERNAL_LOOPBACK_MODE;
-            attr.value.u32 = loopback_mode_map[m_gearboxPortMap[port.m_index].system_loopback];
+            attr.value.u32 = loopback_mode_map[m_gearboxPortMap[gb_port_key].system_loopback];
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_LINK_TRAINING_ENABLE;
-            attr.value.booldata = m_gearboxPortMap[port.m_index].system_training;
+            attr.value.booldata = m_gearboxPortMap[gb_port_key].system_training;
             attrs.push_back(attr);
 
             if (m_cmisModuleAsicSyncSupported)
@@ -10811,7 +10946,7 @@ bool PortsOrch::initGearboxPort(Port &port)
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_HW_LANE_LIST;
-            lanes.assign(m_gearboxInterfaceMap[port.m_index].line_lanes.begin(), m_gearboxInterfaceMap[port.m_index].line_lanes.end());
+            lanes.assign(m_gearboxInterfaceMap[gb_intf_key].line_lanes.begin(), m_gearboxInterfaceMap[gb_intf_key].line_lanes.end());
             attr.value.u32list.list = lanes.data();
             attr.value.u32list.count = static_cast<uint32_t>(lanes.size());
             attrs.push_back(attr);
@@ -10822,20 +10957,20 @@ bool PortsOrch::initGearboxPort(Port &port)
             }
 
             attr.id = SAI_PORT_ATTR_SPEED;
-            attr.value.u32 = (uint32_t) m_gearboxPortMap[port.m_index].line_speed * (uint32_t) lanes.size();
+            attr.value.u32 = (uint32_t) m_gearboxPortMap[gb_port_key].line_speed * (uint32_t) lanes.size();
             if (isSpeedSupported(port.m_alias, port.m_port_id, attr.value.u32))
             {
                 attrs.push_back(attr);
             }
 
             attr.id = SAI_PORT_ATTR_AUTO_NEG_MODE;
-            attr.value.booldata = m_gearboxPortMap[port.m_index].line_auto_neg;
+            attr.value.booldata = m_gearboxPortMap[gb_port_key].line_auto_neg;
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_FEC_MODE;
-            if (!m_portHlpr.fecToSaiFecMode(m_gearboxPortMap[port.m_index].line_fec, sai_fec))
+            if (!m_portHlpr.fecToSaiFecMode(m_gearboxPortMap[gb_port_key].line_fec, sai_fec))
             {
-                SWSS_LOG_ERROR("Invalid line FEC mode %s", m_gearboxPortMap[port.m_index].line_fec.c_str());
+                SWSS_LOG_ERROR("Invalid line FEC mode %s", m_gearboxPortMap[gb_port_key].line_fec.c_str());
                 return false;
             }
             attr.value.s32 = sai_fec;
@@ -10845,48 +10980,48 @@ bool PortsOrch::initGearboxPort(Port &port)
             if (fec_override_sup)
             {
                 attr.id = SAI_PORT_ATTR_AUTO_NEG_FEC_MODE_OVERRIDE;
-                attr.value.booldata = m_portHlpr.fecIsOverrideRequired(m_gearboxPortMap[port.m_index].line_fec);
+                attr.value.booldata = m_portHlpr.fecIsOverrideRequired(m_gearboxPortMap[gb_port_key].line_fec);
                 attrs.push_back(attr);
             }
 
             attr.id = SAI_PORT_ATTR_MEDIA_TYPE;
-            attr.value.u32 = media_type_map[m_gearboxPortMap[port.m_index].line_media_type];
+            attr.value.u32 = media_type_map[m_gearboxPortMap[gb_port_key].line_media_type];
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_INTERNAL_LOOPBACK_MODE;
-            attr.value.u32 = loopback_mode_map[m_gearboxPortMap[port.m_index].line_loopback];
+            attr.value.u32 = loopback_mode_map[m_gearboxPortMap[gb_port_key].line_loopback];
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_LINK_TRAINING_ENABLE;
-            attr.value.booldata = m_gearboxPortMap[port.m_index].line_training;
+            attr.value.booldata = m_gearboxPortMap[gb_port_key].line_training;
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_INTERFACE_TYPE;
-            attr.value.u32 = interface_type_map[m_gearboxPortMap[port.m_index].line_intf_type];
+            attr.value.u32 = interface_type_map[m_gearboxPortMap[gb_port_key].line_intf_type];
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_ADVERTISED_SPEED;
-            vals.assign(m_gearboxPortMap[port.m_index].line_adver_speed.begin(), m_gearboxPortMap[port.m_index].line_adver_speed.end());
+            vals.assign(m_gearboxPortMap[gb_port_key].line_adver_speed.begin(), m_gearboxPortMap[gb_port_key].line_adver_speed.end());
             attr.value.u32list.list = vals.data();
             attr.value.u32list.count = static_cast<uint32_t>(vals.size());
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_ADVERTISED_FEC_MODE;
-            vals.assign(m_gearboxPortMap[port.m_index].line_adver_fec.begin(), m_gearboxPortMap[port.m_index].line_adver_fec.end());
+            vals.assign(m_gearboxPortMap[gb_port_key].line_adver_fec.begin(), m_gearboxPortMap[gb_port_key].line_adver_fec.end());
             attr.value.u32list.list = vals.data();
             attr.value.u32list.count = static_cast<uint32_t>(vals.size());
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_ADVERTISED_AUTO_NEG_MODE;
-            attr.value.booldata = m_gearboxPortMap[port.m_index].line_adver_auto_neg;
+            attr.value.booldata = m_gearboxPortMap[gb_port_key].line_adver_auto_neg;
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_ADVERTISED_ASYMMETRIC_PAUSE_MODE;
-            attr.value.booldata = m_gearboxPortMap[port.m_index].line_adver_asym_pause;
+            attr.value.booldata = m_gearboxPortMap[gb_port_key].line_adver_asym_pause;
             attrs.push_back(attr);
 
             attr.id = SAI_PORT_ATTR_ADVERTISED_MEDIA_TYPE;
-            attr.value.u32 = media_type_map[m_gearboxPortMap[port.m_index].line_adver_media_type];
+            attr.value.u32 = media_type_map[m_gearboxPortMap[gb_port_key].line_adver_media_type];
             attrs.push_back(attr);
 
             if (m_cmisModuleAsicSyncSupported)
@@ -10951,9 +11086,9 @@ bool PortsOrch::initGearboxPort(Port &port)
             typedef pair<sai_port_serdes_attr_t, SerdesValue> serdes_attr_pair;
             vector<uint32_t> attr_val;
             for (auto pair: tx_fir_strings_system_side) {
-                if (m_gearboxInterfaceMap[port.m_index].tx_firs.find(pair.first) != m_gearboxInterfaceMap[port.m_index].tx_firs.end() ) {
+                if (m_gearboxInterfaceMap[gb_intf_key].tx_firs.find(pair.first) != m_gearboxInterfaceMap[gb_intf_key].tx_firs.end() ) {
                     attr_val.clear();
-                    getPortSerdesVal(m_gearboxInterfaceMap[port.m_index].tx_firs[pair.first], attr_val, 10);
+                    getPortSerdesVal(m_gearboxInterfaceMap[gb_intf_key].tx_firs[pair.first], attr_val, 10);
                     serdes_attr.insert(serdes_attr_pair(pair.second, attr_val));
                 }
             }
@@ -10971,9 +11106,9 @@ bool PortsOrch::initGearboxPort(Port &port)
             }
             serdes_attr.clear();
             for (auto pair: tx_fir_strings_line_side) {
-                if (m_gearboxInterfaceMap[port.m_index].tx_firs.find(pair.first) != m_gearboxInterfaceMap[port.m_index].tx_firs.end() ) {
+                if (m_gearboxInterfaceMap[gb_intf_key].tx_firs.find(pair.first) != m_gearboxInterfaceMap[gb_intf_key].tx_firs.end() ) {
                     attr_val.clear();
-                    getPortSerdesVal(m_gearboxInterfaceMap[port.m_index].tx_firs[pair.first], attr_val, 10);
+                    getPortSerdesVal(m_gearboxInterfaceMap[gb_intf_key].tx_firs[pair.first], attr_val, 10);
                     serdes_attr.insert(serdes_attr_pair(pair.second, attr_val));
                 }
             }
@@ -10997,7 +11132,7 @@ bool PortsOrch::initGearboxPort(Port &port)
 
 const gearbox_phy_t* PortsOrch::getGearboxPhy(const Port &port)
 {
-    auto gearbox_interface = m_gearboxInterfaceMap.find(port.m_index);
+    auto gearbox_interface = m_gearboxInterfaceMap.find(gearboxInterfaceKey(port));
     if (gearbox_interface == m_gearboxInterfaceMap.end())
     {
         return nullptr;
@@ -11011,6 +11146,48 @@ const gearbox_phy_t* PortsOrch::getGearboxPhy(const Port &port)
     }
 
     return &phy->second;
+}
+
+std::string PortsOrch::gearboxInterfaceKey(const Port &port) const
+{
+    if (m_gearboxInterfaceMap.find(port.m_alias) != m_gearboxInterfaceMap.end())
+    {
+        return port.m_alias;
+    }
+    for (const auto &entry : m_gearboxInterfaceMap)
+    {
+        if (entry.second.name == port.m_alias)
+        {
+            return entry.first;
+        }
+    }
+    return std::to_string(port.m_index);
+}
+
+std::string PortsOrch::gearboxPortKey(const Port &port) const
+{
+    if (m_gearboxPortMap.find(port.m_alias) != m_gearboxPortMap.end())
+    {
+        return port.m_alias;
+    }
+    for (const auto &entry : m_gearboxPortMap)
+    {
+        if (entry.second.name == port.m_alias)
+        {
+            return entry.first;
+        }
+    }
+
+    // PHY JSON records do not carry the canonical port name. Resolve it
+    // through the interface map, which uses the same alias as the PHY port.
+    const auto intf = m_gearboxInterfaceMap.find(gearboxInterfaceKey(port));
+    if (intf != m_gearboxInterfaceMap.end() &&
+        m_gearboxPortMap.find(intf->first) != m_gearboxPortMap.end())
+    {
+        return intf->first;
+    }
+
+    return std::to_string(port.m_index);
 }
 
 bool PortsOrch::getPortIPG(sai_object_id_t port_id, uint32_t &ipg)
@@ -11513,7 +11690,7 @@ void PortsOrch::updateGearboxPortOperStatus(const Port& port)
     if (!isGearboxEnabled())
         return;
 
-    SWSS_LOG_NOTICE("BOX: port %s, system_side_id:0x%" PRIx64 "line_side_id:0x%" PRIx64,
+    SWSS_LOG_NOTICE("BOX: port %s, system_side_id:0x%" PRIx64 ", line_side_id:0x%" PRIx64,
             port.m_alias.c_str(), port.m_system_side_id, port.m_line_side_id);
 
     if (!port.m_system_side_id || !port.m_line_side_id)

@@ -191,7 +191,6 @@ void MclagLink::setPortIsolate(char *msg)
 {
     static const unordered_set<string> supported {
         BRCM_PLATFORM_SUBSTRING,
-        BFN_PLATFORM_SUBSTRING,
         CTC_PLATFORM_SUBSTRING,
         CLX_PLATFORM_SUBSTRING,
         MRVL_PRST_PLATFORM_SUBSTRING,
@@ -1791,8 +1790,8 @@ MclagLink::MclagLink(Select *select, int port) :
 
     p_learn = NULL;
 
-    p_state_db    = unique_ptr<DBConnector>(new DBConnector("STATE_DB", 0));
-    p_appl_db     = unique_ptr<DBConnector>(new DBConnector("APPL_DB", 0));
+    p_state_db    = unique_ptr<DBConnector>(new DBConnector("STATE_DB", 0, false, "", true));
+    p_appl_db     = unique_ptr<DBConnector>(new DBConnector("APPL_DB", 0, false, "", true));
     p_config_db   = unique_ptr<DBConnector>(new DBConnector("CONFIG_DB", 0));
     p_asic_db     = unique_ptr<DBConnector>(new DBConnector("ASIC_DB", 0));
     p_counters_db = unique_ptr<DBConnector>(new DBConnector("COUNTERS_DB", 0));

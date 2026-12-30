@@ -171,6 +171,13 @@ and reflects the LAG ports into the redis under: `LAG_TABLE:<team0>:port`
     nexthop_group = string ; index within the NEXTHOP_GROUP_TABLE, used instead of nexthop and intf fields
     segment       = string ; SRV6 segment name
     seg_src       = string ; ipv6 address for SRV6 tunnel source
+    primary_nh_count = 1*4DIGIT ; Optional. count is the number of next hops in nexthop.
+                                ; The first primary_nh_count entries of nexthop are
+                                ; primaries, the rest standbys. Absent or == count: plain ECMP over all
+                                ; next hops. 0 < n < count: two-level protection NHG when
+                                ; protection NHGs are supported; otherwise, and for overlay,
+                                ; SRv6 and blackhole rows, ECMP over the primaries.
+                                ; 0 or > count: invalid, the route is dropped.
 
 ---------------------------------------------
 
@@ -843,14 +850,17 @@ Stores information about mirror sessions and their properties.
     dscp      = h8                    ; Session DSCP
     ttl       = h8                    ; Session TTL
     queue     = h8                    ; Session output queue
+    label     = mirror-label          ; Session optional stable warm-reboot identity
     policer   = policer_name          ; Session policer name
     dst_port  = PORT_TABLE|ifname     ; Session destination PORT
     src_port  = PORT_TABLE|ifname     ; Session source PORT/LAG list
     direction = "RX"/"TX"/"BOTH"      ; Session direction
     type      = "SPAN"/"ERSPAN"       ; Session type. Default is ERSPAN
 
-    ;value annotations
+    ; value annotations
     mirror_session_name = 1*255VCHAR
+    mirror-label        = 1*31mirror-label-char
+    mirror-label-char   = ALPHA / DIGIT / "_" / "-"
     policer_name        = 1*255VCHAR
     h8                  = 1*2HEXDIG
     h16                 = 1*4HEXDIG
@@ -870,7 +880,8 @@ Example:
                 "gre_type": "0x6558",
                 "dscp": "50",
                 "ttl": "64",
-                "queue": "0"
+                "queue": "0",
+                "label": "session_1"
             },
             "OP": "SET"
         }
@@ -884,10 +895,11 @@ Example:
                 "gre_type": "0x6558",
                 "dscp": "50",
                 "ttl": "64",
-                "queue": "0"
-                "src_port": "Ethernet0,PortChannel001"
-                "direction": "BOTH"
-                "type": "ERSPAN"
+                "queue": "0",
+                "src_port": "Ethernet0,PortChannel001",
+                "direction": "BOTH",
+                "type": "ERSPAN",
+                "label": "session_2"
             },
             "OP": "SET"
         }
@@ -896,10 +908,11 @@ Example:
     [
         {
             "MIRROR_SESSION_TABLE:session_3": {
-                "type": "SPAN"
-                "dst_port": "Ethernet0"
-                "src_port": "Ethernet4,PortChannel002"
-                "direction": "BOTH"
+                "type": "SPAN",
+                "dst_port": "Ethernet0",
+                "src_port": "Ethernet4,PortChannel002",
+                "direction": "BOTH",
+                "label": "session_3"
             },
             "OP": "SET"
         }

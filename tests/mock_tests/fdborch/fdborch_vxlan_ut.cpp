@@ -1,4 +1,8 @@
 #include "ut_helper.h"
+#define private public
+#include "vrforch.h"
+#include "l2nhgorch.h"
+#undef private
 #include "mock_orchagent_main.h"
 
 #define SAI_MOCK_FILENAME fdborch_vxlan_ut
@@ -14,6 +18,7 @@
 
 // Include the mock FDB API functions
 #include "mock_sai_fdb.h"
+#include "mock_sai_capability_wrap.h"
 
 using ::testing::_;
 
@@ -215,6 +220,7 @@ namespace fdborch_vxlan_ut
 
             ASSERT_EQ(gVrfOrch, nullptr);
             gVrfOrch = new VRFOrch(m_app_db.get(), APP_VRF_TABLE_NAME, m_state_db.get(), STATE_VRF_OBJECT_TABLE_NAME);
+            gDirectory.set(gVrfOrch);
 
             ASSERT_EQ(gIntfsOrch, nullptr);
 
@@ -277,7 +283,36 @@ namespace fdborch_vxlan_ut
             MockSaiApis();
         }
 
+        /* The (alias, MAC) index holds exactly the neighbor table's entries, each under its own MAC */
+        static bool neighborMacIndexConsistent()
+        {
+            size_t indexed = 0;
+            for (const auto &bucket : gNeighOrch->m_neighborsByMac)
+            {
+                if (bucket.second.empty())
+                {
+                    return false;
+                }
+                for (const auto *neighborEntry : bucket.second)
+                {
+                    auto it = gNeighOrch->m_syncdNeighbors.find(*neighborEntry);
+                    if (it == gNeighOrch->m_syncdNeighbors.end() || neighborEntry != &it->first ||
+                        neighborEntry->alias != bucket.first.first || it->second.mac != bucket.first.second)
+                    {
+                        return false;
+                    }
+                    indexed++;
+                }
+            }
+            return indexed == gNeighOrch->m_syncdNeighbors.size();
+        }
+
         virtual void TearDown() override {
+            if (gNeighOrch)
+            {
+                EXPECT_TRUE(neighborMacIndexConsistent());
+            }
+
             delete gCrmOrch;
             gCrmOrch = nullptr;
 
@@ -573,6 +608,190 @@ namespace fdborch_vxlan_ut
         ASSERT_EQ(m_portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 0);
     }
 
+    /* The SAI attribute union has uninitialised padding, so render only the
+     * member that each attribute id actually uses. */
+    static std::string renderFdbAttrs(const sai_attribute_t *attrs, uint32_t count)
+    {
+        std::vector<std::string> rendered;
+
+        for (uint32_t i = 0; i < count; i++)
+        {
+            std::string line = to_string(attrs[i].id) + "=";
+
+            switch (attrs[i].id)
+            {
+                case SAI_FDB_ENTRY_ATTR_TYPE:
+                    line += to_string(attrs[i].value.s32);
+                    break;
+                case SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID:
+                    line += to_string(attrs[i].value.oid);
+                    break;
+                case SAI_FDB_ENTRY_ATTR_ENDPOINT_IP:
+                    line += to_string(attrs[i].value.ipaddr.addr_family) + "/" +
+                            to_string(attrs[i].value.ipaddr.addr.ip4);
+                    break;
+                case SAI_FDB_ENTRY_ATTR_ALLOW_MAC_MOVE:
+                    line += to_string(attrs[i].value.booldata);
+                    break;
+                default:
+                    line += "unrendered";
+                    break;
+            }
+
+            rendered.push_back(line);
+        }
+
+        std::sort(rendered.begin(), rendered.end());
+
+        std::string out;
+        for (const auto &line : rendered)
+        {
+            out += line + ";";
+        }
+        return out;
+    }
+
+    /*
+     * fdbsyncd and fpmsyncd's MacSync populate VXLAN_FDB_TABLE independently,
+     * and entries an older fdbsyncd wrote still carry "protocol". FdbOrch never
+     * reads that field, so both field sets must program byte-identical FDB
+     * state.
+     */
+    TEST_F(VxlanFdbOrchTest, FpmAndKernelFieldSetsProgramIdenticalFdbEntry)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto consumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor("VXLAN_FDB_TABLE"));
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+
+        m_portsOrch.get()->addExistingData(&portTable);
+        static_cast<Orch *>(m_portsOrch.get())->doTask();
+
+        ASSERT_NE(m_portsOrch, nullptr);
+        setUpVlan(m_portsOrch.get());
+        setUpVxlanPort(m_portsOrch.get());
+        setUpVxlanMember(m_portsOrch.get());
+
+        const std::string key = "Vlan40:7c:fe:90:12:22:ec";
+
+        sai_fdb_entry_t kernelEntry = {};
+        sai_fdb_entry_t fpmEntry = {};
+        sai_attribute_t kernelAttrs[16] = {};
+        sai_attribute_t fpmAttrs[16] = {};
+        uint32_t kernelCount = 0;
+        uint32_t fpmCount = 0;
+
+        EXPECT_CALL(*mock_sai_fdb_api, create_fdb_entry(_, _, _))
+            .Times(2)
+            .WillOnce(::testing::DoAll(SaveArgPointee<0>(&kernelEntry),
+                                       SaveArg<1>(&kernelCount),
+                                       SaveSAIAttrs(kernelAttrs),
+                                       ::testing::Return(SAI_STATUS_SUCCESS)))
+            .WillOnce(::testing::DoAll(SaveArgPointee<0>(&fpmEntry),
+                                       SaveArg<1>(&fpmCount),
+                                       SaveSAIAttrs(fpmAttrs),
+                                       ::testing::Return(SAI_STATUS_SUCCESS)));
+
+        /* The field set an older fdbsyncd wrote for a VTEP, with "protocol" */
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({key, "SET", {
+            {"remote_vtep", "1.1.1.1"},
+            {"type", "dynamic"},
+            {"vni", "40"},
+            {"protocol", "186"}
+        }});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        ASSERT_EQ(m_portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 1);
+
+        entries.clear();
+        entries.push_back({key, "DEL", {}});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        ASSERT_EQ(m_portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 0);
+
+        /* MacSync's field set, as built by MacSync::onMacMsg */
+        entries.clear();
+        entries.push_back({key, "SET", {
+            {"remote_vtep", "1.1.1.1"},
+            {"type", "dynamic"},
+            {"vni", "40"}
+        }});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        ASSERT_EQ(m_portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 1);
+
+        ASSERT_EQ(kernelCount, fpmCount);
+        ASSERT_EQ(kernelEntry.bv_id, fpmEntry.bv_id);
+        ASSERT_EQ(memcmp(kernelEntry.mac_address, fpmEntry.mac_address, sizeof(sai_mac_t)), 0);
+        ASSERT_EQ(renderFdbAttrs(kernelAttrs, kernelCount), renderFdbAttrs(fpmAttrs, fpmCount));
+    }
+
+    /*
+     * FdbOrch applies no precedence between remote_vtep, nexthop_group and
+     * ifname: the last one parsed wins. No producer emits more than one today,
+     * so this pins current behaviour rather than endorsing it.
+     */
+    TEST_F(VxlanFdbOrchTest, DestinationFieldOrderDecidesDestType)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto consumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor("VXLAN_FDB_TABLE"));
+
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+
+        m_portsOrch.get()->addExistingData(&portTable);
+        static_cast<Orch *>(m_portsOrch.get())->doTask();
+
+        ASSERT_NE(m_portsOrch, nullptr);
+        setUpVlan(m_portsOrch.get());
+        setUpPort(m_portsOrch.get());
+        setUpVlanMember(m_portsOrch.get());
+        setUpVxlanPort(m_portsOrch.get());
+        setUpVxlanMember(m_portsOrch.get());
+
+        std::deque<KeyOpFieldsValuesTuple> entries;
+
+        /* ifname parsed last, so the entry lands on the physical port */
+        entries.push_back({"Vlan40:7c:fe:90:12:22:ec", "SET", {
+            {"vni", "40"},
+            {"type", "dynamic"},
+            {"remote_vtep", "1.1.1.1"},
+            {"ifname", ETH0}
+        }});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+
+        ASSERT_EQ(m_portsOrch->m_portList[ETH0].m_fdb_count, 1);
+        ASSERT_EQ(m_portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 0);
+
+        /* Same fields, reversed, so the entry lands on the VTEP instead */
+        entries.clear();
+        entries.push_back({"Vlan40:7c:fe:90:12:22:ed", "SET", {
+            {"vni", "40"},
+            {"type", "dynamic"},
+            {"ifname", ETH0},
+            {"remote_vtep", "1.1.1.1"}
+        }});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+
+        ASSERT_EQ(m_portsOrch->m_portList[ETH0].m_fdb_count, 1);
+        ASSERT_EQ(m_portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 1);
+        ASSERT_EQ(m_portsOrch->m_portList[VLAN40].m_fdb_count, 2);
+    }
+
     TEST_F(VxlanFdbOrchTest, RemoteMacAddAfterNeighborDoesNotDisableNeighbor)
     {
         Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
@@ -618,12 +837,1414 @@ namespace fdborch_vxlan_ut
         EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
     }
 
+    /*
+     * A local MAC that moves behind a bridge port next hop group keeps its neighbor
+     * in the SAI, which resolves it through the group.
+     */
+    TEST_F(VxlanFdbOrchTest, LocalMacMovedToNhgKeepsNeighbor)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        m_portsOrch.get()->addExistingData(&portTable);
+        static_cast<Orch *>(m_portsOrch.get())->doTask();
+
+        setUpVlan(m_portsOrch.get());
+        setUpPort(m_portsOrch.get());
+        setUpVlanMember(m_portsOrch.get());
+        setUpNhgPort(m_portsOrch.get());
+        setUpNhg(m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        gL2NhgOrch->m_nhg_nh["536870913"].oid = 0x5000000000abcULL;
+        gL2NhgOrch->m_nhg_nh["536870913"].is_active = true;
+
+        const string ip = "100.1.1.47";
+        const string mac = "00:11:01:00:00:2e";
+        NeighborEntry neighbor(ip, string(VLAN40));
+
+        vector<uint8_t> mac_addr = { 0x00, 0x11, 0x01, 0x00, 0x00, 0x2e };
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_LEARNED, mac_addr, m_portsOrch->m_portList[ETH0].m_bridge_port_id,
+                      m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry)
+            .WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        learnNeighbor(m_app_db.get(), VLAN40, ip, mac);
+        ASSERT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        Table vxlanFdbTable = Table(m_app_db.get(), APP_VXLAN_FDB_TABLE_NAME);
+        vxlanFdbTable.set(VLAN40 + vxlanFdbTable.getTableNameSeparator() + mac, {
+            { string("vni"), string("40") },
+            { string("type"), string("dynamic") },
+            { string("nexthop_group"), string("536870913") }
+        });
+        gFdbOrch->addExistingData(&vxlanFdbTable);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+
+        FdbEntry entry;
+        entry.mac = MacAddress(mac);
+        entry.bv_id = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        ASSERT_EQ(gFdbOrch->m_entries[entry].bridge_port_id, m_portsOrch->m_portList[NHG_REMOTE].m_bridge_port_id);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+    }
+
+    static int nhg_create_calls;
+    static sai_next_hop_group_api_t *real_nhg_api;
+
+    static sai_status_t _ut_reject_bridge_port_nhg_create(
+        _Out_ sai_object_id_t *next_hop_group_id,
+        _In_ sai_object_id_t switch_id,
+        _In_ uint32_t attr_count,
+        _In_ const sai_attribute_t *attr_list)
+    {
+        nhg_create_calls++;
+        /* What Broadcom XGS returns for SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT. */
+        return SAI_STATUS_INVALID_ATTR_VALUE_0;
+    }
+
+    static sai_status_t _ut_count_nhg_create(
+        _Out_ sai_object_id_t *next_hop_group_id,
+        _In_ sai_object_id_t switch_id,
+        _In_ uint32_t attr_count,
+        _In_ const sai_attribute_t *attr_list)
+    {
+        nhg_create_calls++;
+        return real_nhg_api->create_next_hop_group(next_hop_group_id, switch_id, attr_count, attr_list);
+    }
+
+    /* Swaps in an NHG create hook and sets the platform for one test, undone on scope exit. */
+    struct L2NhgSaiScope
+    {
+        sai_next_hop_group_api_t api;
+        bool had_platform;
+        string old_platform;
+
+        L2NhgSaiScope(sai_create_next_hop_group_fn create, const char *platform)
+        {
+            const char *prev = getenv("platform");
+            had_platform = prev != nullptr;
+            old_platform = prev ? prev : "";
+            real_nhg_api = sai_next_hop_group_api;
+            api = *sai_next_hop_group_api;
+            api.create_next_hop_group = create;
+            sai_next_hop_group_api = &api;
+            nhg_create_calls = 0;
+            if (platform)
+            {
+                setenv("platform", platform, 1);
+            }
+            else
+            {
+                unsetenv("platform");
+            }
+        }
+
+        ~L2NhgSaiScope()
+        {
+            sai_next_hop_group_api = real_nhg_api;
+            if (had_platform)
+            {
+                setenv("platform", old_platform.c_str(), 1);
+            }
+            else
+            {
+                unsetenv("platform");
+            }
+        }
+    };
+
+    static void setUpPortsForL2Nhg(PortsOrch *portsOrch, swss::DBConnector *appDb)
+    {
+        Table portTable = Table(appDb, APP_PORT_TABLE_NAME);
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        portsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(portsOrch)->doTask();
+    }
+
+    /*
+     * The capability is unknown or trusted as supported (the virtual switch), so the
+     * create is sent; its refusal turns bridge port groups off for good.
+     */
+    TEST_F(VxlanFdbOrchTest, L2NhgNotRetriedWhenBridgePortNhgUnsupported)
+    {
+        setUpPortsForL2Nhg(m_portsOrch.get(), m_app_db.get());
+        L2NhgSaiScope scope(_ut_reject_bridge_port_nhg_create, VS_PLATFORM_SUBSTRING);
+
+        auto consumer = dynamic_cast<Consumer *>(gL2NhgOrch->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({ "100", "SET", { { "nexthop_group", "10,11" } } });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+
+        ASSERT_EQ(nhg_create_calls, 1);
+        ASSERT_TRUE(consumer->m_toSync.empty());
+        ASSERT_FALSE(gL2NhgOrch->hasActiveL2Nhg("100"));
+
+        /* Later groups are not offered to the SAI again, and their deletes are quiet. */
+        entries.clear();
+        entries.push_back({ "101", "SET", { { "nexthop_group", "12,13" } } });
+        entries.push_back({ "100", "DEL", { {} } });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+
+        ASSERT_EQ(nhg_create_calls, 1);
+        ASSERT_TRUE(consumer->m_toSync.empty());
+    }
+
+    /* Answers the NHG TYPE enum capability query with the given values, or with a failure. */
+    static sai_enum_cap_ut::EnumValuesCapabilityOverride nhgTypeCapability(vector<int32_t> types,
+                                                                           sai_status_t status = SAI_STATUS_SUCCESS)
+    {
+        return [types, status](sai_object_id_t, sai_object_type_t object_type, sai_attr_id_t attr_id,
+                               sai_s32_list_t *values) -> sai_status_t {
+            if (object_type != SAI_OBJECT_TYPE_NEXT_HOP_GROUP || attr_id != SAI_NEXT_HOP_GROUP_ATTR_TYPE)
+            {
+                return SAI_STATUS_NOT_SUPPORTED;
+            }
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                return status;
+            }
+            if (values->count < types.size())
+            {
+                return SAI_STATUS_BUFFER_OVERFLOW;
+            }
+            copy(types.begin(), types.end(), values->list);
+            values->count = static_cast<uint32_t>(types.size());
+            return SAI_STATUS_SUCCESS;
+        };
+    }
+
+    /*
+     * A SAI whose NHG TYPE capability leaves out BRIDGE_PORT never sees a bridge port group
+     * create: in a warm start the temp view would accept it and syncd's apply view fail.
+     */
+    TEST_F(VxlanFdbOrchTest, L2NhgNotCreatedWhenCapabilityOmitsBridgePort)
+    {
+        setUpPortsForL2Nhg(m_portsOrch.get(), m_app_db.get());
+        L2NhgSaiScope scope(_ut_count_nhg_create, nullptr);
+        sai_enum_cap_ut::EnumValuesCapabilityOverrideGuard cap(nhgTypeCapability(
+            { SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP, SAI_NEXT_HOP_GROUP_TYPE_PROTECTION }));
+
+        auto consumer = dynamic_cast<Consumer *>(gL2NhgOrch->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({ "100", "SET", { { "nexthop_group", "10,11" } } });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+
+        ASSERT_EQ(nhg_create_calls, 0);
+        ASSERT_FALSE(gL2NhgOrch->hasActiveL2Nhg("100"));
+        ASSERT_TRUE(consumer->m_toSync.empty());
+
+        /* A remote MAC behind that group is consumed (it floods), not kept pending. */
+        setUpVlan(m_portsOrch.get());
+        auto fdbConsumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor(APP_VXLAN_FDB_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> fdbEntries;
+        fdbEntries.push_back({ "Vlan40:52:54:00:25:06:E9", "SET",
+                               { { "nexthop_group", "100" }, { "type", "dynamic" }, { "vni", "1000" } } });
+        fdbConsumer->addToSync(fdbEntries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        ASSERT_TRUE(fdbConsumer->m_toSync.empty());
+
+        entries.clear();
+        entries.push_back({ "100", "DEL", { {} } });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+
+        ASSERT_EQ(nhg_create_calls, 0);
+        ASSERT_TRUE(consumer->m_toSync.empty());
+    }
+
+    /* The virtual switch omits BRIDGE_PORT from its capability but creates such groups. */
+    TEST_F(VxlanFdbOrchTest, L2NhgCreatedOnVirtualSwitchDespiteCapability)
+    {
+        setUpPortsForL2Nhg(m_portsOrch.get(), m_app_db.get());
+        L2NhgSaiScope scope(_ut_count_nhg_create, VS_PLATFORM_SUBSTRING);
+
+        auto consumer = dynamic_cast<Consumer *>(gL2NhgOrch->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({ "100", "SET", { { "nexthop_group", "10,11" } } });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+
+        ASSERT_EQ(nhg_create_calls, 1);
+    }
+
+    /* A SAI that lists BRIDGE_PORT gets the create. */
+    TEST_F(VxlanFdbOrchTest, L2NhgCreatedWhenCapabilityListsBridgePort)
+    {
+        setUpPortsForL2Nhg(m_portsOrch.get(), m_app_db.get());
+        L2NhgSaiScope scope(_ut_count_nhg_create, nullptr);
+        sai_enum_cap_ut::EnumValuesCapabilityOverrideGuard cap(nhgTypeCapability(
+            { SAI_NEXT_HOP_GROUP_TYPE_DYNAMIC_UNORDERED_ECMP, SAI_NEXT_HOP_GROUP_TYPE_BRIDGE_PORT }));
+
+        auto consumer = dynamic_cast<Consumer *>(gL2NhgOrch->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+        consumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{ { "100", "SET", { { "nexthop_group", "10,11" } } } });
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+        consumer->m_toSync.clear();
+
+        ASSERT_EQ(nhg_create_calls, 1);
+    }
+
+    /* A failed capability query leaves the answer to the create itself. */
+    TEST_F(VxlanFdbOrchTest, L2NhgCreatedWhenCapabilityQueryFails)
+    {
+        setUpPortsForL2Nhg(m_portsOrch.get(), m_app_db.get());
+        L2NhgSaiScope scope(_ut_count_nhg_create, nullptr);
+        sai_enum_cap_ut::EnumValuesCapabilityOverrideGuard cap(nhgTypeCapability({}, SAI_STATUS_NOT_SUPPORTED));
+
+        auto consumer = dynamic_cast<Consumer *>(gL2NhgOrch->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+        consumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{ { "100", "SET", { { "nexthop_group", "10,11" } } } });
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+        consumer->m_toSync.clear();
+
+        ASSERT_EQ(nhg_create_calls, 1);
+    }
+
+    static sai_status_t _ut_refuse_after_first_nhg_create(
+        _Out_ sai_object_id_t *next_hop_group_id,
+        _In_ sai_object_id_t switch_id,
+        _In_ uint32_t attr_count,
+        _In_ const sai_attribute_t *attr_list)
+    {
+        if (nhg_create_calls++ == 0)
+        {
+            return real_nhg_api->create_next_hop_group(next_hop_group_id, switch_id, attr_count, attr_list);
+        }
+        return SAI_STATUS_INVALID_ATTR_VALUE_0;
+    }
+
+    /* Once a group was created, a refusal is a failure of that group, not a missing feature. */
+    TEST_F(VxlanFdbOrchTest, L2NhgRefusalAfterACreatedGroupKeepsGroupsEnabled)
+    {
+        setUpPortsForL2Nhg(m_portsOrch.get(), m_app_db.get());
+        L2NhgSaiScope scope(_ut_refuse_after_first_nhg_create, VS_PLATFORM_SUBSTRING);
+
+        auto consumer = dynamic_cast<Consumer *>(gL2NhgOrch->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({ "100", "SET", { { "nexthop_group", "10,11" } } });
+        entries.push_back({ "101", "SET", { { "nexthop_group", "12,13" } } });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+        int after_first_pass = nhg_create_calls;
+
+        /* A new group is still offered to the SAI after the refusal, and retried when refused. */
+        consumer->m_toSync.clear();
+        entries.clear();
+        entries.push_back({ "102", "SET", { { "nexthop_group", "14,15" } } });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+        int after_second_pass = nhg_create_calls;
+        bool retry_queued = !consumer->m_toSync.empty();
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+        int after_third_pass = nhg_create_calls;
+        consumer->m_toSync.clear();
+
+        ASSERT_EQ(after_first_pass, 2);
+        ASSERT_EQ(after_second_pass, 3);
+        ASSERT_TRUE(retry_queued);
+        ASSERT_EQ(after_third_pass, 4);
+    }
+
+    /*
+     * Neighbors on a VNI VLAN whose MAC is behind a single remote VTEP. The
+     * neighbor is programmed and follows the FDB, unless its host has a host route
+     * over a tunnel in the VLAN's VRF (symmetric IRB): then it stays in software.
+     */
+#define VXLAN_REMOTE2 "Port_EVPN_2.2.2.2"
+    static const string TN_IP = "100.1.1.47";
+    static const string TN_IP2 = "100.1.1.48";
+    static const string TN_MAC = "00:11:01:00:00:2e";
+    static const string TN_MAC2 = "00:11:01:00:00:2f";
+    static const vector<uint8_t> TN_MAC_BYTES = { 0x00, 0x11, 0x01, 0x00, 0x00, 0x2e };
+
+    static void tnPorts(DBConnector *appDb, PortsOrch *portsOrch)
+    {
+        Table portTable = Table(appDb, APP_PORT_TABLE_NAME);
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        portsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(portsOrch)->doTask();
+
+        setUpVlan(portsOrch);
+        setUpPort(portsOrch);
+        setUpVlanMember(portsOrch);
+        setUpVxlanPort(portsOrch);
+        setUpVxlanMember(portsOrch);
+        portsOrch->m_portList[VXLAN_REMOTE].m_type = Port::TUNNEL;
+
+        Port port2(VXLAN_REMOTE2, Port::TUNNEL);
+        port2.m_bridge_port_id = 0x3a000000002c36;
+        portsOrch->m_portList[VXLAN_REMOTE2] = port2;
+        portsOrch->saiOidToAlias[0x10000000004a7] = VXLAN_REMOTE2;
+        portsOrch->saiOidToAlias[port2.m_bridge_port_id] = VXLAN_REMOTE2;
+        portsOrch->m_portList[VLAN40].m_members.insert(VXLAN_REMOTE2);
+        /* NeighOrch finds its VLAN interfaces here */
+        portsOrch->m_vlanPorts.insert(VLAN40);
+    }
+
+    /*
+     * Bind Vlan40's interface to a VRF with an L3 VNI. With host_routes, both test
+     * hosts have a host route over a tunnel there, as RouteOrch reports it.
+     */
+    static sai_object_id_t tn_vrf;
+    static void tnHostRoutes(bool present)
+    {
+        gNeighOrch->updateTunnelHostRoute(tn_vrf, IpAddress(TN_IP), present);
+        gNeighOrch->updateTunnelHostRoute(tn_vrf, IpAddress(TN_IP2), present);
+    }
+
+    static void tnL3VniIntf(bool host_routes = true)
+    {
+        tn_vrf = SAI_NULL_OBJECT_ID;
+        ASSERT_EQ(sai_virtual_router_api->create_virtual_router(&tn_vrf, gSwitchId, 0, nullptr), SAI_STATUS_SUCCESS);
+        gVrfOrch->vrf_id_table_[tn_vrf] = "Vrf1";
+        gVrfOrch->vrf_table_["Vrf1"].vrf_id = tn_vrf;
+        gVrfOrch->vrf_vni_map_table_["Vrf1"] = 5000;
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40, tn_vrf));
+        if (host_routes)
+        {
+            tnHostRoutes(true);
+        }
+    }
+
+    static sai_status_t tnRefuseNeighborSet(const sai_neighbor_entry_t *, const sai_attribute_t *)
+    {
+        return SAI_STATUS_INVALID_PARAMETER;
+    }
+
+    static sai_status_t tnAcceptNeighborSet(const sai_neighbor_entry_t *, const sai_attribute_t *)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    static sai_status_t tnAcceptNeighborRemove(const sai_neighbor_entry_t *)
+    {
+        return SAI_STATUS_SUCCESS;
+    }
+
+    /*
+     * The mock creates no neighbor in the SAI below it, so a later set or remove
+     * there must be accepted here. Swapped under the mock, so clearing the
+     * mock's expectations does not undo it.
+     */
+    struct TnAcceptNeighborChanges
+    {
+        sai_neighbor_api_t saved;
+        TnAcceptNeighborChanges() : saved(*sai_neighbor_api)
+        {
+            sai_neighbor_api->set_neighbor_entry_attribute = tnAcceptNeighborSet;
+            sai_neighbor_api->remove_neighbor_entry = tnAcceptNeighborRemove;
+        }
+        ~TnAcceptNeighborChanges()
+        {
+            sai_neighbor_api->set_neighbor_entry_attribute = saved.set_neighbor_entry_attribute;
+            sai_neighbor_api->remove_neighbor_entry = saved.remove_neighbor_entry;
+        }
+    };
+
+    static void tnRemoteMac(const string &mac, const string &vtep, bool add = true)
+    {
+        auto consumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor(APP_VXLAN_FDB_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({ string(VLAN40) + ":" + mac, add ? SET_COMMAND : DEL_COMMAND, {
+            { "vni", "40" }, { "type", "dynamic" }, { "remote_vtep", vtep } } });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+    }
+
+    static sai_object_id_t tnMacBridgePort(PortsOrch *portsOrch, const string &mac)
+    {
+        FdbEntry entry;
+        entry.mac = MacAddress(mac);
+        entry.bv_id = portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        auto it = gFdbOrch->m_entries.find(entry);
+        return (it == gFdbOrch->m_entries.end()) ? SAI_NULL_OBJECT_ID : it->second.bridge_port_id;
+    }
+
+    static int tnNhRefs(const string &ip)
+    {
+        auto it = gNeighOrch->m_syncdNextHops.find(NextHopKey(IpAddress(ip), VLAN40));
+        return (it == gNeighOrch->m_syncdNextHops.end()) ? -1 : it->second.ref_count;
+    }
+
+    /* The remote MAC is known first (the EVPN order): the neighbor is programmed. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborFdbFirstIsProgrammed)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        ASSERT_EQ(tnMacBridgePort(m_portsOrch.get(), TN_MAC), m_portsOrch->m_portList[VXLAN_REMOTE].m_bridge_port_id);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(tnNhRefs(TN_IP), 0);
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+    }
+
+    /* The neighbor is known first: same end state as the other order. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborNeighborFirstSameState)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+
+        ASSERT_EQ(tnMacBridgePort(m_portsOrch.get(), TN_MAC), m_portsOrch->m_portList[VXLAN_REMOTE].m_bridge_port_id);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(tnNhRefs(TN_IP), 0);
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+    }
+
+    /* A host with a host route over a tunnel keeps its neighbor in software, as before. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborL3VniVrfStaysInSoftware)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        tnL3VniIntf();
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.count(neighbor), 1);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(tnNhRefs(TN_IP), -1);
+        EXPECT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+    }
+
+    /*
+     * Host route over a tunnel: the neighbor stays out while its MAC is local,
+     * moves to a VTEP and comes back; it is programmed when the route goes.
+     */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborHostRouteLocalMac)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        tnL3VniIntf();
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+        sai_object_id_t vlan_oid = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_LEARNED, TN_MAC_BYTES, m_portsOrch->m_portList[ETH0].m_bridge_port_id, vlan_oid);
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.count(neighbor), 1);
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_MOVE, TN_MAC_BYTES, m_portsOrch->m_portList[ETH0].m_bridge_port_id, vlan_oid);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        tnHostRoutes(false);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+    }
+
+    /*
+     * No L3 VNI: the neighbor and its next hop stay through local -> VTEP -> other
+     * VTEP -> local.
+     */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborFollowsMacMoves)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+        sai_object_id_t vlan_oid = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_LEARNED, TN_MAC_BYTES, m_portsOrch->m_portList[ETH0].m_bridge_port_id, vlan_oid);
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+
+        sai_object_id_t nh_id = gNeighOrch->m_syncdNextHops[NextHopKey(IpAddress(TN_IP), VLAN40)].next_hop_id;
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        ASSERT_EQ(tnMacBridgePort(m_portsOrch.get(), TN_MAC), m_portsOrch->m_portList[VXLAN_REMOTE].m_bridge_port_id);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+
+        tnRemoteMac(TN_MAC, "2.2.2.2");
+        ASSERT_EQ(tnMacBridgePort(m_portsOrch.get(), TN_MAC), m_portsOrch->m_portList[VXLAN_REMOTE2].m_bridge_port_id);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_MOVE, TN_MAC_BYTES, m_portsOrch->m_portList[ETH0].m_bridge_port_id, vlan_oid);
+        ASSERT_EQ(tnMacBridgePort(m_portsOrch.get(), TN_MAC), m_portsOrch->m_portList[ETH0].m_bridge_port_id);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(gNeighOrch->m_syncdNextHops[NextHopKey(IpAddress(TN_IP), VLAN40)].next_hop_id, nh_id);
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+    }
+
+    /* A withdrawn remote MAC leaves the neighbor programmed and asks the kernel to resolve it again. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborRemoteMacWithdrawn)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+
+        tnRemoteMac(TN_MAC, "1.1.1.1", false);
+        ASSERT_EQ(tnMacBridgePort(m_portsOrch.get(), TN_MAC), SAI_NULL_OBJECT_ID);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(gNeighOrch->m_neighborToRefresh.count(neighbor), 1);
+
+        /* Advertised again from another VTEP: nothing to redo. */
+        tnRemoteMac(TN_MAC, "2.2.2.2");
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+    }
+
+    /*
+     * A SAI that cannot route to a tunnel MAC: the neighbor is kept in software,
+     * is not retried by the consumer, and is retried when the MAC is advertised again.
+     */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborSaiRefusalFallsBackAndRetries)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_INVALID_PARAMETER));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.count(neighbor), 1);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(tnNhRefs(TN_IP), -1);
+        EXPECT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        /* No pending task, so no hot retry. */
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        static_cast<Orch *>(gNeighOrch)->doTask();
+        static_cast<Orch *>(gNeighOrch)->doTask();
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        tnRemoteMac(TN_MAC, "2.2.2.2");
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+    }
+
+    /* Resource exhaustion is not a refusal: the task is retried the usual way. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborTableFullIsRetried)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry)
+            .WillOnce(testing::Return(SAI_STATUS_TABLE_FULL))
+            .WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors.count(neighbor), 0);
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+
+        static_cast<Orch *>(gNeighOrch)->doTask();
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+    }
+
+    /* Removing a neighbor kept in software clears its retry record. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborRemoveClearsRetry)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        tnL3VniIntf();
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+
+        auto consumer = dynamic_cast<Consumer *>(gNeighOrch->getExecutor(APP_NEIGH_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({ string(VLAN40) + ":" + TN_IP, DEL_COMMAND, {} });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gNeighOrch)->doTask();
+
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors.count(neighbor), 0);
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        tnRemoteMac(TN_MAC, "2.2.2.2");
+    }
+
+    /* Host route over a tunnel: a MAC that moves from a VTEP to an ES next hop group keeps its neighbor out. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborL3VniVrfVtepToNhg)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        setUpNhgPort(m_portsOrch.get());
+        setUpNhg(m_portsOrch.get());
+        gL2NhgOrch->m_nhg_nh["536870913"].oid = 0x5000000000abcULL;
+        gL2NhgOrch->m_nhg_nh["536870913"].is_active = true;
+        tnL3VniIntf();
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        auto consumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor(APP_VXLAN_FDB_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({ string(VLAN40) + ":" + TN_MAC, SET_COMMAND, {
+            { "vni", "40" }, { "type", "dynamic" }, { "nexthop_group", "536870913" } } });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+
+        ASSERT_EQ(tnMacBridgePort(m_portsOrch.get(), TN_MAC), m_portsOrch->m_portList[NHG_REMOTE].m_bridge_port_id);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+    }
+
+    /* A neighbor kept in software is programmed once its remote MAC is withdrawn. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborSoftwareOnlyRetriedOnWithdraw)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_INVALID_PARAMETER));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        tnRemoteMac(TN_MAC, "1.1.1.1", false);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+        /* It was not programmed on the withdrawn MAC, so nothing to re-resolve. */
+        EXPECT_TRUE(gNeighOrch->m_neighborToRefresh.empty());
+    }
+
+    /* A neighbor kept in software is programmed when its MAC is learned on a local port. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborSoftwareOnlyRetriedOnLocalLearn)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+        sai_object_id_t vlan_oid = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_INVALID_PARAMETER));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        /* The FDB entry is gone without a notification NeighOrch acts on. */
+        FdbEntry entry;
+        entry.mac = MacAddress(TN_MAC);
+        entry.bv_id = vlan_oid;
+        gFdbOrch->m_entries.erase(entry);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_LEARNED, TN_MAC_BYTES, m_portsOrch->m_portList[ETH0].m_bridge_port_id, vlan_oid);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+    }
+
+    /* A repeated neighbor update programs a software-only neighbor whose MAC left the tunnel. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborDuplicateSetRetriesOffTunnel)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_INVALID_PARAMETER));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        /* still behind the tunnel: the duplicate changes nothing */
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        FdbEntry entry;
+        entry.mac = MacAddress(TN_MAC);
+        entry.bv_id = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        gFdbOrch->m_entries.erase(entry);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+    }
+
+    static void tnForgetNeighbor(const string &ip)
+    {
+        auto consumer = dynamic_cast<Consumer *>(gNeighOrch->getExecutor(APP_NEIGH_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({ string(VLAN40) + ":" + ip, DEL_COMMAND, {} });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gNeighOrch)->doTask();
+    }
+
+    static vector<NeighborEntry> tnNeighborsOn(const string &mac)
+    {
+        return gNeighOrch->getNeighborsByMac(VLAN40, MacAddress(mac));
+    }
+
+    /* The (alias, MAC) index follows the table through add, MAC change and remove of programmed neighbors. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborMacIndexFollowsTable)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        TnAcceptNeighborChanges accept;
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry n1(TN_IP, string(VLAN40));
+        NeighborEntry n2(TN_IP2, string(VLAN40));
+        NeighborEntry n3(IpAddress("100.1.1.49"), string(VLAN40));
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillRepeatedly(testing::Return(SAI_STATUS_SUCCESS));
+        EXPECT_TRUE(tnNeighborsOn(TN_MAC).empty());
+
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP2, TN_MAC);
+        learnNeighbor(m_app_db.get(), VLAN40, "100.1.1.49", TN_MAC2);
+        EXPECT_EQ(tnNeighborsOn(TN_MAC), (vector<NeighborEntry>{ n1, n2 }));
+        EXPECT_EQ(tnNeighborsOn(TN_MAC2), (vector<NeighborEntry>{ n3 }));
+        /* Same MAC on another interface is another key */
+        EXPECT_TRUE(gNeighOrch->getNeighborsByMac(ETH0, MacAddress(TN_MAC)).empty());
+        EXPECT_TRUE(neighborMacIndexConsistent());
+
+        /* A duplicate update changes nothing */
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        EXPECT_EQ(tnNeighborsOn(TN_MAC), (vector<NeighborEntry>{ n1, n2 }));
+
+        /* MAC change: the neighbor moves to the other MAC's entry */
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC2);
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors[n1].mac, MacAddress(TN_MAC2));
+        EXPECT_EQ(tnNeighborsOn(TN_MAC), (vector<NeighborEntry>{ n2 }));
+        EXPECT_EQ(tnNeighborsOn(TN_MAC2), (vector<NeighborEntry>{ n1, n3 }));
+        EXPECT_TRUE(neighborMacIndexConsistent());
+
+        /* The last neighbor of a MAC leaves no empty entry behind */
+        tnForgetNeighbor(TN_IP2);
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.count(n2), 0);
+        EXPECT_TRUE(tnNeighborsOn(TN_MAC).empty());
+        EXPECT_EQ(gNeighOrch->m_neighborsByMac.count(make_pair(string(VLAN40), MacAddress(TN_MAC))), 0);
+        EXPECT_TRUE(neighborMacIndexConsistent());
+
+        tnForgetNeighbor(TN_IP);
+        tnForgetNeighbor("100.1.1.49");
+        EXPECT_TRUE(gNeighOrch->m_syncdNeighbors.empty());
+        EXPECT_TRUE(gNeighOrch->m_neighborsByMac.empty());
+    }
+
+    /*
+     * The index also follows neighbors kept in software: created behind a host
+     * route over a tunnel, MAC changed there, programmed when the route goes,
+     * taken out again by a new route, and removed.
+     */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborMacIndexFollowsSoftwareNeighbors)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        TnAcceptNeighborChanges accept;
+        tnL3VniIntf();
+        NeighborEntry n1(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        tnRemoteMac(TN_MAC2, "2.2.2.2");
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(n1), 1);
+        EXPECT_EQ(tnNeighborsOn(TN_MAC), (vector<NeighborEntry>{ n1 }));
+
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC2);
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors[n1].mac, MacAddress(TN_MAC2));
+        EXPECT_TRUE(tnNeighborsOn(TN_MAC).empty());
+        EXPECT_EQ(tnNeighborsOn(TN_MAC2), (vector<NeighborEntry>{ n1 }));
+        EXPECT_TRUE(neighborMacIndexConsistent());
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        tnHostRoutes(false);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(n1));
+        EXPECT_EQ(tnNeighborsOn(TN_MAC2), (vector<NeighborEntry>{ n1 }));
+        EXPECT_TRUE(neighborMacIndexConsistent());
+
+        tnHostRoutes(true);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(n1));
+        EXPECT_EQ(tnNeighborsOn(TN_MAC2), (vector<NeighborEntry>{ n1 }));
+        EXPECT_TRUE(neighborMacIndexConsistent());
+
+        tnForgetNeighbor(TN_IP);
+        EXPECT_TRUE(gNeighOrch->m_neighborsByMac.empty());
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+    }
+
+    /*
+     * A neighbor kept in software changes MAC: an FDB update of its old MAC no
+     * longer retries it, one of its new MAC does.
+     */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborRetryFollowsMacChange)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        TnAcceptNeighborChanges accept;
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry n1(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        tnRemoteMac(TN_MAC2, "1.1.1.1");
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry)
+            .Times(2).WillRepeatedly(testing::Return(SAI_STATUS_INVALID_PARAMETER));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC2);
+        ASSERT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(n1), 1);
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors[n1].mac, MacAddress(TN_MAC2));
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        tnRemoteMac(TN_MAC, "2.2.2.2");
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(n1));
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        tnRemoteMac(TN_MAC2, "2.2.2.2");
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(n1));
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+    }
+
+    /* A bulk enable or disable of a neighbor that is not in the table skips it and creates no entry for it. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborBulkEnableDisableOfUnknownNeighbor)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry n1(TN_IP, string(VLAN40));
+        NeighborEntry unknown(TN_IP2, string(VLAN40));
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_TRUE(gNeighOrch->isHwConfigured(n1));
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entries).Times(0);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entries).Times(0);
+        std::list<NeighborContext> enable = { NeighborContext(unknown, true) };
+        EXPECT_TRUE(gNeighOrch->enableNeighbors(enable));
+        std::list<NeighborContext> disable = { NeighborContext(unknown, true) };
+        EXPECT_TRUE(gNeighOrch->disableNeighbors(disable));
+
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors.count(unknown), 0);
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors.size(), 1u);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(n1));
+        EXPECT_TRUE(neighborMacIndexConsistent());
+    }
+
+    static sai_status_t tnEncapIndexGet(const sai_neighbor_entry_t *, uint32_t, sai_attribute_t *attr_list)
+    {
+        attr_list[0].value.u32 = 77;
+        return SAI_STATUS_SUCCESS;
+    }
+
+    /*
+     * VOQ: the encap index is stored on an existing neighbor, and no table entry
+     * is created for a neighbor that has none (the inband neighbor).
+     */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborVoqEncapIndexCreatesNoEntry)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry n1(TN_IP, string(VLAN40));
+        NeighborEntry inband(TN_IP2, string(VLAN40));
+        /* Stops voqSyncAddNeigh() before it writes to the chassis database, which this fixture does not have */
+        gPortsOrch->m_portList[VLAN40].m_system_port_info.type = SAI_SYSTEM_PORT_TYPE_REMOTE;
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.count(n1), 1);
+
+        auto real_get = sai_neighbor_api->get_neighbor_entry_attribute;
+        sai_neighbor_api->get_neighbor_entry_attribute = tnEncapIndexGet;
+        string alias = VLAN40;
+        IpAddress ip(TN_IP), ip2(TN_IP2);
+        sai_neighbor_entry_t sai_entry = {};
+        gNeighOrch->voqSyncAddNeigh(alias, ip, MacAddress(TN_MAC), sai_entry);
+        alias = VLAN40;
+        gNeighOrch->voqSyncAddNeigh(alias, ip2, MacAddress(TN_MAC2), sai_entry);
+        sai_neighbor_api->get_neighbor_entry_attribute = real_get;
+
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors.at(n1).voq_encap_index, 77u);
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors.count(inband), 0);
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors.size(), 1u);
+        EXPECT_TRUE(neighborMacIndexConsistent());
+    }
+
+    /*
+     * A withdrawn remote MAC re-resolves the programmed neighbors on that MAC and
+     * VLAN only, among many neighbors on other MACs, and retries the ones kept in
+     * software; a neighbor whose MAC changed away is not touched.
+     */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborWithdrawTouchesOnlyItsMac)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        TnAcceptNeighborChanges accept;
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry n1(TN_IP, string(VLAN40));
+        NeighborEntry n2(TN_IP2, string(VLAN40));
+        NeighborEntry moved(IpAddress("100.1.1.49"), string(VLAN40));
+        NeighborEntry software(IpAddress("100.1.1.50"), string(VLAN40));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillRepeatedly(testing::Return(SAI_STATUS_SUCCESS));
+        const int others = 300;
+        for (int i = 0; i < others; i++)
+        {
+            char ip[32], mac[32];
+            snprintf(ip, sizeof(ip), "100.1.%d.%d", 2 + i / 200, 1 + i % 200);
+            snprintf(mac, sizeof(mac), "00:22:00:00:%02x:%02x", i / 256, i % 256);
+            learnNeighbor(m_app_db.get(), VLAN40, ip, mac);
+        }
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP2, TN_MAC);
+        learnNeighbor(m_app_db.get(), VLAN40, "100.1.1.49", TN_MAC);
+        learnNeighbor(m_app_db.get(), VLAN40, "100.1.1.49", TN_MAC2);
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        /* Refused by the SAI behind the tunnel: kept in software on the same MAC */
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_INVALID_PARAMETER));
+        learnNeighbor(m_app_db.get(), VLAN40, "100.1.1.50", TN_MAC);
+        ASSERT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(software), 1);
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.size(), (size_t)others + 4);
+        EXPECT_EQ(tnNeighborsOn(TN_MAC), (vector<NeighborEntry>{ n1, n2, software }));
+        EXPECT_EQ(gNeighOrch->m_neighborsByMac.size(), (size_t)others + 2);
+        EXPECT_TRUE(neighborMacIndexConsistent());
+        ASSERT_TRUE(gNeighOrch->m_neighborToRefresh.empty());
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        tnRemoteMac(TN_MAC, "1.1.1.1", false);
+
+        EXPECT_EQ(gNeighOrch->m_neighborToRefresh, (set<NeighborEntry>{ n1, n2 }));
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(software));
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(moved));
+        EXPECT_TRUE(neighborMacIndexConsistent());
+    }
+
+    /*
+     * The FDB events that act on the neighbors of a MAC (resolve, flush, move
+     * back to a local port) touch the neighbors on that MAC and VLAN only, among
+     * many neighbors on other MACs.
+     */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborFdbEventsTouchOnlyTheirMac)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        TnAcceptNeighborChanges accept;
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry n1(TN_IP, string(VLAN40));
+        NeighborEntry n2(TN_IP2, string(VLAN40));
+        NeighborEntry other(IpAddress("100.1.1.49"), string(VLAN40));
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillRepeatedly(testing::Return(SAI_STATUS_SUCCESS));
+        const int others = 300;
+        for (int i = 0; i < others; i++)
+        {
+            char ip[32], mac[32];
+            snprintf(ip, sizeof(ip), "100.1.%d.%d", 2 + i / 200, 1 + i % 200);
+            snprintf(mac, sizeof(mac), "00:22:00:00:%02x:%02x", i / 256, i % 256);
+            learnNeighbor(m_app_db.get(), VLAN40, ip, mac);
+        }
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP2, TN_MAC);
+        learnNeighbor(m_app_db.get(), VLAN40, "100.1.1.49", TN_MAC2);
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.size(), (size_t)others + 3);
+
+        auto programmed = []() {
+            size_t count = 0;
+            for (const auto &neighbor : gNeighOrch->m_syncdNeighbors)
+            {
+                count += neighbor.second.hw_configured ? 1 : 0;
+            }
+            return count;
+        };
+        ASSERT_EQ(programmed(), (size_t)others + 3);
+
+        FdbEntry entry;
+        entry.mac = MacAddress(TN_MAC);
+        entry.bv_id = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        entry.port_name = ETH0;
+
+        /* processFDBResolve() */
+        auto sets = testing_db::getProducerSetCount(APP_NEIGH_RESOLVE_TABLE_NAME);
+        gNeighOrch->processFDBResolve(entry);
+        EXPECT_EQ(gNeighOrch->m_neighborToRefresh, (set<NeighborEntry>{ n1, n2 }));
+        EXPECT_EQ(testing_db::getProducerSetCount(APP_NEIGH_RESOLVE_TABLE_NAME), sets + 2);
+
+        /* processFDBFlushUpdate(); an entry of an unknown VLAN is skipped */
+        FdbEntry unknown_vlan = entry;
+        unknown_vlan.bv_id = 0x123456789;
+        FdbFlushUpdate flush;
+        flush.entries = { unknown_vlan, entry };
+        flush.port = m_portsOrch->m_portList[ETH0];
+        gNeighOrch->update(SUBJECT_TYPE_FDB_FLUSH_CHANGE, &flush);
+        EXPECT_EQ(testing_db::getProducerSetCount(APP_NEIGH_RESOLVE_TABLE_NAME), sets + 4);
+
+        /* processFDBAdd() re-enables disabled neighbors on its MAC only */
+        ASSERT_TRUE(gNeighOrch->disableNeighbor(n1));
+        ASSERT_TRUE(gNeighOrch->disableNeighbor(n2));
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(n1));
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(n2));
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(other));
+        EXPECT_EQ(programmed(), (size_t)others + 1);
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors.size(), (size_t)others + 3);
+
+        ASSERT_TRUE(gNeighOrch->disableNeighbor(other));
+        ASSERT_EQ(programmed(), (size_t)others);
+        gNeighOrch->processFDBAdd(entry);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(n1));
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(n2));
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(other));
+        EXPECT_EQ(programmed(), (size_t)others + 2);
+        EXPECT_TRUE(neighborMacIndexConsistent());
+    }
+
+    /*
+     * L3 VNI VRF, remote MAC first, then the neighbor, no host route: programmed.
+     * A host route over a tunnel for its address takes it out (the other host
+     * stays); FDB updates of its MAC keep it out while the route exists; the
+     * route's removal puts it back.
+     */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborL3VniHostRouteStepsAside)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        tnL3VniIntf(false);
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+        NeighborEntry local(TN_IP2, string(VLAN40));
+        sai_object_id_t vlan_oid = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_LEARNED, { 0x00, 0x11, 0x01, 0x00, 0x00, 0x2f },
+                      m_portsOrch->m_portList[ETH0].m_bridge_port_id, vlan_oid);
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(2).WillRepeatedly(testing::Return(SAI_STATUS_SUCCESS));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP2, TN_MAC2);
+        ASSERT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        ASSERT_TRUE(gNeighOrch->isHwConfigured(local));
+        EXPECT_EQ(tnNhRefs(TN_IP), 0);
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        /* A route for the address in another VRF does not count */
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        gNeighOrch->updateTunnelHostRoute(gVirtualRouterId, IpAddress(TN_IP), true);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        gNeighOrch->updateTunnelHostRoute(gVirtualRouterId, IpAddress(TN_IP), false);
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        gNeighOrch->updateTunnelHostRoute(tn_vrf, IpAddress(TN_IP), true);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(tnNhRefs(TN_IP), -1);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(local));
+        EXPECT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+        /* re-advertised from another VTEP: still out */
+        tnRemoteMac(TN_MAC, "2.2.2.2");
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        gNeighOrch->updateTunnelHostRoute(tn_vrf, IpAddress(TN_IP), false);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(tnNhRefs(TN_IP), 0);
+        EXPECT_TRUE(gNeighOrch->m_tunnelMacNeighbors.empty());
+        EXPECT_TRUE(gNeighOrch->m_tunnelHostRoutes.empty());
+    }
+
+    /*
+     * L3 VNI VRF, the neighbor first (MAC unknown, programmed), then its host
+     * route: out before the remote MAC arrives, and stays out after it.
+     */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborL3VniNeighborFirstThenRoute)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        tnL3VniIntf(false);
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        tnHostRoutes(true);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        tnHostRoutes(false);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+    }
+
+    /*
+     * Host route present: the MAC moves tunnel -> withdrawn -> local -> other
+     * VTEP. The neighbor stays out throughout, then is programmed when the route goes.
+     */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborL3VniHostRouteTunnelLocalTunnel)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        tnL3VniIntf();
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+        sai_object_id_t vlan_oid = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).Times(0);
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).Times(0);
+        tnRemoteMac(TN_MAC, "1.1.1.1");
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+
+        tnRemoteMac(TN_MAC, "1.1.1.1", false);
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_LEARNED, TN_MAC_BYTES, m_portsOrch->m_portList[ETH0].m_bridge_port_id, vlan_oid);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        tnRemoteMac(TN_MAC, "2.2.2.2");
+        ASSERT_EQ(tnMacBridgePort(m_portsOrch.get(), TN_MAC), m_portsOrch->m_portList[VXLAN_REMOTE2].m_bridge_port_id);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+        testing::Mock::VerifyAndClearExpectations(mock_sai_neighbor_api);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        tnHostRoutes(false);
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+    }
+
+    /* A SAI that refuses the MAC change onto a tunnel MAC: the neighbor is taken out and kept in software. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborSaiRefusesMacChange)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        tnRemoteMac(TN_MAC2, "1.1.1.1");
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+
+        auto real_set = sai_neighbor_api->set_neighbor_entry_attribute;
+        sai_neighbor_api->set_neighbor_entry_attribute = tnRefuseNeighborSet;
+        EXPECT_CALL(*mock_sai_neighbor_api, remove_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC2);
+        sai_neighbor_api->set_neighbor_entry_attribute = real_set;
+
+        ASSERT_EQ(gNeighOrch->m_syncdNeighbors.count(neighbor), 1);
+        EXPECT_FALSE(gNeighOrch->isHwConfigured(neighbor));
+        EXPECT_EQ(gNeighOrch->m_syncdNeighbors[neighbor].mac, MacAddress(TN_MAC2));
+        EXPECT_EQ(gNeighOrch->m_tunnelMacNeighbors.count(neighbor), 1);
+    }
+
+    /* A MAC withdrawn from an ES next hop group does not re-resolve its neighbors. */
+    TEST_F(VxlanFdbOrchTest, TunnelNeighborNhgMacWithdrawDoesNotResolve)
+    {
+        tnPorts(m_app_db.get(), m_portsOrch.get());
+        setUpNhgPort(m_portsOrch.get());
+        setUpNhg(m_portsOrch.get());
+        gL2NhgOrch->m_nhg_nh["536870913"].oid = 0x5000000000abcULL;
+        gL2NhgOrch->m_nhg_nh["536870913"].is_active = true;
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+        NeighborEntry neighbor(TN_IP, string(VLAN40));
+
+        auto consumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor(APP_VXLAN_FDB_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({ string(VLAN40) + ":" + TN_MAC, SET_COMMAND, {
+            { "vni", "40" }, { "type", "dynamic" }, { "nexthop_group", "536870913" } } });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        ASSERT_EQ(tnMacBridgePort(m_portsOrch.get(), TN_MAC), m_portsOrch->m_portList[NHG_REMOTE].m_bridge_port_id);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry).WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        learnNeighbor(m_app_db.get(), VLAN40, TN_IP, TN_MAC);
+        ASSERT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+
+        entries.clear();
+        entries.push_back({ string(VLAN40) + ":" + TN_MAC, DEL_COMMAND, {
+            { "vni", "40" }, { "type", "dynamic" }, { "nexthop_group", "536870913" } } });
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        ASSERT_EQ(tnMacBridgePort(m_portsOrch.get(), TN_MAC), SAI_NULL_OBJECT_ID);
+        EXPECT_TRUE(gNeighOrch->m_neighborToRefresh.empty());
+        EXPECT_TRUE(gNeighOrch->isHwConfigured(neighbor));
+    }
+
     TEST_F(VxlanFdbOrchTest, DISABLED_RemoteMacLearnAddDeleteForNhg)
     {
         // TODO: Enable once L2NhgOrch test setup covers the required
         // nexthop-group/VTEP dependencies. Do not use GTEST_SKIP here:
         // the automake/gtest harness treats runtime skipped tests as
         // non-passing in Azure.
+    }
+
+    static int bridge_port_set_calls;
+
+    static sai_status_t _ut_count_bridge_port_set(
+        _In_ sai_object_id_t bridge_port_id,
+        _In_ const sai_attribute_t *attr)
+    {
+        bridge_port_set_calls++;
+        /* Stops removeBridgePort at its first SAI call: the test only checks it is reached. */
+        return SAI_STATUS_INSUFFICIENT_RESOURCES;
+    }
+
+    TEST_F(VxlanFdbOrchTest, L2NhgDeleteWaitsForItsRemoteMacs)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        m_portsOrch.get()->addExistingData(&portTable);
+        static_cast<Orch *>(m_portsOrch.get())->doTask();
+
+        setUpVlan(m_portsOrch.get());
+        setUpPort(m_portsOrch.get());
+        setUpVlanMember(m_portsOrch.get());
+        setUpNhgPort(m_portsOrch.get());
+        setUpNhg(m_portsOrch.get());
+        const string nhg = "536870913";
+        gL2NhgOrch->m_nhg_nh[nhg].oid = 0x5000000000abcULL;
+        gL2NhgOrch->m_nhg_nh[nhg].is_active = true;
+        const sai_object_id_t nhg_bridge_port = m_portsOrch->m_portList[NHG_REMOTE].m_bridge_port_id;
+
+        const string mac_key = string(VLAN40) + ":00:11:01:00:00:2e";
+        const vector<FieldValueTuple> mac_fvs = {
+            { "vni", "40" }, { "type", "dynamic" }, { "nexthop_group", nhg }
+        };
+        Table vxlanFdbTable = Table(m_app_db.get(), APP_VXLAN_FDB_TABLE_NAME);
+        vxlanFdbTable.set(mac_key, mac_fvs);
+        gFdbOrch->addExistingData(&vxlanFdbTable);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        ASSERT_EQ(m_portsOrch->m_portList[NHG_REMOTE].m_fdb_count, 1);
+
+        sai_bridge_api_t ut_bridge_api = *sai_bridge_api;
+        struct BridgeApiRestore
+        {
+            sai_bridge_api_t *saved;
+            ~BridgeApiRestore() { sai_bridge_api = saved; }
+        } restore_bridge_api{ sai_bridge_api };
+        ut_bridge_api.set_bridge_port_attribute = _ut_count_bridge_port_set;
+        sai_bridge_api = &ut_bridge_api;
+        bridge_port_set_calls = 0;
+
+        /* The group's delete is consumed before its remote MAC's: it waits, bridge port untouched. */
+        auto nhgConsumer = dynamic_cast<Consumer *>(gL2NhgOrch->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+        nhgConsumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{ { nhg, DEL_COMMAND, {} } });
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+        EXPECT_EQ(bridge_port_set_calls, 0);
+        EXPECT_EQ(nhgConsumer->m_toSync.size(), 1);
+        EXPECT_EQ(gL2NhgOrch->m_nhg_nh.count(nhg), 1);
+        EXPECT_EQ(m_portsOrch->m_portList[NHG_REMOTE].m_bridge_port_id, nhg_bridge_port);
+
+        auto fdbConsumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor(APP_VXLAN_FDB_TABLE_NAME));
+        fdbConsumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{ { mac_key, DEL_COMMAND, mac_fvs } });
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        ASSERT_EQ(m_portsOrch->m_portList[NHG_REMOTE].m_fdb_count, 0);
+
+        /* With the MAC gone the retried delete goes on to remove the bridge port. */
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+        EXPECT_EQ(bridge_port_set_calls, 1);
+
+        nhgConsumer->m_toSync.clear();
+    }
+
+    TEST_F(VxlanFdbOrchTest, L2NhgSetAfterADeferredDeleteKeepsTheGroup)
+    {
+        Table portTable = Table(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        m_portsOrch.get()->addExistingData(&portTable);
+        static_cast<Orch *>(m_portsOrch.get())->doTask();
+
+        setUpVlan(m_portsOrch.get());
+        setUpPort(m_portsOrch.get());
+        setUpVlanMember(m_portsOrch.get());
+        setUpNhgPort(m_portsOrch.get());
+        setUpNhg(m_portsOrch.get());
+        const string nhg = "536870913";
+        gL2NhgOrch->m_nhg_nh[nhg].oid = 0x5000000000abcULL;
+        gL2NhgOrch->m_nhg_nh[nhg].is_active = true;
+        const sai_object_id_t nhg_bridge_port = m_portsOrch->m_portList[NHG_REMOTE].m_bridge_port_id;
+
+        const string mac_key = string(VLAN40) + ":00:11:01:00:00:2e";
+        const vector<FieldValueTuple> mac_fvs = {
+            { "vni", "40" }, { "type", "dynamic" }, { "nexthop_group", nhg }
+        };
+        Table vxlanFdbTable = Table(m_app_db.get(), APP_VXLAN_FDB_TABLE_NAME);
+        vxlanFdbTable.set(mac_key, mac_fvs);
+        gFdbOrch->addExistingData(&vxlanFdbTable);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        ASSERT_EQ(m_portsOrch->m_portList[NHG_REMOTE].m_fdb_count, 1);
+
+        sai_bridge_api_t ut_bridge_api = *sai_bridge_api;
+        struct BridgeApiRestore
+        {
+            sai_bridge_api_t *saved;
+            ~BridgeApiRestore() { sai_bridge_api = saved; }
+        } restore_bridge_api{ sai_bridge_api };
+        ut_bridge_api.set_bridge_port_attribute = _ut_count_bridge_port_set;
+        sai_bridge_api = &ut_bridge_api;
+        bridge_port_set_calls = 0;
+
+        /* The group is set again while its delete waits for the MAC: the delete is dropped. */
+        auto nhgConsumer = dynamic_cast<Consumer *>(gL2NhgOrch->getExecutor(APP_L2_NEXTHOP_GROUP_TABLE_NAME));
+        nhgConsumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{ { nhg, DEL_COMMAND, {} } });
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+        ASSERT_EQ(nhgConsumer->m_toSync.size(), 1);
+        nhgConsumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{ { nhg, SET_COMMAND, { { "nexthop_group", "" } } } });
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+        EXPECT_TRUE(nhgConsumer->m_toSync.empty());
+        EXPECT_EQ(gL2NhgOrch->m_nhg_nh.count(nhg), 1);
+
+        /* The MAC going no longer takes the group with it. */
+        auto fdbConsumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor(APP_VXLAN_FDB_TABLE_NAME));
+        fdbConsumer->addToSync(std::deque<KeyOpFieldsValuesTuple>{ { mac_key, DEL_COMMAND, mac_fvs } });
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        static_cast<Orch *>(gL2NhgOrch)->doTask();
+        EXPECT_EQ(bridge_port_set_calls, 0);
+        EXPECT_EQ(gL2NhgOrch->m_nhg_nh.count(nhg), 1);
+        EXPECT_EQ(m_portsOrch->m_portList[NHG_REMOTE].m_bridge_port_id, nhg_bridge_port);
     }
 
     /* Test Consolidated Flush Per Vlan and Per Port */
@@ -1660,6 +3281,72 @@ namespace fdborch_vxlan_ut
 
         // Verify state DB cleared
         ASSERT_EQ(gFdbOrch->m_fdbStateTable.hget("Vlan40:aa:bb:cc:dd:ee:60", "port", port), false);
+    }
+
+    TEST_F(VxlanFdbOrchTest, FpmModeAgeoutRequestsNeighborResolve)
+    {
+        /* The age-out refresh is the same in both MAC sync modes: zebra does
+         * not probe a host whose local MAC aged out. */
+        Table fdbSync(m_config_db.get(), "FDB_SYNC");
+        fdbSync.set("global", {{"mac_sync_mode", "fpm"}});
+        Table deviceMetadata(m_config_db.get(), CFG_DEVICE_METADATA_TABLE_NAME);
+        deviceMetadata.set("localhost", {{"subtype", "L3EvpnMH"}});
+
+        Table portTable(m_app_db.get(), APP_PORT_TABLE_NAME);
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", {{"count", to_string(ports.size())}});
+        portTable.set("PortInitDone", {{"lanes", "0"}});
+        m_portsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(m_portsOrch.get())->doTask();
+
+        setUpVlan(m_portsOrch.get());
+        setUpPort(m_portsOrch.get());
+        setUpVlanMember(m_portsOrch.get());
+        ASSERT_TRUE(gIntfsOrch->setIntf(VLAN40));
+
+        const string ip = "100.1.1.61";
+        const string mac = "aa:bb:cc:dd:ee:61";
+        const string resolveKey = string(VLAN40) + ":" + ip;
+        Table resolveTable(m_app_db.get(), APP_NEIGH_RESOLVE_TABLE_NAME);
+        resolveTable.del(resolveKey);
+
+        EXPECT_CALL(*mock_sai_neighbor_api, create_neighbor_entry)
+            .WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        learnNeighbor(m_app_db.get(), VLAN40, ip, mac);
+
+        /* Built after the configuration, so it starts in fpm mode. */
+        vector<table_name_with_pri_t> app_fdb_tables = {
+            { APP_FDB_TABLE_NAME, FdbOrch::fdborch_pri }
+        };
+        TableConnector stateDbFdb(m_state_db.get(), STATE_FDB_TABLE_NAME);
+        TableConnector stateMclagDbFdb(m_state_db.get(), STATE_MCLAG_REMOTE_FDB_TABLE_NAME);
+        FdbOrch *fixtureFdbOrch = gFdbOrch;
+        auto *fdbOrch = new FdbOrch(m_app_db.get(), app_fdb_tables, stateDbFdb, stateMclagDbFdb,
+                                    m_portsOrch.get(), m_config_db.get());
+
+        vector<uint8_t> macAddr = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x61};
+        triggerUpdate(fdbOrch, SAI_FDB_EVENT_LEARNED, macAddr,
+                      m_portsOrch->m_portList[ETH0].m_bridge_port_id,
+                      m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid);
+
+        triggerUpdate(fdbOrch, SAI_FDB_EVENT_AGED, macAddr,
+                      m_portsOrch->m_portList[ETH0].m_bridge_port_id,
+                      m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid);
+
+        string value;
+        EXPECT_TRUE(resolveTable.hget(resolveKey, "mac", value));
+        EXPECT_EQ(value, mac);
+
+        fdbOrch->detachObservers();
+        delete fdbOrch;
+        gFdbOrch = fixtureFdbOrch;
+        resolveTable.del(resolveKey);
+        fdbSync.del("global");
+        deviceMetadata.del("localhost");
     }
 
     TEST_F(VxlanFdbOrchTest, FdbMoveEvent)
@@ -4241,6 +5928,447 @@ namespace fdborch_vxlan_ut
                       m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid);
 
         ASSERT_EQ(m_portsOrch->m_portList[VLAN40].m_fdb_count, 1);
+    }
+
+    /* Vlan40 with Ethernet0 and the tunnel port as members */
+    void setUpLocalAndTunnelMembers(DBConnector *appDb, PortsOrch *portsOrch)
+    {
+        Table portTable = Table(appDb, APP_PORT_TABLE_NAME);
+        auto ports = ut_helper::getInitialSaiPorts();
+        for (const auto &it : ports)
+        {
+            portTable.set(it.first, it.second);
+        }
+        portTable.set("PortConfigDone", { { "count", to_string(ports.size()) } });
+        portTable.set("PortInitDone", { { "lanes", "0" } });
+        portsOrch->addExistingData(&portTable);
+        static_cast<Orch *>(portsOrch)->doTask();
+
+        setUpVlan(portsOrch);
+        setUpPort(portsOrch);
+        setUpVlanMember(portsOrch);
+        setUpVxlanPort(portsOrch);
+        setUpVxlanMember(portsOrch);
+    }
+
+    const sai_attribute_t *findFdbAttr(const vector<sai_attribute_t> &attrs, sai_attr_id_t id)
+    {
+        for (const auto &attr : attrs)
+        {
+            if (attr.id == id)
+            {
+                return &attr;
+            }
+        }
+        return nullptr;
+    }
+
+    /*
+     * A MAC learned on Ethernet0 is replaced by a remote MAC of the given type, and the
+     * SAI's AGED event for the removed local entry is delivered after the remote entry
+     * exists. The remote entry must stay, and the only entry given to the SAI is the
+     * remote one.
+     */
+    void staleAgeAfterLocalToRemote(DBConnector *appDb, PortsOrch *portsOrch, const string &type)
+    {
+        setUpLocalAndTunnelMembers(appDb, portsOrch);
+
+        const sai_object_id_t local_bp = portsOrch->m_portList[ETH0].m_bridge_port_id;
+        const sai_object_id_t tunnel_bp = portsOrch->m_portList[VXLAN_REMOTE].m_bridge_port_id;
+        const sai_object_id_t vlan_oid = portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        ASSERT_NE(local_bp, tunnel_bp);
+
+        vector<vector<sai_attribute_t>> created;
+        EXPECT_CALL(*mock_sai_fdb_api, create_fdb_entry(_, _, _))
+            .WillRepeatedly(testing::Invoke(
+                [&](const sai_fdb_entry_t *, uint32_t attr_count, const sai_attribute_t *attr_list) {
+                    created.emplace_back(attr_list, attr_list + attr_count);
+                    return SAI_STATUS_SUCCESS;
+                }));
+        EXPECT_CALL(*mock_sai_fdb_api, remove_fdb_entry(_))
+            .WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+
+        vector<uint8_t> mac_addr = {0x7c, 0xfe, 0x90, 0x12, 0x22, 0xec};
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_LEARNED, mac_addr, local_bp, vlan_oid);
+        ASSERT_EQ(portsOrch->m_portList[ETH0].m_fdb_count, 1);
+
+        Table vxlanFdbTable = Table(appDb, APP_VXLAN_FDB_TABLE_NAME);
+        vxlanFdbTable.set("Vlan40:7c:fe:90:12:22:ec", {
+            {"vni", "40"},
+            {"type", type},
+            {"remote_vtep", "1.1.1.1"}
+        });
+        gFdbOrch->addExistingData(&vxlanFdbTable);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+
+        FdbEntry key;
+        key.mac = MacAddress("7c:fe:90:12:22:ec");
+        key.bv_id = vlan_oid;
+        ASSERT_EQ(gFdbOrch->m_entries.count(key), 1);
+        ASSERT_EQ(gFdbOrch->m_entries[key].bridge_port_id, tunnel_bp);
+        ASSERT_EQ(created.size(), 1);
+
+        /* The AGED event of the removed local entry arrives now */
+        created.clear();
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_AGED, mac_addr, local_bp, vlan_oid);
+
+        ASSERT_EQ(gFdbOrch->m_entries.count(key), 1);
+        EXPECT_EQ(gFdbOrch->m_entries[key].bridge_port_id, tunnel_bp);
+        EXPECT_EQ(gFdbOrch->m_entries[key].origin, FDB_ORIGIN_VXLAN_ADVERTIZED);
+        EXPECT_EQ(gFdbOrch->m_entries[key].type, type);
+        EXPECT_EQ(portsOrch->m_portList[VLAN40].m_fdb_count, 1);
+        EXPECT_EQ(portsOrch->m_portList[VXLAN_REMOTE].m_fdb_count, 1);
+        EXPECT_EQ(portsOrch->m_portList[ETH0].m_fdb_count, 0);
+
+        /* Nothing is created on the old local port; the remote entry goes back whole */
+        ASSERT_EQ(created.size(), 1);
+        auto bp_attr = findFdbAttr(created[0], SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID);
+        ASSERT_NE(bp_attr, nullptr);
+        EXPECT_EQ(bp_attr->value.oid, tunnel_bp);
+        auto type_attr = findFdbAttr(created[0], SAI_FDB_ENTRY_ATTR_TYPE);
+        ASSERT_NE(type_attr, nullptr);
+        EXPECT_EQ(type_attr->value.s32, SAI_FDB_ENTRY_TYPE_STATIC);
+        auto ip_attr = findFdbAttr(created[0], SAI_FDB_ENTRY_ATTR_ENDPOINT_IP);
+        ASSERT_NE(ip_attr, nullptr);
+        EXPECT_EQ(ip_attr->value.ipaddr.addr_family, SAI_IP_ADDR_FAMILY_IPV4);
+        EXPECT_EQ(ip_attr->value.ipaddr.addr.ip4, IpAddress("1.1.1.1").getV4Addr());
+
+        /* The remote MAC can still be withdrawn */
+        EXPECT_CALL(*mock_sai_fdb_api, remove_fdb_entry(_))
+            .WillOnce(testing::Return(SAI_STATUS_SUCCESS));
+        auto consumer = dynamic_cast<Consumer *>(gFdbOrch->getExecutor(APP_VXLAN_FDB_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"Vlan40:7c:fe:90:12:22:ec", "DEL", {
+            {"vni", "40"},
+            {"type", type},
+            {"remote_vtep", "1.1.1.1"}
+        }});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        EXPECT_EQ(gFdbOrch->m_entries.count(key), 0);
+        EXPECT_EQ(portsOrch->m_portList[VLAN40].m_fdb_count, 0);
+    }
+
+    TEST_F(VxlanFdbOrchTest, StaleAgeAfterLocalToRemoteStaticKeepsRemoteMac)
+    {
+        staleAgeAfterLocalToRemote(m_app_db.get(), m_portsOrch.get(), "static");
+    }
+
+    TEST_F(VxlanFdbOrchTest, StaleAgeAfterLocalToRemoteDynamicKeepsRemoteMac)
+    {
+        staleAgeAfterLocalToRemote(m_app_db.get(), m_portsOrch.get(), "dynamic");
+    }
+
+    /* An AGED event on another bridge port still removes a learned entry */
+    TEST_F(VxlanFdbOrchTest, AgeOnOtherBridgePortRemovesLearnedMac)
+    {
+        setUpLocalAndTunnelMembers(m_app_db.get(), m_portsOrch.get());
+
+        const sai_object_id_t vlan_oid = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        EXPECT_CALL(*mock_sai_fdb_api, create_fdb_entry(_, _, _)).Times(0);
+        EXPECT_CALL(*mock_sai_fdb_api, remove_fdb_entry(_)).Times(0);
+
+        vector<uint8_t> mac_addr = {0x7c, 0xfe, 0x90, 0x12, 0x22, 0xed};
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_LEARNED, mac_addr,
+                      m_portsOrch->m_portList[ETH0].m_bridge_port_id, vlan_oid);
+        ASSERT_EQ(m_portsOrch->m_portList[VLAN40].m_fdb_count, 1);
+
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_AGED, mac_addr,
+                      m_portsOrch->m_portList[VXLAN_REMOTE].m_bridge_port_id, vlan_oid);
+
+        FdbEntry key;
+        key.mac = MacAddress("7c:fe:90:12:22:ed");
+        key.bv_id = vlan_oid;
+        EXPECT_EQ(gFdbOrch->m_entries.count(key), 0);
+        EXPECT_EQ(m_portsOrch->m_portList[VLAN40].m_fdb_count, 0);
+        EXPECT_EQ(m_portsOrch->m_portList[ETH0].m_fdb_count, 0);
+    }
+
+    /* A provisioned static MAC that the SAI reports as aged goes back on its own port */
+    TEST_F(VxlanFdbOrchTest, AgeOfStaticMacReAddsItOnItsPort)
+    {
+        setUpLocalAndTunnelMembers(m_app_db.get(), m_portsOrch.get());
+
+        const sai_object_id_t local_bp = m_portsOrch->m_portList[ETH0].m_bridge_port_id;
+        const sai_object_id_t vlan_oid = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+
+        vector<vector<sai_attribute_t>> created;
+        EXPECT_CALL(*mock_sai_fdb_api, create_fdb_entry(_, _, _))
+            .WillRepeatedly(testing::Invoke(
+                [&](const sai_fdb_entry_t *, uint32_t attr_count, const sai_attribute_t *attr_list) {
+                    created.emplace_back(attr_list, attr_list + attr_count);
+                    return SAI_STATUS_SUCCESS;
+                }));
+
+        Table fdbTable = Table(m_app_db.get(), APP_FDB_TABLE_NAME);
+        fdbTable.set("Vlan40:7c:fe:90:12:22:ee", {
+            {"port", ETH0},
+            {"type", "static"}
+        });
+        gFdbOrch->addExistingData(&fdbTable);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        ASSERT_EQ(created.size(), 1);
+
+        created.clear();
+        vector<uint8_t> mac_addr = {0x7c, 0xfe, 0x90, 0x12, 0x22, 0xee};
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_AGED, mac_addr, local_bp, vlan_oid);
+
+        ASSERT_EQ(created.size(), 1);
+        auto bp_attr = findFdbAttr(created[0], SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID);
+        ASSERT_NE(bp_attr, nullptr);
+        EXPECT_EQ(bp_attr->value.oid, local_bp);
+        EXPECT_EQ(findFdbAttr(created[0], SAI_FDB_ENTRY_ATTR_ENDPOINT_IP), nullptr);
+        EXPECT_EQ(m_portsOrch->m_portList[VLAN40].m_fdb_count, 1);
+    }
+
+    vector<sai_attr_id_t> fdbSetAttrIds;
+
+    sai_status_t recordFdbSet(const sai_fdb_entry_t *, const sai_attribute_t *attr)
+    {
+        fdbSetAttrIds.push_back(attr->id);
+        return SAI_STATUS_SUCCESS;
+    }
+
+    /*
+     * A remote MAC that may move is replaced by a provisioned dynamic MAC on Ethernet0.
+     * ALLOW_MAC_MOVE is valid only on a static entry, so it is set before the type
+     * turns dynamic.
+     */
+    TEST_F(VxlanFdbOrchTest, RemoteToLocalRowClearsMacMoveBeforeTypeTurnsDynamic)
+    {
+        setUpLocalAndTunnelMembers(m_app_db.get(), m_portsOrch.get());
+
+        Table vxlanFdbTable = Table(m_app_db.get(), APP_VXLAN_FDB_TABLE_NAME);
+        vxlanFdbTable.set("Vlan40:7c:fe:90:12:22:ef", {
+            {"vni", "40"},
+            {"type", "dynamic"},
+            {"remote_vtep", "1.1.1.1"}
+        });
+        gFdbOrch->addExistingData(&vxlanFdbTable);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+
+        FdbEntry key;
+        key.mac = MacAddress("7c:fe:90:12:22:ef");
+        key.bv_id = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        ASSERT_EQ(gFdbOrch->m_entries.count(key), 1);
+
+        fdbSetAttrIds.clear();
+        auto saved_set = sai_fdb_api->set_fdb_entry_attribute;
+        sai_fdb_api->set_fdb_entry_attribute = recordFdbSet;
+
+        Table fdbTable = Table(m_app_db.get(), APP_FDB_TABLE_NAME);
+        fdbTable.set("Vlan40:7c:fe:90:12:22:ef", {
+            {"port", ETH0},
+            {"type", "dynamic"}
+        });
+        gFdbOrch->addExistingData(&fdbTable);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+
+        sai_fdb_api->set_fdb_entry_attribute = saved_set;
+
+        ASSERT_EQ(gFdbOrch->m_entries.count(key), 1);
+        EXPECT_EQ(gFdbOrch->m_entries[key].bridge_port_id, m_portsOrch->m_portList[ETH0].m_bridge_port_id);
+        EXPECT_EQ(gFdbOrch->m_entries[key].type, "dynamic");
+
+        auto move_it = std::find(fdbSetAttrIds.begin(), fdbSetAttrIds.end(), SAI_FDB_ENTRY_ATTR_ALLOW_MAC_MOVE);
+        auto type_it = std::find(fdbSetAttrIds.begin(), fdbSetAttrIds.end(), SAI_FDB_ENTRY_ATTR_TYPE);
+        ASSERT_NE(move_it, fdbSetAttrIds.end());
+        ASSERT_NE(type_it, fdbSetAttrIds.end());
+        EXPECT_LT(move_it - fdbSetAttrIds.begin(), type_it - fdbSetAttrIds.begin());
+    }
+
+    /*
+     * A MAC learned on Ethernet4 is also advertised by the ES peer on the same port (C+D).
+     * A stale AGED event that carries Ethernet0, as one left from an earlier move would,
+     * turns it into C on Ethernet4, where orchagent keeps it, and lets it move again.
+     */
+    TEST_F(VxlanFdbOrchTest, StaleAgeOfControlLearnedMacReAddsItOnItsPort)
+    {
+        setUpLocalAndTunnelMembers(m_app_db.get(), m_portsOrch.get());
+
+        const string eth4 = "Ethernet4";
+        const sai_object_id_t eth4_bp = 0x3a000000002c36;
+        m_portsOrch->m_portList[eth4].m_bridge_port_id = eth4_bp;
+        m_portsOrch->m_portList[eth4].m_oper_status = SAI_PORT_OPER_STATUS_UP;
+        m_portsOrch->saiOidToAlias[eth4_bp] = eth4;
+        m_portsOrch->m_portList[VLAN40].m_members.insert(eth4);
+
+        const sai_object_id_t eth0_bp = m_portsOrch->m_portList[ETH0].m_bridge_port_id;
+        const sai_object_id_t vlan_oid = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        ASSERT_NE(eth0_bp, eth4_bp);
+
+        vector<vector<sai_attribute_t>> created;
+        EXPECT_CALL(*mock_sai_fdb_api, create_fdb_entry(_, _, _))
+            .WillRepeatedly(testing::Invoke(
+                [&](const sai_fdb_entry_t *, uint32_t attr_count, const sai_attribute_t *attr_list) {
+                    created.emplace_back(attr_list, attr_list + attr_count);
+                    return SAI_STATUS_SUCCESS;
+                }));
+        EXPECT_CALL(*mock_sai_fdb_api, remove_fdb_entry(_)).Times(0);
+
+        vector<uint8_t> mac_addr = {0x7c, 0xfe, 0x90, 0x12, 0x22, 0xf0};
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_LEARNED, mac_addr, eth4_bp, vlan_oid);
+
+        Table vxlanFdbTable = Table(m_app_db.get(), APP_VXLAN_FDB_TABLE_NAME);
+        vxlanFdbTable.set("Vlan40:7c:fe:90:12:22:f0", {
+            {"vni", "40"},
+            {"type", "dynamic"},
+            {"ifname", eth4}
+        });
+        gFdbOrch->addExistingData(&vxlanFdbTable);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+
+        FdbEntry key;
+        key.mac = MacAddress("7c:fe:90:12:22:f0");
+        key.bv_id = vlan_oid;
+        ASSERT_EQ(gFdbOrch->m_entries.count(key), 1);
+        ASSERT_EQ(gFdbOrch->m_entries[key].type, "dynamic_control_learn");
+        ASSERT_EQ(gFdbOrch->m_entries[key].bridge_port_id, eth4_bp);
+        ASSERT_TRUE(created.empty());
+
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_AGED, mac_addr, eth0_bp, vlan_oid);
+
+        ASSERT_EQ(gFdbOrch->m_entries.count(key), 1);
+        EXPECT_EQ(gFdbOrch->m_entries[key].type, "dynamic");
+        EXPECT_EQ(gFdbOrch->m_entries[key].origin, FDB_ORIGIN_VXLAN_ADVERTIZED);
+        EXPECT_EQ(gFdbOrch->m_entries[key].bridge_port_id, eth4_bp);
+
+        ASSERT_EQ(created.size(), 1);
+        auto bp_attr = findFdbAttr(created[0], SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID);
+        ASSERT_NE(bp_attr, nullptr);
+        EXPECT_EQ(bp_attr->value.oid, eth4_bp);
+        auto move_attr = findFdbAttr(created[0], SAI_FDB_ENTRY_ATTR_ALLOW_MAC_MOVE);
+        ASSERT_NE(move_attr, nullptr);
+        EXPECT_TRUE(move_attr->value.booldata);
+        EXPECT_TRUE(gFdbOrch->m_entries[key].allow_mac_move);
+    }
+
+    /* A static MAC that drops, such as a port access control entry, still drops once re-added */
+    TEST_F(VxlanFdbOrchTest, AgeOfDiscardStaticMacKeepsDrop)
+    {
+        setUpLocalAndTunnelMembers(m_app_db.get(), m_portsOrch.get());
+
+        const sai_object_id_t local_bp = m_portsOrch->m_portList[ETH0].m_bridge_port_id;
+        const sai_object_id_t vlan_oid = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+
+        vector<vector<sai_attribute_t>> created;
+        EXPECT_CALL(*mock_sai_fdb_api, create_fdb_entry(_, _, _))
+            .WillRepeatedly(testing::Invoke(
+                [&](const sai_fdb_entry_t *, uint32_t attr_count, const sai_attribute_t *attr_list) {
+                    created.emplace_back(attr_list, attr_list + attr_count);
+                    return SAI_STATUS_SUCCESS;
+                }));
+
+        Table fdbTable = Table(m_app_db.get(), APP_FDB_TABLE_NAME);
+        fdbTable.set("Vlan40:7c:fe:90:12:22:f1", {
+            {"port", ETH0},
+            {"type", "static"},
+            {"discard", "true"}
+        });
+        gFdbOrch->addExistingData(&fdbTable);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+        ASSERT_EQ(created.size(), 1);
+
+        created.clear();
+        vector<uint8_t> mac_addr = {0x7c, 0xfe, 0x90, 0x12, 0x22, 0xf1};
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_AGED, mac_addr, local_bp, vlan_oid);
+
+        ASSERT_EQ(created.size(), 1);
+        auto action_attr = findFdbAttr(created[0], SAI_FDB_ENTRY_ATTR_PACKET_ACTION);
+        ASSERT_NE(action_attr, nullptr);
+        EXPECT_EQ(action_attr->value.s32, SAI_PACKET_ACTION_DROP);
+
+        /* Aged while its port is out of the VLAN, it is saved with the same action */
+        created.clear();
+        m_portsOrch->m_portList[VLAN40].m_members.erase(ETH0);
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_AGED, mac_addr, local_bp, vlan_oid);
+
+        EXPECT_TRUE(created.empty());
+        ASSERT_EQ(gFdbOrch->saved_fdb_entries[ETH0].size(), 1);
+        EXPECT_EQ(gFdbOrch->saved_fdb_entries[ETH0][0].fdbData.discard, "true");
+    }
+
+    /*
+     * A stale AGED event arrives on a bridge port that still exists, but the bridge port the
+     * entry is stored on is gone. A static, a remote and a C+D MAC are then neither added back
+     * nor saved under the event's port.
+     */
+    TEST_F(VxlanFdbOrchTest, StaleAgeOnRemovedStoredBridgePortSkipsReAdd)
+    {
+        setUpLocalAndTunnelMembers(m_app_db.get(), m_portsOrch.get());
+
+        const string eth4 = "Ethernet4";
+        const sai_object_id_t eth4_bp = 0x3a000000002c36;
+        m_portsOrch->m_portList[eth4].m_bridge_port_id = eth4_bp;
+        m_portsOrch->m_portList[eth4].m_oper_status = SAI_PORT_OPER_STATUS_UP;
+        m_portsOrch->saiOidToAlias[eth4_bp] = eth4;
+        m_portsOrch->m_portList[VLAN40].m_members.insert(eth4);
+
+        /* The port the stale events carry; not a VLAN member, so a static MAC would be saved under it */
+        const string eth8 = "Ethernet8";
+        const sai_object_id_t eth8_bp = 0x3a000000002c37;
+        m_portsOrch->m_portList[eth8].m_bridge_port_id = eth8_bp;
+        m_portsOrch->saiOidToAlias[eth8_bp] = eth8;
+
+        const sai_object_id_t local_bp = m_portsOrch->m_portList[ETH0].m_bridge_port_id;
+        const sai_object_id_t tunnel_bp = m_portsOrch->m_portList[VXLAN_REMOTE].m_bridge_port_id;
+        const sai_object_id_t vlan_oid = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+
+        vector<vector<sai_attribute_t>> created;
+        EXPECT_CALL(*mock_sai_fdb_api, create_fdb_entry(_, _, _))
+            .WillRepeatedly(testing::Invoke(
+                [&](const sai_fdb_entry_t *, uint32_t attr_count, const sai_attribute_t *attr_list) {
+                    created.emplace_back(attr_list, attr_list + attr_count);
+                    return SAI_STATUS_SUCCESS;
+                }));
+        EXPECT_CALL(*mock_sai_fdb_api, remove_fdb_entry(_)).Times(0);
+
+        Table fdbTable = Table(m_app_db.get(), APP_FDB_TABLE_NAME);
+        fdbTable.set("Vlan40:7c:fe:90:12:22:f2", {
+            {"port", ETH0},
+            {"type", "static"}
+        });
+        gFdbOrch->addExistingData(&fdbTable);
+
+        vector<uint8_t> cd_mac = {0x7c, 0xfe, 0x90, 0x12, 0x22, 0xf4};
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_LEARNED, cd_mac, eth4_bp, vlan_oid);
+
+        Table vxlanFdbTable = Table(m_app_db.get(), APP_VXLAN_FDB_TABLE_NAME);
+        vxlanFdbTable.set("Vlan40:7c:fe:90:12:22:f3", {
+            {"vni", "40"},
+            {"type", "dynamic"},
+            {"remote_vtep", "1.1.1.1"}
+        });
+        vxlanFdbTable.set("Vlan40:7c:fe:90:12:22:f4", {
+            {"vni", "40"},
+            {"type", "dynamic"},
+            {"ifname", eth4}
+        });
+        gFdbOrch->addExistingData(&vxlanFdbTable);
+        static_cast<Orch *>(gFdbOrch)->doTask();
+
+        FdbEntry static_key, remote_key, cd_key;
+        static_key.mac = MacAddress("7c:fe:90:12:22:f2");
+        remote_key.mac = MacAddress("7c:fe:90:12:22:f3");
+        cd_key.mac = MacAddress("7c:fe:90:12:22:f4");
+        static_key.bv_id = remote_key.bv_id = cd_key.bv_id = vlan_oid;
+        ASSERT_EQ(gFdbOrch->m_entries[static_key].bridge_port_id, local_bp);
+        ASSERT_EQ(gFdbOrch->m_entries[remote_key].bridge_port_id, tunnel_bp);
+        ASSERT_EQ(gFdbOrch->m_entries[cd_key].type, "dynamic_control_learn");
+
+        m_portsOrch->saiOidToAlias.erase(local_bp);
+        m_portsOrch->saiOidToAlias.erase(tunnel_bp);
+        m_portsOrch->saiOidToAlias.erase(eth4_bp);
+        created.clear();
+
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_AGED, {0x7c, 0xfe, 0x90, 0x12, 0x22, 0xf2}, eth8_bp, vlan_oid);
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_AGED, {0x7c, 0xfe, 0x90, 0x12, 0x22, 0xf3}, eth8_bp, vlan_oid);
+        triggerUpdate(gFdbOrch, SAI_FDB_EVENT_AGED, cd_mac, eth8_bp, vlan_oid);
+
+        EXPECT_TRUE(created.empty());
+        EXPECT_TRUE(gFdbOrch->saved_fdb_entries[eth8].empty());
+        ASSERT_EQ(gFdbOrch->m_entries.count(cd_key), 1);
+        EXPECT_EQ(gFdbOrch->m_entries[cd_key].type, "dynamic_control_learn");
     }
 
 }

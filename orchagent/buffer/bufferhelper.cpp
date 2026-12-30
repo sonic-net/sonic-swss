@@ -45,6 +45,7 @@ void BufferHelper::parseBufferConfig(IngressBufferProfileListConfig &cfg) const
     {
         auto profList = tokenize(cit->second, ',');
 
+        cfg.profile_list.value.clear();
         cfg.profile_list.value.insert(profList.begin(), profList.end());
         cfg.profile_list.is_set = true;
     }
@@ -59,6 +60,7 @@ void BufferHelper::parseBufferConfig(EgressBufferProfileListConfig &cfg) const
     {
         auto profList = tokenize(cit->second, ',');
 
+        cfg.profile_list.value.clear();
         cfg.profile_list.value.insert(profList.begin(), profList.end());
         cfg.profile_list.is_set = true;
     }

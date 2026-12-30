@@ -419,4 +419,50 @@ namespace flowcounterrouteorch_test
         vrf_consumer->addToSync(entries);
         static_cast<Orch *>(gVrfOrch)->doTask();
     }
+
+    TEST_F(FlowcounterRouteOrchTest, DelayAddVRFMultiplePatterns)
+    {
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        // Setting two route patterns with VRF does not exist
+        auto current_counter_num = num_created_counter;
+        entries.push_back({"Vrf1|1.1.1.0/24", "SET", { {"max_match_count", "10"}}});
+        entries.push_back({"Vrf1|2.2.2.0/24", "SET", { {"max_match_count", "10"}}});
+        auto consumer = dynamic_cast<Consumer *>(gFlowCounterRouteOrch->getExecutor(CFG_FLOW_COUNTER_ROUTE_PATTERN_TABLE_NAME));
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFlowCounterRouteOrch)->doTask();
+        ASSERT_TRUE(num_created_counter - current_counter_num == 0);
+
+        // Create VRF
+        entries.clear();
+        entries.push_back({"Vrf1", "SET", { {"v4", "true"} }});
+        auto vrf_consumer = dynamic_cast<Consumer *>(gVrfOrch->getExecutor(APP_VRF_TABLE_NAME));
+        vrf_consumer->addToSync(entries);
+        static_cast<Orch *>(gVrfOrch)->doTask();
+        ASSERT_TRUE(num_created_counter - current_counter_num == 0);
+
+        // Add one route for each pattern
+        Table routeTable = Table(m_app_db.get(), APP_ROUTE_TABLE_NAME);
+        routeTable.set("Vrf1:1.1.1.1/32", { {"ifname", "Ethernet0" },
+                                            {"nexthop", "10.0.0.2" }});
+        routeTable.set("Vrf1:2.2.2.1/32", { {"ifname", "Ethernet0" },
+                                            {"nexthop", "10.0.0.2" }});
+        gRouteOrch->addExistingData(&routeTable);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        ASSERT_TRUE(num_created_counter - current_counter_num == 2);
+
+        // Deleting route patterns
+        current_counter_num = num_created_counter;
+        entries.clear();
+        entries.push_back({"Vrf1|1.1.1.0/24", "DEL", { {"max_match_count", "10"}}});
+        entries.push_back({"Vrf1|2.2.2.0/24", "DEL", { {"max_match_count", "10"}}});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gFlowCounterRouteOrch)->doTask();
+        ASSERT_TRUE(current_counter_num - num_created_counter == 2);
+
+        // Deleting VRF
+        entries.clear();
+        entries.push_back({"Vrf1", "DEL", { {"v4", "true"} }});
+        vrf_consumer->addToSync(entries);
+        static_cast<Orch *>(gVrfOrch)->doTask();
+    }
 }
