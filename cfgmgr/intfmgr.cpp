@@ -1239,7 +1239,7 @@ bool IntfMgr::doIntfGeneralTask(const vector<string>& keys,
             m_appIntfTableProducer.del(alias);
             pending = m_delPending.emplace(alias, DelPending{chrono::steady_clock::now(), chrono::steady_clock::time_point()}).first;
         }
-        if (!waitRootDeleteConsumed(alias, firstAttempt ? chrono::milliseconds(1000) : chrono::milliseconds(0)))
+        if (!waitRootDeleteConsumed(alias, chrono::milliseconds(firstAttempt && m_delPending.size() == 1 ? 1000 : 0)))
         {
             auto now = chrono::steady_clock::now();
             auto waited = chrono::duration_cast<chrono::seconds>(now - pending->second.published);
@@ -1446,6 +1446,12 @@ void IntfMgr::doTask(Consumer &consumer)
                 if((table_name == CFG_VOQ_INBAND_INTERFACE_TABLE_NAME) &&
                         (op == SET_COMMAND))
                 {
+                    if (m_delPending.count(keys[0]))
+                    {
+                        it++;
+                        continue;
+                    }
+
                     //No further processing needed. Just relay to orchagent
                     m_appIntfTableProducer.set(keys[0], data);
                     m_stateIntfTable.hset(keys[0], "vrf", "");

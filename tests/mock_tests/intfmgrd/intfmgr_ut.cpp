@@ -453,6 +453,12 @@ namespace intfmgr_ut
         EXPECT_FALSE(intfmgr.doIntfGeneralTask({"Ethernet4"}, {{"vrf_name", "Vrf_b"}}, SET_COMMAND));
         EXPECT_FALSE(commandWasIssued(" master "));
 
+        swss::Table inbandTable(m_config_db.get(), CFG_VOQ_INBAND_INTERFACE_TABLE_NAME);
+        inbandTable.set("Ethernet4", {{"inband_type", "port"}});
+        intfmgr.addExistingData(&inbandTable);
+        intfmgr.doTask();
+        EXPECT_EQ(testing_db::getProducerSetCount(APP_INTF_TABLE_NAME), 0u);
+
         mockReply->integer = 0;
         EXPECT_TRUE(intfmgr.doIntfGeneralTask({"Ethernet4"}, {}, DEL_COMMAND));
         EXPECT_TRUE(commandWasIssued("/sbin/ip link set \"Ethernet4\" nomaster"));
