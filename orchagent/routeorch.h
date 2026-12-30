@@ -350,6 +350,8 @@ private:
     unique_ptr<swss::Table> m_stateDefaultRouteTb;
 
     RouteTables m_syncdRoutes;
+    /* Default-VRF full-mask routes removed and recreated in the current batch */
+    std::set<IpPrefix> m_muxTunnelRouteRecreates;
     LabelRouteTables m_syncdLabelRoutes;
     NextHopGroupTable m_syncdNextHopGroups;
     NextHopRouteTable m_nextHops;
