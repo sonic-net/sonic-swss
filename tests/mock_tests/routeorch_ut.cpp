@@ -3206,6 +3206,24 @@ namespace routeorch_test
         ASSERT_EQ(gRouteOrch->getSyncdRouteNhgKey(gVirtualRouterId, IpPrefix("2.2.2.0/24")), NextHopGroupKey());
     }
 
+    TEST_F(RouteOrchTest, NhgOrchDefersNewNextHopOnRemovingInterface)
+    {
+        auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"Ethernet0", "DEL", {}});
+        intfConsumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        ASSERT_TRUE(gIntfsOrch->isIntfChangeInProgress("Ethernet0"));
+
+        auto nhgConsumer = dynamic_cast<Consumer *>(gNhgOrch->getExecutor(APP_NEXTHOP_GROUP_TABLE_NAME));
+        entries.clear();
+        entries.push_back({"group1", "SET", { {"ifname", "Ethernet0,Ethernet0"}, {"nexthop", "10.0.0.2,10.0.0.3"} }});
+        nhgConsumer->addToSync(entries);
+        static_cast<Orch *>(gNhgOrch)->doTask();
+        ASSERT_EQ(nhgConsumer->m_toSync.size(), static_cast<size_t>(1));
+        ASSERT_FALSE(gNhgOrch->hasNhg("group1"));
+    }
+
     TEST_F(RouteOrchTest, IntfsOrchKeepsRifOnSameVrfReAdd)
     {
         auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));

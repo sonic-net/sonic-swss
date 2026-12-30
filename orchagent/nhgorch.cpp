@@ -253,6 +253,25 @@ void NhgOrch::doTask(Consumer& consumer)
                 }
             }
 
+            /* Do not add a next hop on an interface that is being removed */
+            bool intf_removing = false;
+            for (const auto& nh : nhg_key.getNextHops())
+            {
+                if (gIntfsOrch->isIntfChangeInProgress(nh.alias) &&
+                    (nhg_it == m_syncdNextHopGroups.end() || !nhg_it->second.nhg->getNhgKey().contains(nh)))
+                {
+                    SWSS_LOG_INFO("Interface %s is being removed, retry next hop group %s later",
+                            nh.alias.c_str(), index.c_str());
+                    intf_removing = true;
+                    break;
+                }
+            }
+            if (intf_removing)
+            {
+                ++it;
+                continue;
+            }
+
             /* If the group does not exist, create one. */
             if (nhg_it == m_syncdNextHopGroups.end())
             {
