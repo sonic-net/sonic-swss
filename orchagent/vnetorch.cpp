@@ -902,7 +902,7 @@ bool VNetRouteOrch::addNextHopGroup(const string& vnet, const NextHopGroupKey &n
                 it = NextHopKey(it.ip_address, neigh_entry.alias);
             }
         }
-        if (isLocalEp && !gNeighOrch->hasNextHop(it))
+        if (isLocalEp && !gNeighOrch->ensureNextHop(it))
         {
             SWSS_LOG_NOTICE("Next hop %s not found in neighorch, skipping.", it.to_string().c_str());
             continue;
@@ -1186,7 +1186,7 @@ bool VNetRouteOrch::createNextHopGroup(const string& vnet,
                               neigh_entry.alias.c_str());
             }
         }
-        if (isLocalEp && !gNeighOrch->hasNextHop(nexthop))
+        if (isLocalEp && !gNeighOrch->ensureNextHop(nexthop))
         {
             SWSS_LOG_NOTICE("Next hop %s not found in neighorch, skipping.", nexthop.to_string().c_str());
             return false;

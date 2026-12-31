@@ -1555,7 +1555,7 @@ task_process_status Srv6Orch::createUpdateMysidEntry(string my_sid_string, const
         }
 
         nexthop = NextHopKey(adj);
-        if (!m_neighOrch->hasNextHop(nexthop))
+        if (!m_neighOrch->ensureNextHop(nexthop))
         {
             return task_need_retry;
         }
@@ -2722,7 +2722,7 @@ Srv6Orch::MySidTaskResult Srv6Orch::doTaskMySidTable(const KeyOpFieldsValuesTupl
             }
 
             NextHopKey nexthop(adj);
-            if (!m_neighOrch->hasNextHop(nexthop) ||
+            if (!m_neighOrch->ensureNextHop(nexthop) ||
                 m_neighOrch->getNextHopId(nexthop) == SAI_NULL_OBJECT_ID)
             {
                 return {task_need_retry,
