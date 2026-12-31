@@ -24,8 +24,8 @@ bazel_dep(name = "rules_python", version = "1.9.0.sonic.2")
 bazel_dep(name = "rules_rs", version = "0.1.0")
 bazel_dep(name = "rules_shell", version = "0.6.1")
 
-# Keep the generated SAI entry points compatible with the published SAI Redis 0.0.5 interface.
-bazel_dep(name = "sai", version = "1.18.0.sonic.2")
+# Match the SAI version that the selected SAI Redis release declares.
+bazel_dep(name = "sai", version = "1.19.2.sonic.1")
 bazel_dep(name = "tar.bzl", version = "0.10.5.sonic.2")
 bazel_dep(
     name = "sonic-build-infra",
@@ -39,7 +39,7 @@ bazel_dep(
 )
 bazel_dep(
     name = "sonic-sairedis",
-    version = "0.0.5-6b9b254c0d083f3c75e20c61e88e083a7acf0a67",
+    version = "0.0.6-44c165da8dc4e29ccc0da4c055f17fdb02a1b48b",
     repo_name = "sonic_sairedis",
 )
 bazel_dep(
