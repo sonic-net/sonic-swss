@@ -74,7 +74,7 @@ StpOrch *gStpOrch;
 MuxOrch *gMuxOrch;
 IcmpOrch *gIcmpOrch;
 HFTelOrch *gHFTOrch;
-#if SAI_API_VERSION >= SAI_VERSION(1, 18, 1)
+#if SAI_API_VERSION >= SAI_VERSION(1, 18, 0)
 CsigOrch *gCsigOrch;
 #endif
 ShlOrch *gShlOrch;
@@ -937,7 +937,7 @@ bool OrchDaemon::init()
     TwampOrch *twamp_orch = new TwampOrch(confDbTwampTable, stateDbTwampTable, gSwitchOrch, gPortsOrch, vrf_orch);
     m_orchList.push_back(twamp_orch);
 
-#if SAI_API_VERSION >= SAI_VERSION(1, 18, 1)
+#if SAI_API_VERSION >= SAI_VERSION(1, 18, 0)
     const vector<string> csig_tables = {
         CFG_CSIG_PROFILE_TABLE_NAME,
         CFG_CSIG_GLOBAL_TABLE_NAME,

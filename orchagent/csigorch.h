@@ -11,7 +11,7 @@
 #include "portsorch.h"
 #include "switchorch.h"
 
-#if SAI_API_VERSION >= SAI_VERSION(1, 18, 1)
+#if SAI_API_VERSION >= SAI_VERSION(1, 18, 0)
 
 #ifndef CFG_CSIG_PROFILE_TABLE_NAME
 #define CFG_CSIG_PROFILE_TABLE_NAME "CSIG_PROFILE"
@@ -126,11 +126,13 @@ private:
     task_process_status activateProfiles(
         const std::vector<std::string> &names);
     task_process_status deactivateProfiles();
+    void setActiveProfiles(const std::set<std::string> &names);
     task_process_status applyPort(
         const std::string &alias,
         const PortConfig &config);
 
     swss::Table &stateTable(const Consumer &consumer);
+    void publishProfileState(const std::string &name);
     void setState(
         swss::Table &table,
         const std::string &key,

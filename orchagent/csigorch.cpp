@@ -1,6 +1,6 @@
 #include "csigorch.h"
 
-#if SAI_API_VERSION >= SAI_VERSION(1, 18, 1)
+#if SAI_API_VERSION >= SAI_VERSION(1, 18, 0)
 
 #include <algorithm>
 #include <cctype>
@@ -73,6 +73,12 @@ void throwIfRejected(sai_status_t status, const string &what)
         throw invalid_argument("SAI rejected " + what + ": " + sai_serialize_status(status));
     }
 }
+
+class UnsupportedError : public invalid_argument
+{
+public:
+    using invalid_argument::invalid_argument;
+};
 
 string normalize(string value)
 {
@@ -602,19 +608,19 @@ CsigOrch::ProfileSpec CsigOrch::parseProfile(
     if ((spec.type == SAI_TAM_INT_TYPE_CSIG_COMPACT && !m_compactSupported) ||
         (spec.type == SAI_TAM_INT_TYPE_CSIG_WIDE && !m_wideSupported))
     {
-        throw invalid_argument("CSIG tag_type is not supported by this platform");
+        throw UnsupportedError("CSIG tag_type is not supported by this platform");
     }
     if (!signalSupported(spec.signal))
     {
-        throw invalid_argument("CSIG signal_type is not supported by this platform");
+        throw UnsupportedError("CSIG signal_type is not supported by this platform");
     }
     if (isBandwidthSignal(spec.signal) && !intervalSupported(spec.intervalUsec))
     {
-        throw invalid_argument("CSIG bw_time_interval is not supported by this platform");
+        throw UnsupportedError("CSIG bw_time_interval is not supported by this platform");
     }
     if (spec.dBit && !m_dBitSupported)
     {
-        throw invalid_argument("CSIG D-bit update is not supported by this platform");
+        throw UnsupportedError("CSIG D-bit update is not supported by this platform");
     }
     if (spec.type == SAI_TAM_INT_TYPE_CSIG_WIDE)
     {
@@ -749,7 +755,7 @@ task_process_status CsigOrch::setProfile(
     auto current = m_profiles.find(name);
     if (current != m_profiles.end() && current->second.spec == spec)
     {
-        setState(m_profileStateTable, name, "ready");
+        publishProfileState(name);
         return task_process_status::task_success;
     }
     if (current != m_profiles.end() &&
@@ -895,7 +901,7 @@ task_process_status CsigOrch::activateProfiles(const vector<string> &names)
         m_tamRegistered = true;
     }
 
-    m_activeProfiles = set<string>(names.begin(), names.end());
+    setActiveProfiles(set<string>(names.begin(), names.end()));
     return task_process_status::task_success;
 }
 
@@ -903,7 +909,7 @@ task_process_status CsigOrch::deactivateProfiles()
 {
     if (m_tamOid == SAI_NULL_OBJECT_ID)
     {
-        m_activeProfiles.clear();
+        setActiveProfiles({});
         return task_process_status::task_success;
     }
 
@@ -921,8 +927,34 @@ task_process_status CsigOrch::deactivateProfiles()
     }
 
     m_tamOid = SAI_NULL_OBJECT_ID;
-    m_activeProfiles.clear();
+    setActiveProfiles({});
     return task_process_status::task_success;
+}
+
+void CsigOrch::setActiveProfiles(const set<string> &names)
+{
+    const auto previous = m_activeProfiles;
+    m_activeProfiles = names;
+    for (const auto &name : previous)
+    {
+        publishProfileState(name);
+    }
+    for (const auto &name : m_activeProfiles)
+    {
+        publishProfileState(name);
+    }
+}
+
+void CsigOrch::publishProfileState(const string &name)
+{
+    const auto profile = m_profiles.find(name);
+    if (profile == m_profiles.end())
+    {
+        return;
+    }
+    const bool inUse = m_activeProfiles.count(name) != 0 ||
+                       profile->second.aclReferences != 0;
+    setState(m_profileStateTable, name, inUse ? "in-use" : "ready");
 }
 
 task_process_status CsigOrch::setGlobal(
@@ -1263,6 +1295,13 @@ void CsigOrch::doTask(Consumer &consumer)
                     : resetPort(key);
             }
         }
+        catch (const UnsupportedError &error)
+        {
+            SWSS_LOG_WARN("Unsupported %s|%s: %s",
+                          consumer.getTableName().c_str(), key.c_str(), error.what());
+            setState(stateTable(consumer), key, "unsupported", error.what());
+            result = task_process_status::task_invalid_entry;
+        }
         catch (const exception &error)
         {
             SWSS_LOG_ERROR("Failed to process %s|%s: %s",
@@ -1301,6 +1340,7 @@ bool CsigOrch::acquireProfile(const string &name)
         return false;
     }
     ++profile->second.aclReferences;
+    publishProfileState(name);
     return true;
 }
 
@@ -1310,6 +1350,7 @@ void CsigOrch::releaseProfile(const string &name)
     if (profile != m_profiles.end() && profile->second.aclReferences != 0)
     {
         --profile->second.aclReferences;
+        publishProfileState(name);
     }
 }
 

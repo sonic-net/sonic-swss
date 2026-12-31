@@ -12,7 +12,7 @@
 #include "csigorch.h"
 #undef private
 
-#if SAI_API_VERSION >= SAI_VERSION(1, 18, 1)
+#if SAI_API_VERSION >= SAI_VERSION(1, 18, 0)
 
 #include <algorithm>
 #include <map>
@@ -265,6 +265,17 @@ namespace csigorch_test
         cap->get_implemented = false;
         cap->set_implemented = false;
         *status = SAI_STATUS_SUCCESS;
+        return true;
+    }
+
+    bool allButDBitImplemented(sai_object_type_t objectType, sai_attr_id_t attrId,
+                               sai_attr_capability_t *cap, sai_status_t *status)
+    {
+        allAttributesImplemented(objectType, attrId, cap, status);
+        if (objectType == SAI_OBJECT_TYPE_TAM_INT && attrId == SAI_TAM_INT_ATTR_CSIG_D_BIT)
+        {
+            cap->create_implemented = false;
+        }
         return true;
     }
 
@@ -554,13 +565,30 @@ namespace csigorch_test
         EXPECT_EQ(attrs.count(SAI_TAM_INT_ATTR_WIDE_QUANT_BASE_VALUE), 0U);
     }
 
-    TEST_F(CsigOrchTest, ProfileValidationRejectsUnsupportedValues)
+    TEST_F(CsigOrchTest, ProfileOutsideCapabilitiesIsUnsupported)
     {
-        createCsigOrch();
-        const vector<vector<FieldValueTuple>> invalid = {
+        createCsigOrch(allButDBitImplemented);
+        const vector<vector<FieldValueTuple>> unsupported = {
             withField(ABWC_COMPACT, "tag_type", "wide"),
             withField(ABWC_COMPACT, "signal_type", "delay"),
             withField(ABWC_COMPACT, "bw_time_interval", "512"),
+            withField(ABWC_COMPACT, "csig_d_bit", "true"),
+        };
+        for (size_t i = 0; i < unsupported.size(); ++i)
+        {
+            const auto name = "UNSUPPORTED" + to_string(i);
+            apply(CFG_CSIG_PROFILE_TABLE_NAME, name, SET_COMMAND, unsupported[i]);
+            EXPECT_EQ(stateField(STATE_CSIG_PROFILE_TABLE_NAME, name, "status"), "unsupported") << name;
+            EXPECT_FALSE(stateField(STATE_CSIG_PROFILE_TABLE_NAME, name, "reason").empty()) << name;
+        }
+        EXPECT_EQ(pending(CFG_CSIG_PROFILE_TABLE_NAME), 0U);
+        EXPECT_TRUE(g_sai.tamIntOps.empty());
+    }
+
+    TEST_F(CsigOrchTest, ProfileValidationRejectsInvalidValues)
+    {
+        createCsigOrch();
+        const vector<vector<FieldValueTuple>> invalid = {
             withField(ABWC_COMPACT, "quant_bands", "3"),
             withField(ABWC_COMPACT, "quant_band_ranges@", "0-24,26-49,50-74,75-100"),
             withField(ABWC_COMPACT, "quant_band_ranges@", "0-24,25-49,50-74,75-99"),
@@ -657,6 +685,8 @@ namespace csigorch_test
         apply(CFG_CSIG_GLOBAL_TABLE_NAME, "GLOBAL", SET_COMMAND,
               {{"admin_status", "enabled"}, {"profiles@", "ABWC"}});
         EXPECT_EQ(stateField(STATE_CSIG_GLOBAL_TABLE_NAME, "GLOBAL", "status"), "active");
+        EXPECT_EQ(stateField(STATE_CSIG_PROFILE_TABLE_NAME, "ABWC", "status"), "in-use");
+        EXPECT_EQ(stateField(STATE_CSIG_PROFILE_TABLE_NAME, "ABW", "status"), "ready");
         const auto tam = m_csig->m_tamOid;
         ASSERT_EQ(g_sai.tams.count(tam), 1U);
         EXPECT_EQ(g_sai.tamIntLists[tam], vector<sai_object_id_t>({profileOid("ABWC")}));
@@ -672,10 +702,20 @@ namespace csigorch_test
         EXPECT_EQ(stateField(STATE_CSIG_GLOBAL_TABLE_NAME, "GLOBAL", "status"), "active");
         EXPECT_EQ(m_csig->m_tamOid, tam);
         EXPECT_EQ(g_sai.tamIntLists[tam], vector<sai_object_id_t>({profileOid("ABWC"), profileOid("ABW")}));
+        EXPECT_EQ(stateField(STATE_CSIG_PROFILE_TABLE_NAME, "ABWC", "status"), "in-use");
+        EXPECT_EQ(stateField(STATE_CSIG_PROFILE_TABLE_NAME, "ABW", "status"), "in-use");
+
+        // Deselecting a profile returns it to ready.
+        apply(CFG_CSIG_GLOBAL_TABLE_NAME, "GLOBAL", SET_COMMAND,
+              {{"admin_status", "enabled"}, {"profiles@", "ABW"}});
+        EXPECT_EQ(stateField(STATE_CSIG_PROFILE_TABLE_NAME, "ABWC", "status"), "ready");
+        EXPECT_EQ(stateField(STATE_CSIG_PROFILE_TABLE_NAME, "ABW", "status"), "in-use");
 
         apply(CFG_CSIG_GLOBAL_TABLE_NAME, "GLOBAL", SET_COMMAND,
-              {{"admin_status", "disabled"}, {"profiles@", "ABWC,ABW"}});
+              {{"admin_status", "disabled"}, {"profiles@", "ABW"}});
         EXPECT_EQ(stateField(STATE_CSIG_GLOBAL_TABLE_NAME, "GLOBAL", "status"), "disabled");
+        EXPECT_EQ(stateField(STATE_CSIG_PROFILE_TABLE_NAME, "ABWC", "status"), "ready");
+        EXPECT_EQ(stateField(STATE_CSIG_PROFILE_TABLE_NAME, "ABW", "status"), "ready");
         EXPECT_TRUE(g_sai.tams.empty());
         EXPECT_EQ(g_sai.switchTamList, vector<sai_object_id_t>({0x10}));
         EXPECT_NE(profileOid("ABWC"), SAI_NULL_OBJECT_ID);
