@@ -2,8 +2,10 @@
 #define PFC_WATCHDOG_HW_H
 
 #include "pfcwdorch.h"
+#include "observer.h"
 #include "timer.h"
 #include "dbconnector.h"
+#include <memory>
 
 extern "C" {
 #include "sai.h"
@@ -25,12 +27,17 @@ enum class PfcWdRecoveryMode
 // Both DLDR and DLR_INIT select hardware; DLR_INIT alone selects hybrid.
 PfcWdRecoveryMode selectPfcWdRecoveryMode(bool dldrCapable, bool dlrInitCapable);
 
-class PfcWdHwOrch: public PfcWdBaseOrch
+class PfcWdHwOrch: public PfcWdBaseOrch, public Observer
 {
 public:
     PfcWdHwOrch(DBConnector *db, vector<string> &tableNames,
                 const vector<sai_port_stat_t> &portStatIds);
+    static std::unique_ptr<PfcWdHwOrch> createGlobal(DBConnector *db, vector<string> &tableNames,
+                                                     const vector<sai_port_stat_t> &portStatIds);
     virtual ~PfcWdHwOrch(void);
+    static bool supportsGlobalRecovery();
+    void detachObservers() override;
+    void update(SubjectType type, void *context) override;
 
     // Implementation-specific methods
     virtual bool startWdOnPort(const Port& port, uint32_t detectionTime,
@@ -55,8 +62,36 @@ public:
     void onQueuePfcDeadlock(uint32_t count, sai_queue_deadlock_notification_data_t *data);
 
 private:
+    struct DeadlockSubscription;
+    PfcWdHwOrch(DBConnector *db, vector<string> &tableNames, const vector<sai_port_stat_t> &portStatIds,
+                std::unique_ptr<DeadlockSubscription> subscription);
+
+    bool m_globalRemovalPending = false;
+    DBConnector *m_configDb = nullptr;
+    struct GlobalConfig
+    {
+        bool enabled = false;
+        uint32_t detection = 0;
+        uint32_t restoration = 0;
+        PfcWdAction action = PfcWdAction::PFC_WD_ACTION_DROP;
+    };
+    GlobalConfig m_globalConfig;
+    set<string> m_globalPorts;
+    task_process_status applyGlobal(const vector<FieldValueTuple>& data);
+    task_process_status addGlobalPort(const string& name);
+    task_process_status removeGlobalPort(const string& name);
+    bool programGlobal(const GlobalConfig& config);
+    bool setGlobalDldr(sai_object_id_t queueId, bool enable);
+    bool reconcileGlobalPorts();
+    bool disableGlobalPorts();
+    bool disableGlobalPort(const string& name);
+    void cleanupSoftwareState();
+
+    Subject *m_pfcRxSubject = nullptr;
+    void finishStorm(sai_object_id_t queueId, bool interrupted);
+
     // The counter types and the COUNTERS_DB access are shared with the software
-    // watchdog; see pfcwdcounters.h.
+    // watchdog.
     PfcWdQueueStats getQueueStats(const string &queueIdStr)
     {
         return PfcWdBaseOrch::getQueueStats(getCountersTable(), queueIdStr);
@@ -118,7 +153,7 @@ private:
 
     // Initialization functions
     void initializeTimerRanges();
-    void registerCallbacks();
+    void setupNotifications(std::unique_ptr<DeadlockSubscription> subscription);
     void recoverWarmReboot(DBConnector *db);
 
     // Configuration functions
@@ -142,6 +177,7 @@ private:
         sai_object_id_t port_id;
         std::string port_alias;
         uint8_t queue_index;
+        bool rx_pfc_disabled = false;
     };
 
     // Queue ID to port/queue info mapping
@@ -152,6 +188,9 @@ private:
 
     // Queue ID to the hardware counters sampled when its storm began
     std::unordered_map<sai_object_id_t, PfcWdHwStats> m_queueBaselineStats;
+
+    // A successful rollback must not reset logging for a failed enable.
+    std::map<std::string, std::set<std::pair<sai_object_id_t, bool>>> m_loggedDldrFailures;
 };
 
 #endif

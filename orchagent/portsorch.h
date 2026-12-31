@@ -91,6 +91,29 @@ struct PortUpdate
     bool add;
 };
 
+struct PortPfcRxUpdate
+{
+    sai_object_id_t portId;
+    uint8_t oldMask;
+    uint8_t newMask;
+};
+
+// Keep RX configuration events separate from port topology notifications.
+class PortPfcRxSubject : public Subject
+{
+public:
+    bool hasSubscribers() const { return !m_observers.empty(); }
+
+    void publish(sai_object_id_t portId, uint8_t oldMask, uint8_t newMask)
+    {
+        if (oldMask != newMask)
+        {
+            PortPfcRxUpdate change{portId, oldMask, newMask};
+            notify(SUBJECT_TYPE_PORT_PFC_RX_CHANGE, &change);
+        }
+    }
+};
+
 struct PortOperStateUpdate
 {
     Port port;
@@ -206,6 +229,7 @@ public:
     bool bindUnbindAclTableGroup(Port &port,
                                  bool ingress,
                                  bool bind);
+    PortPfcRxSubject pfcRxChanges;
     bool getPortPfc(sai_object_id_t portId, uint8_t *pfc_bitmask);
     bool setPortPfc(sai_object_id_t portId, uint8_t pfc_bitmask);
 

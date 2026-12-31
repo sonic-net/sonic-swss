@@ -446,6 +446,8 @@ protected:
     std::unique_ptr<swss::NotificationConsumer>  m_taskStatsQuery;
     std::unique_ptr<swss::NotificationProducer>  m_taskStatsReply;
 
+    void initMellanoxPfcWd(vector<string>& tables, const string& profilePath);
+    void initSwPfcWd(vector<string>& tables);
     void initTaskStatsChannel();
     void handleTaskStatsQuery();
 

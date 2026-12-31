@@ -342,29 +342,31 @@ namespace swss
 
     int64_t DBConnector::hdel(const std::string &key, const std::string &field)
     {
-        auto &table = gDB[getDbId()][key];
-        auto key_iter = table.find("");
-        if (key_iter == table.end())
+        // DBConnector uses a complete Redis key; Table splits it into table/key.
+        // Both APIs must address the same hash, as they do in Redis.
+        auto &db = gDB[getDbId()];
+        std::vector<FieldValueTuple> *attrs = nullptr;
+        auto direct = db.find(key);
+        if (direct != db.end() && direct->second.count(""))
+            attrs = &direct->second.at("");
+        if (!attrs)
         {
-            return 0;
-        }
-
-        int removed = 0;
-        auto attrs = key_iter->second;
-        std::vector<FieldValueTuple> new_attrs;
-        for (auto attr_iter : attrs)
-        {
-            if (attr_iter.first == field)
+            for (auto &table : db)
             {
-                removed += 1;
-                continue;
+                auto prefix = table.first.size();
+                if (key.size() <= prefix || key.compare(0, prefix, table.first) != 0 ||
+                    (key[prefix] != ':' && key[prefix] != '|')) continue;
+                auto entry = table.second.find(key.substr(prefix + 1));
+                if (entry != table.second.end()) { attrs = &entry->second; break; }
             }
-
-            new_attrs.push_back(attr_iter);
         }
-
-        table[""] = new_attrs;
-
+        if (!attrs) return 0;
+        int64_t removed = 0;
+        for (auto it = attrs->begin(); it != attrs->end();)
+        {
+            if (it->first == field) { it = attrs->erase(it); ++removed; }
+            else ++it;
+        }
         return removed;
     }
 
