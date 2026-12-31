@@ -1,4 +1,5 @@
 import pytest
+import re
 import time
 
 from swsscommon import swsscommon
@@ -807,3 +808,31 @@ class TestBfd(object):
         time.sleep(5)
         keys = self.sdb.get_keys("BFD_SESSION_TABLE")
         assert len(keys) == 0
+
+    def test_bfdSessionUpToDownFlap(self, dvs):
+        self.setup_db(dvs)
+
+        bfdSessions = self.get_exist_bfd_session()
+
+        fieldValues = {"local_addr": "10.0.0.1", "tos": "64"}
+        self.create_bfd_session("default:default:10.0.0.2", fieldValues)
+        self.adb.wait_for_n_keys("ASIC_STATE:SAI_OBJECT_TYPE_BFD_SESSION", len(bfdSessions) + 1)
+
+        createdSessions = self.get_exist_bfd_session() - bfdSessions
+        assert len(createdSessions) == 1
+        session = createdSessions.pop()
+
+        self.update_bfd_session_state(dvs, session, "Up")
+        time.sleep(2)
+        self.check_state_bfd_session_value("default|default|10.0.0.2", {"state": "Up"})
+
+        self.update_bfd_session_state(dvs, session, "Down")
+        time.sleep(2)
+
+        fvs = self.sdb.get_entry("BFD_SESSION_TABLE", "default|default|10.0.0.2")
+        assert fvs["state"] == "Down"
+        assert fvs["flap_count"] == "1"
+        assert re.fullmatch(r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}", fvs["last_flap_time"])
+
+        self.remove_bfd_session("default:default:10.0.0.2")
+        self.adb.wait_for_deleted_entry("ASIC_STATE:SAI_OBJECT_TYPE_BFD_SESSION", session)

@@ -11,6 +11,10 @@
 #include "notifications.h"
 #include "schema.h"
 
+#include <algorithm>
+#include <ctime>
+#include <vector>
+
 using namespace std;
 using namespace swss;
 
@@ -92,6 +96,8 @@ BfdOrch::BfdOrch(DBConnector *db, string tableName, TableConnector stateDbBfdSes
     }
     Orch::addExecutor(bfdStateNotificatier);
     register_state_change_notif = false;
+    m_up2down_stat_queried = false;
+    m_up2down_stat_supported = false;
 }
 
 BfdOrch::~BfdOrch(void)
@@ -229,6 +235,105 @@ void BfdOrch::doTask(Consumer &consumer)
     }
 }
 
+bool BfdOrch::up_to_down_stat_supported()
+{
+    if (m_up2down_stat_queried)
+    {
+        return m_up2down_stat_supported;
+    }
+
+    m_up2down_stat_queried = true;
+    m_up2down_stat_supported = false;
+
+    // Queried once. Later flaps skip get_bfd_session_stats when the stat is absent.
+    sai_stat_capability_list_t cap_list = { .count = 0, .list = nullptr };
+    sai_status_t status = sai_query_stats_capability(gSwitchId, SAI_OBJECT_TYPE_BFD_SESSION, &cap_list);
+    if (status != SAI_STATUS_SUCCESS && status != SAI_STATUS_BUFFER_OVERFLOW)
+    {
+        SWSS_LOG_NOTICE("sai_query_stats_capability(BFD_SESSION) returned %d; UP-to-DOWN stat unsupported",
+                        status);
+        return false;
+    }
+
+    std::vector<sai_stat_capability_t> caps(cap_list.count);
+    cap_list.list = caps.data();
+    status = sai_query_stats_capability(gSwitchId, SAI_OBJECT_TYPE_BFD_SESSION, &cap_list);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_NOTICE("sai_query_stats_capability(BFD_SESSION) second call returned %d; UP-to-DOWN stat unsupported",
+                        status);
+        return false;
+    }
+
+    m_up2down_stat_supported = std::any_of(caps.cbegin(), caps.cend(),
+        [](const sai_stat_capability_t &cap)
+        {
+            return cap.stat_enum == SAI_BFD_SESSION_STAT_SESSION_UP2DOWN_TRANSITIONS &&
+                   (cap.stat_modes & SAI_STATS_MODE_READ);
+        });
+    if (!m_up2down_stat_supported)
+    {
+        SWSS_LOG_NOTICE("BFD session UP-to-DOWN stat is not supported; using the local flap count");
+    }
+    return m_up2down_stat_supported;
+}
+
+static bool read_bfd_up_to_down_stat(sai_object_id_t id, uint64_t &count)
+{
+    if (sai_bfd_api == nullptr || sai_bfd_api->get_bfd_session_stats == nullptr)
+    {
+        return false;
+    }
+
+    sai_stat_id_t stat_id = static_cast<sai_stat_id_t>(SAI_BFD_SESSION_STAT_SESSION_UP2DOWN_TRANSITIONS);
+    uint64_t counter = 0;
+    sai_status_t status = sai_bfd_api->get_bfd_session_stats(id, 1, &stat_id, &counter);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        return false;
+    }
+
+    count = counter;
+    return true;
+}
+
+static std::string bfd_flap_timestamp()
+{
+    time_t now = time(nullptr);
+    struct tm tm_buf;
+    char buf[32];
+
+    if (localtime_r(&now, &tm_buf) == nullptr ||
+        strftime(buf, sizeof(buf), "%Y-%m-%d %H:%M:%S", &tm_buf) == 0)
+    {
+        return "NA";
+    }
+    return buf;
+}
+
+void BfdOrch::record_up_to_down_flap(sai_object_id_t id, const std::string &state_db_key)
+{
+    uint64_t count = 0;
+    auto it = m_bfd_flap_count.find(id);
+    if (it != m_bfd_flap_count.end())
+    {
+        count = it->second;
+    }
+    count++;
+
+    uint64_t hw_count = 0;
+    if (up_to_down_stat_supported() &&
+        read_bfd_up_to_down_stat(id, hw_count) &&
+        hw_count >= count)
+    {
+        count = hw_count;
+    }
+
+    m_bfd_flap_count[id] = count;
+    m_stateBfdSessionTable.hset(state_db_key, "flap_count", std::to_string(count));
+    m_stateBfdSessionTable.hset(state_db_key, "last_flap_time", bfd_flap_timestamp());
+}
+
 void BfdOrch::doTask(NotificationConsumer &consumer)
 {
     SWSS_LOG_ENTER();
@@ -261,7 +366,14 @@ void BfdOrch::doTask(NotificationConsumer &consumer)
             if (state != bfd_session_lookup[id].state)
             {
                 auto key = bfd_session_lookup[id].peer;
+                auto prev_state = bfd_session_lookup[id].state;
                 m_stateBfdSessionTable.hset(key, "state", session_state_lookup.at(state));
+
+                if (prev_state == SAI_BFD_SESSION_STATE_UP &&
+                    state == SAI_BFD_SESSION_STATE_DOWN)
+                {
+                    record_up_to_down_flap(id, key);
+                }
 
                 SWSS_LOG_NOTICE("BFD session state for %s changed from %s to %s", key.c_str(),
                             session_state_lookup.at(bfd_session_lookup[id].state).c_str(), session_state_lookup.at(state).c_str());
@@ -734,6 +846,7 @@ bool BfdOrch::remove_bfd_session(const string& key)
     m_stateBfdSessionTable.del(bfd_session_lookup[bfd_session_id].peer);
     bfd_session_map.erase(key);
     bfd_session_lookup.erase(bfd_session_id);
+    m_bfd_flap_count.erase(bfd_session_id);
     bfd_inject_next_hop_lookup.erase(key);
 
     return true;
