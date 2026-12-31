@@ -58,6 +58,7 @@ private:
     bool parsePortAutoneg(PortConfig &port, const std::string &field, const std::string &value) const;
     bool parsePortUnreliableLos(PortConfig &port, const std::string &field, const std::string &value) const;
     bool parsePortAdvSpeeds(PortConfig &port, const std::string &field, const std::string &value) const;
+    bool parsePortSiSyncStatus(PortConfig &port, const std::string &field, const std::string &value) const;
     bool parsePortInterfaceType(PortConfig &port, const std::string &field, const std::string &value) const;
     bool parsePortAdvInterfaceTypes(PortConfig &port, const std::string &field, const std::string &value) const;
     bool parsePortFec(PortConfig &port, const std::string &field, const std::string &value) const;
