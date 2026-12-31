@@ -5189,6 +5189,11 @@ bool AclOrch::removeAclTable(string table_id)
         }
     }
 
+    if (m_ctrlAclTables.erase(table_id))
+    {
+        SWSS_LOG_NOTICE("Removed control plane ACL table %s", table_id.c_str());
+    }
+
     if (table_oid == SAI_NULL_OBJECT_ID)
     {
         SWSS_LOG_WARN("Skip deleting ACL table %s. Table does not exist.", table_id.c_str());
