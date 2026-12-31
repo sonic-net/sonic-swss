@@ -2951,6 +2951,75 @@ namespace routeorch_test
         ASSERT_FALSE(gNhgOrch->hasNhg(index));
     }
 
+    /* The packet action of the SAI route for prefix; FORWARD, the SAI default, when it was never set */
+    static int32_t routePacketAction(const string &prefix)
+    {
+        sai_route_entry_t entry = {};
+        entry.vr_id = gVirtualRouterId;
+        entry.switch_id = gSwitchId;
+        swss::copy(entry.destination, IpPrefix(prefix));
+        sai_attribute_t attr = {};
+        attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
+        if (sai_route_api->get_route_entry_attribute(&entry, 1, &attr) != SAI_STATUS_SUCCESS)
+        {
+            return SAI_PACKET_ACTION_FORWARD;
+        }
+        return attr.value.s32;
+    }
+
+    /*
+     * Once an FG_NHG is configured, a blackhole route still drops: a new one,
+     * a forwarding route that becomes one, and one on an FG_NHG_PREFIX prefix.
+     */
+    TEST_F(RouteOrchTest, BlackholeRouteDropsWhenFineGrainedEcmpIsConfigured)
+    {
+        auto fg_nhg_consumer = dynamic_cast<Consumer *>(gFgNhgOrch->getExecutor(CFG_FG_NHG));
+        auto fg_prefix_consumer = dynamic_cast<Consumer *>(gFgNhgOrch->getExecutor(CFG_FG_NHG_PREFIX));
+        auto route_consumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        ASSERT_NE(fg_nhg_consumer, nullptr);
+        ASSERT_NE(fg_prefix_consumer, nullptr);
+        ASSERT_NE(route_consumer, nullptr);
+
+        auto feed = [](Consumer *consumer, Orch *orch, const KeyOpFieldsValuesTuple &entry) {
+            deque<KeyOpFieldsValuesTuple> entries{entry};
+            consumer->addToSync(entries);
+            orch->doTask();
+        };
+        auto isSyncd = [](const string &prefix) {
+            return gRouteOrch->m_syncdRoutes.at(gVirtualRouterId).count(IpPrefix(prefix)) == 1;
+        };
+
+        feed(fg_nhg_consumer, gFgNhgOrch, {"fgnhg_v4", "SET", {{"bucket_size", "30"}}});
+        feed(fg_prefix_consumer, gFgNhgOrch, {"2.2.2.0/24", "SET", {{"FG_NHG", "fgnhg_v4"}}});
+        ASSERT_TRUE(fg_nhg_consumer->m_toSync.empty());
+        ASSERT_TRUE(fg_prefix_consumer->m_toSync.empty());
+
+        feed(route_consumer, gRouteOrch, {"5.5.5.0/24", "SET", {{"blackhole", "true"}}});
+        EXPECT_FALSE(gFgNhgOrch->isRouteFineGrained(gVirtualRouterId, IpPrefix("5.5.5.0/24"), NextHopGroupKey()));
+        ASSERT_TRUE(isSyncd("5.5.5.0/24"));
+        EXPECT_EQ(routePacketAction("5.5.5.0/24"), SAI_PACKET_ACTION_DROP);
+
+        const sai_object_id_t nh_id = gNeighOrch->getNextHopId(NextHopKey("10.0.0.2@Ethernet0"));
+        ASSERT_NE(nh_id, SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(routeNextHop("1.1.1.0/24"), nh_id);
+        feed(route_consumer, gRouteOrch, {"1.1.1.0/24", "SET", {{"blackhole", "true"}}});
+        EXPECT_EQ(routePacketAction("1.1.1.0/24"), SAI_PACKET_ACTION_DROP);
+        feed(route_consumer, gRouteOrch, {"1.1.1.0/24", "SET", {{"ifname", "Ethernet0"}, {"nexthop", "10.0.0.2"}}});
+        EXPECT_EQ(routePacketAction("1.1.1.0/24"), SAI_PACKET_ACTION_FORWARD);
+        EXPECT_EQ(routeNextHop("1.1.1.0/24"), nh_id);
+
+        feed(route_consumer, gRouteOrch, {"2.2.2.0/24", "SET", {{"blackhole", "true"}}});
+        EXPECT_TRUE(route_consumer->m_toSync.empty());
+        ASSERT_TRUE(isSyncd("2.2.2.0/24"));
+        EXPECT_FALSE(gFgNhgOrch->syncdContainsFgNhg(gVirtualRouterId, IpPrefix("2.2.2.0/24")));
+        EXPECT_EQ(routePacketAction("2.2.2.0/24"), SAI_PACKET_ACTION_DROP);
+
+        feed(route_consumer, gRouteOrch, {"2.2.2.0/24", "DEL", {}});
+        feed(route_consumer, gRouteOrch, {"5.5.5.0/24", "DEL", {}});
+        EXPECT_FALSE(isSyncd("2.2.2.0/24"));
+        EXPECT_FALSE(isSyncd("5.5.5.0/24"));
+    }
+
     /*
      * Routes through neighbors on the SVI of a VNI VLAN (default VRF, no L3 VNI)
      * whose MAC is behind a remote VTEP.
