@@ -224,6 +224,45 @@ bool NbrMgr::setNeighbor(const string& alias, const IpAddress& ip, const MacAddr
     return send_message(m_nl_sock, msg);
 }
 
+/*
+ * NTF_USE in setNeighbor() solicits nothing for a REACHABLE neighbor, which is what an FDB
+ * age-out often leaves. NUD_PROBE makes the kernel solicit it now, with the MAC it holds.
+ * No NLM_F_CREATE: the kernel refuses NUD_PROBE without a MAC, so an absent or unresolved
+ * neighbor is left to setNeighbor().
+ * Returns true once the message is built and sent. The kernel's ACK or error is never read,
+ * so a refused probe (e.g. no MAC) is silent; true does not mean the kernel accepted it.
+ */
+bool NbrMgr::probeNeighbor(const string& alias, const IpAddress& ip)
+{
+    SWSS_LOG_ENTER();
+
+    struct ndmsg nd_msg = {};
+    nd_msg.ndm_family = ip.isV4() ? AF_INET : AF_INET6;
+    nd_msg.ndm_ifindex = static_cast<int>(if_nametoindex(alias.c_str()));
+    nd_msg.ndm_type = RTN_UNICAST;
+    nd_msg.ndm_state = NUD_PROBE;
+
+    auto ip_addr = ip.getIp();
+    const void *addr = ip.isV4() ? static_cast<const void *>(&ip_addr.ip_addr.ipv4_addr)
+                                 : static_cast<const void *>(&ip_addr.ip_addr.ipv6_addr);
+    int addr_len = ip.isV4() ? sizeof(struct in_addr) : sizeof(struct in6_addr);
+
+    struct nl_msg *msg = nlmsg_alloc();
+    if (!msg ||
+        !nlmsg_put(msg, NL_AUTO_PORT, NL_AUTO_SEQ, RTM_NEWNEIGH, 0, NLM_F_REQUEST | NLM_F_ACK | NLM_F_REPLACE) ||
+        nlmsg_append(msg, &nd_msg, sizeof(nd_msg), NLMSG_ALIGNTO) < 0 ||
+        nla_put(msg, NDA_DST, addr_len, addr) < 0)
+    {
+        SWSS_LOG_ERROR("Failed to build netlink probe for '%s'", ip.to_string().c_str());
+        nlmsg_free(msg);
+        return false;
+    }
+
+    SWSS_LOG_INFO("Probe request for '%s'", ip.to_string().c_str());
+
+    return send_message(m_nl_sock, msg);
+}
+
 bool NbrMgr::setFailedNeighborIncomplete(const string& alias, const IpAddress& ip)
 {
     SWSS_LOG_ENTER();
@@ -446,6 +485,8 @@ void NbrMgr::doResolveNeighTask(Consumer &consumer)
         {
             SWSS_LOG_ERROR("Neigh entry resolve failed for '%s'", kfvKey(t).c_str());
         }
+        // Best effort: a probe the kernel refuses goes unreported, and the request is consumed either way.
+        probeNeighbor(alias, ip);
         it = consumer.m_toSync.erase(it);
     }
 }
