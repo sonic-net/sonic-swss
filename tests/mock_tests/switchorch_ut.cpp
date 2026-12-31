@@ -4,6 +4,9 @@
 #define protected public
 #include "orch.h"
 #undef protected
+#define private public // access the fast link-up capability and config of SwitchOrch.
+#include "switchorch.h"
+#undef private
 #include "ut_helper.h"
 #include "mock_orchagent_main.h"
 #include "mock_table.h"
@@ -70,6 +73,9 @@ namespace switchorch_test
     sai_object_id_t _ut_removed_switch_tunnel;
     int _ut_remove_switch_tunnel_count;
 
+    // Number of sets of the switch level fast link-up attributes.
+    int _ut_fast_linkup_attr_set_count;
+
     sai_status_t _ut_stub_remove_switch_tunnel(_In_ sai_object_id_t switch_tunnel_id)
     {
         _ut_removed_switch_tunnel = switch_tunnel_id;
@@ -99,6 +105,11 @@ namespace switchorch_test
                 return SAI_STATUS_INSUFFICIENT_RESOURCES;
             }
             _ut_vxlan_switch_attrs_set[attr[0].id] = attr[0];
+            return SAI_STATUS_SUCCESS;
+        case SAI_SWITCH_ATTR_FAST_LINKUP_POLLING_TIMEOUT:
+        case SAI_SWITCH_ATTR_FAST_LINKUP_GUARD_TIMEOUT:
+        case SAI_SWITCH_ATTR_FAST_LINKUP_BER_THRESHOLD:
+            _ut_fast_linkup_attr_set_count++;
             return SAI_STATUS_SUCCESS;
         case SAI_SWITCH_ATTR_SWITCH_ASIC_SDK_HEALTH_EVENT_NOTIFY:
             if (_ut_reg_event_unsupported)
@@ -178,6 +189,7 @@ namespace switchorch_test
             _ut_vxlan_router_mac_get_fails = false;
             _ut_removed_switch_tunnel = SAI_NULL_OBJECT_ID;
             _ut_remove_switch_tunnel_count = 0;
+            _ut_fast_linkup_attr_set_count = 0;
 
             map<string, string> profile = {
                 { "SAI_VS_SWITCH_TYPE", "SAI_VS_SWITCH_TYPE_BCM56850" },
@@ -646,6 +658,53 @@ namespace switchorch_test
         EXPECT_EQ(_ut_removed_switch_tunnel, SAI_NULL_OBJECT_ID);
 
         gMacAddress = savedSwitchMac;
+        _unhook_sai_apis();
+    }
+
+    // On a platform without fast link-up the config is ignored on purpose: this
+    // is not a failure, and nothing is sent to SAI.
+    TEST_F(SwitchOrchTest, FastLinkupUnsupportedIsNoOp)
+    {
+        _hook_sai_apis();
+        initSwitchOrch();
+        gSwitchOrch->m_fastLinkupCap = {};
+
+        SwitchOrch::FastLinkupConfig cfg;
+        cfg.has_polling = true;
+        cfg.polling_time = 60;
+        cfg.has_guard = true;
+        cfg.guard_time = 10;
+        cfg.has_ber = true;
+        cfg.ber_threshold = 12;
+
+        EXPECT_TRUE(gSwitchOrch->setSwitchFastLinkup(cfg));
+        EXPECT_EQ(_ut_fast_linkup_attr_set_count, 0);
+
+        _unhook_sai_apis();
+    }
+
+    // On a platform with fast link-up a valid config is sent to SAI, and an out
+    // of range value is still reported as a failure.
+    TEST_F(SwitchOrchTest, FastLinkupSupportedChecksRange)
+    {
+        _hook_sai_apis();
+        initSwitchOrch();
+        gSwitchOrch->m_fastLinkupCap = {};
+        gSwitchOrch->m_fastLinkupCap.supported = true;
+        gSwitchOrch->m_fastLinkupCap.has_polling_range = true;
+        gSwitchOrch->m_fastLinkupCap.polling_min = 5;
+        gSwitchOrch->m_fastLinkupCap.polling_max = 120;
+
+        SwitchOrch::FastLinkupConfig cfg;
+        cfg.has_polling = true;
+        cfg.polling_time = 121;
+        EXPECT_FALSE(gSwitchOrch->setSwitchFastLinkup(cfg));
+        EXPECT_EQ(_ut_fast_linkup_attr_set_count, 0);
+
+        cfg.polling_time = 60;
+        EXPECT_TRUE(gSwitchOrch->setSwitchFastLinkup(cfg));
+        EXPECT_EQ(_ut_fast_linkup_attr_set_count, 1);
+
         _unhook_sai_apis();
     }
 }
