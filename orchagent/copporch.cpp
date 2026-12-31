@@ -175,6 +175,16 @@ std::string get_trap_name_by_type(sai_hostif_trap_type_t trap_type)
     return it->second;
 }
 
+static vector<sai_object_id_t> getTrapExcludePorts(const TrapExcludePorts &exclude_ports, sai_hostif_trap_type_t trap_id)
+{
+    auto it = exclude_ports.find(get_trap_name_by_type(trap_id));
+    if (it == exclude_ports.end())
+    {
+        it = exclude_ports.find(copp_exclude_ports_all_traps);
+    }
+    return it == exclude_ports.end() ? vector<sai_object_id_t>() : it->second;
+}
+
 static map<string, sai_packet_action_t> packet_action_map = {
     {"drop", SAI_PACKET_ACTION_DROP},
     {"forward", SAI_PACKET_ACTION_FORWARD},
@@ -267,6 +277,13 @@ void CoppOrch::publishTrapIdsCapability()
 
     supported_trap_ids.clear();
 
+    sai_attr_capability_t capability;
+    m_exclude_ports_supported = sai_query_attribute_capability(gSwitchId, SAI_OBJECT_TYPE_HOSTIF_TRAP,
+                                                               SAI_HOSTIF_TRAP_ATTR_EXCLUDE_PORT_LIST,
+                                                               &capability) == SAI_STATUS_SUCCESS &&
+                                capability.create_implemented && capability.set_implemented;
+    SWSS_LOG_NOTICE("SAI_HOSTIF_TRAP_ATTR_EXCLUDE_PORT_LIST is %ssupported", m_exclude_ports_supported ? "" : "not ");
+
     const auto* meta = sai_metadata_get_attr_metadata(SAI_OBJECT_TYPE_HOSTIF_TRAP, SAI_HOSTIF_TRAP_ATTR_TRAP_TYPE);
     if (!meta || !meta->isenum) 
     {
@@ -318,6 +335,7 @@ void CoppOrch::publishTrapIdsCapability()
     SWSS_LOG_NOTICE("Publishing supported trap IDs to STATE_DB");
     vector<FieldValueTuple> trapCapabilityFvs;
     trapCapabilityFvs.push_back(FieldValueTuple("trap_ids", trap_id_list_str));
+    trapCapabilityFvs.push_back(FieldValueTuple("exclude_ports_supported", m_exclude_ports_supported ? "true" : "false"));
     m_trapCapabilityTable->set("traps", trapCapabilityFvs);
 }
 
@@ -380,7 +398,7 @@ void CoppOrch::initDefaultTrapIds()
         trap_id_attrs.push_back(attr);
     }
 
-    if (!applyAttributesToTrapIds(m_trap_group_map[default_trap_group], default_trap_ids, trap_id_attrs))
+    if (!applyAttributesToTrapIds(default_trap_group, default_trap_ids, trap_id_attrs))
     {
         SWSS_LOG_ERROR("Failed to set attributes to default trap IDs");
         throw "CoppOrch initialization failure";
@@ -518,7 +536,7 @@ bool CoppOrch::removeGenetlinkHostIfTable(vector<sai_hostif_trap_type_t> &trap_i
     return true;
 
 }
-bool CoppOrch::applyAttributesToTrapIds(sai_object_id_t trap_group_id,
+bool CoppOrch::applyAttributesToTrapIds(const string &trap_group_name,
                                         const vector<sai_hostif_trap_type_t> &trap_id_list,
                                         vector<sai_attribute_t> &trap_id_attribs)
 {
@@ -533,6 +551,15 @@ bool CoppOrch::applyAttributesToTrapIds(sai_object_id_t trap_group_id,
 
         attrs.insert(attrs.end(), trap_id_attribs.begin(), trap_id_attribs.end());
 
+        auto exclude_ports = getTrapExcludePorts(m_trap_group_exclude_ports[trap_group_name], trap_id);
+        if (!exclude_ports.empty())
+        {
+            attr.id = SAI_HOSTIF_TRAP_ATTR_EXCLUDE_PORT_LIST;
+            attr.value.objlist.count = static_cast<uint32_t>(exclude_ports.size());
+            attr.value.objlist.list = exclude_ports.data();
+            attrs.push_back(attr);
+        }
+
         sai_object_id_t hostif_trap_id;
         sai_status_t status = sai_hostif_api->create_hostif_trap(&hostif_trap_id, gSwitchId, (uint32_t)attrs.size(), attrs.data());
         if (status != SAI_STATUS_SUCCESS)
@@ -546,7 +573,7 @@ bool CoppOrch::applyAttributesToTrapIds(sai_object_id_t trap_group_id,
         }
 
         updateTrapOperStatus(trap_id, "installed");
-        m_syncdTrapIds[trap_id].trap_group_obj = trap_group_id;
+        m_syncdTrapIds[trap_id].trap_group_obj = m_trap_group_map[trap_group_name];
         m_syncdTrapIds[trap_id].trap_obj = hostif_trap_id;
         m_syncdTrapIds[trap_id].trap_type = trap_id;
         bindTrapCounter(hostif_trap_id, trap_id);
@@ -755,6 +782,8 @@ task_process_status CoppOrch::processCoppRule(Consumer& consumer)
     vector<sai_attribute_t> trap_id_attribs;
     vector<sai_attribute_t> policer_attribs;
     vector<sai_attribute_t> genetlink_attribs;
+    bool has_exclude_ports = false;
+    TrapExcludePorts exclude_ports;
 
     vector<sai_hostif_trap_type_t> trap_ids;
     vector<sai_hostif_trap_type_t> add_trap_ids;
@@ -773,10 +802,12 @@ task_process_status CoppOrch::processCoppRule(Consumer& consumer)
             }
         }
 
-        if (!getAttribsFromTrapGroup(fv_tuple, trap_gr_attribs, trap_id_attribs,
-                                    policer_attribs, genetlink_attribs))
+        task_process_status attr_status = getAttribsFromTrapGroup(fv_tuple, trap_gr_attribs, trap_id_attribs,
+                                                                  policer_attribs, genetlink_attribs,
+                                                                  has_exclude_ports, exclude_ports);
+        if (attr_status != task_process_status::task_success)
         {
-            return task_process_status::task_invalid_entry;
+            return attr_status;
         }
 
         /* Set host interface trap group */
@@ -856,6 +887,38 @@ task_process_status CoppOrch::processCoppRule(Consumer& consumer)
                 trap_attr[i.id] = i.value;
             }
             m_trap_group_trap_id_attrs[trap_group_name] = trap_attr;
+        }
+        if (has_exclude_ports)
+        {
+            const auto &old_exclude_ports = m_trap_group_exclude_ports[trap_group_name];
+            vector<sai_hostif_trap_type_t> group_trap_ids;
+            getTrapIdsFromTrapGroup(m_trap_group_map[trap_group_name], group_trap_ids);
+
+            for (auto trap_id : group_trap_ids)
+            {
+                auto ports = getTrapExcludePorts(exclude_ports, trap_id);
+                if (ports == getTrapExcludePorts(old_exclude_ports, trap_id))
+                {
+                    continue;
+                }
+
+                sai_attribute_t attr;
+                attr.id = SAI_HOSTIF_TRAP_ATTR_EXCLUDE_PORT_LIST;
+                attr.value.objlist.count = static_cast<uint32_t>(ports.size());
+                attr.value.objlist.list = ports.data();
+                sai_status = sai_hostif_api->set_hostif_trap_attribute(m_syncdTrapIds[trap_id].trap_obj, &attr);
+                if (sai_status != SAI_STATUS_SUCCESS)
+                {
+                    SWSS_LOG_ERROR("Failed to set exclude port list on trap %" PRIx64 " on group %s",
+                                   m_syncdTrapIds[trap_id].trap_obj, trap_group_name.c_str());
+                    task_process_status handle_status = handleSaiSetStatus(SAI_API_HOSTIF, sai_status);
+                    if (handle_status != task_process_status::task_success)
+                    {
+                        return handle_status;
+                    }
+                }
+            }
+            setTrapGroupExcludePorts(trap_group_name, exclude_ports);
         }
         if (!genetlink_attribs.empty())
         {
@@ -1100,7 +1163,7 @@ bool CoppOrch::trapGroupProcessTrapIdChange (string trap_group_name,
             attr.value = it.second;
             add_trap_attr.push_back(attr);
         }
-        if (!applyAttributesToTrapIds(m_trap_group_map[trap_group_name], add_trap_ids,
+        if (!applyAttributesToTrapIds(trap_group_name, add_trap_ids,
                                       add_trap_attr))
         {
             SWSS_LOG_ERROR("Failed to set traps to trap group %s", trap_group_name.c_str());
@@ -1206,6 +1269,8 @@ bool CoppOrch::processTrapGroupDel (string trap_group_name)
     }
 
     m_trap_group_map.erase(it_del);
+    setTrapGroupExcludePorts(trap_group_name, {});
+    m_trap_group_exclude_ports.erase(trap_group_name);
 
     /* Default traps (e.g. ttl_error) are always trapped: put them back in the default group */
     if (!default_trap_ids_to_restore.empty())
@@ -1229,7 +1294,7 @@ bool CoppOrch::processTrapGroupDel (string trap_group_name)
             trap_id_attrs.push_back(attr);
         }
 
-        if (!applyAttributesToTrapIds(m_trap_group_map[default_trap_group], default_trap_ids_to_restore, trap_id_attrs))
+        if (!applyAttributesToTrapIds(default_trap_group, default_trap_ids_to_restore, trap_id_attrs))
         {
             SWSS_LOG_ERROR("Failed to restore default trap IDs to trap group %s", default_trap_group.c_str());
             return false;
@@ -1238,11 +1303,40 @@ bool CoppOrch::processTrapGroupDel (string trap_group_name)
     return true;
 }
 
-bool CoppOrch::getAttribsFromTrapGroup (vector<FieldValueTuple> &fv_tuple,
+/* Hold a port reference so a port can't be removed while a trap still excludes it */
+void CoppOrch::setTrapGroupExcludePorts(const string &trap_group_name, const TrapExcludePorts &exclude_ports)
+{
+    Port port;
+    for (const auto &it : m_trap_group_exclude_ports[trap_group_name])
+    {
+        for (auto port_id : it.second)
+        {
+            if (gPortsOrch->getPort(port_id, port))
+            {
+                gPortsOrch->decreasePortRefCount(port.m_alias);
+            }
+        }
+    }
+    for (const auto &it : exclude_ports)
+    {
+        for (auto port_id : it.second)
+        {
+            if (gPortsOrch->getPort(port_id, port))
+            {
+                gPortsOrch->increasePortRefCount(port.m_alias);
+            }
+        }
+    }
+    m_trap_group_exclude_ports[trap_group_name] = exclude_ports;
+}
+
+task_process_status CoppOrch::getAttribsFromTrapGroup (vector<FieldValueTuple> &fv_tuple,
                                         vector<sai_attribute_t> &trap_gr_attribs,
                                         vector<sai_attribute_t> &trap_id_attribs,
                                         vector<sai_attribute_t> &policer_attribs,
-                                        vector<sai_attribute_t> &genetlink_attribs)
+                                        vector<sai_attribute_t> &genetlink_attribs,
+                                        bool &has_exclude_ports,
+                                        TrapExcludePorts &exclude_ports)
 {
     sai_attribute_t attr;
 
@@ -1278,6 +1372,36 @@ bool CoppOrch::getAttribsFromTrapGroup (vector<FieldValueTuple> &fv_tuple,
                 attr.id = SAI_HOSTIF_TRAP_ATTR_TRAP_PRIORITY,
                     attr.value.u32 = (uint32_t)stoul(fvValue(*i));
                 trap_id_attribs.push_back(attr);
+            }
+        }
+        else if (fvField(*i) == copp_exclude_ports_field)
+        {
+            if (!m_exclude_ports_supported)
+            {
+                SWSS_LOG_NOTICE("Ignoring %s, SAI_HOSTIF_TRAP_ATTR_EXCLUDE_PORT_LIST is not supported",
+                                copp_exclude_ports_field.c_str());
+                continue;
+            }
+            has_exclude_ports = true;
+            for (const auto &entry : tokenize(fvValue(*i), ';'))
+            {
+                auto trap_and_ports = tokenize(entry, ':');
+                const auto &trap = trap_and_ports.at(0);
+                if (trap != copp_exclude_ports_all_traps && trap_id_map.find(trap) == trap_id_map.end())
+                {
+                    SWSS_LOG_NOTICE("Ignoring %s for unknown trap_id: %s", copp_exclude_ports_field.c_str(), trap.c_str());
+                    continue;
+                }
+                for (const auto &alias : tokenize(trap_and_ports.at(1), list_item_delimiter))
+                {
+                    Port port;
+                    if (!gPortsOrch->getPort(alias, port))
+                    {
+                        SWSS_LOG_INFO("Trap exclude port %s is not created yet", alias.c_str());
+                        return task_process_status::task_need_retry;
+                    }
+                    exclude_ports[trap].push_back(port.m_port_id);
+                }
             }
         }
         //
@@ -1375,10 +1499,10 @@ bool CoppOrch::getAttribsFromTrapGroup (vector<FieldValueTuple> &fv_tuple,
         else
         {
             SWSS_LOG_ERROR("Unknown copp field specified:%s\n", fvField(*i).c_str());
-            return false;
+            return task_process_status::task_invalid_entry;
         }
     }
-    return true;
+    return task_process_status::task_success;
 }
 
 bool CoppOrch::trapGroupUpdatePolicer (string trap_group_name,

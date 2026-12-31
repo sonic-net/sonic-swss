@@ -28,6 +28,8 @@ using namespace swss;
 const std::string copp_trap_id_list                = "trap_ids";
 const std::string copp_trap_action_field           = "trap_action";
 const std::string copp_trap_priority_field         = "trap_priority";
+const std::string copp_exclude_ports_field         = "exclude_ports";
+const std::string copp_exclude_ports_all_traps     = "*";
 
 const std::string copp_queue_field                 = "queue";
 
@@ -48,6 +50,8 @@ const std::string copp_genetlink_name              = "genetlink_name";
 const std::string copp_genetlink_mcgrp_name        = "genetlink_mcgrp_name";
 
 typedef std::map<sai_attr_id_t, sai_attribute_value_t> TrapIdAttribs;
+/* Trap id name, or copp_exclude_ports_all_traps for the rest, to excluded ports */
+typedef std::map<std::string, std::vector<sai_object_id_t>> TrapExcludePorts;
 struct copp_trap_objects
 {
     sai_object_id_t trap_obj;
@@ -105,6 +109,8 @@ protected:
     TrapGroupHostIfMap m_trap_group_hostif_map;
     TrapIdHostIfTableMap m_trapid_hostif_table_map;
     TrapGroupTrapIdAttribs m_trap_group_trap_id_attrs;
+    std::map<std::string, TrapExcludePorts> m_trap_group_exclude_ports;
+    bool m_exclude_ports_supported = false;
     TrapObjectTrapNameMap m_trap_obj_name_map;
     std::map<sai_object_id_t, std::string> m_pendingAddToFlexCntr;
     // Policer OID -> trap group name for bound policer counters; process-local
@@ -145,7 +151,7 @@ protected:
     task_process_status processCoppRule(Consumer& consumer);
     bool isValidList(std::vector<std::string> &trap_id_list, std::vector<std::string> &all_items) const;
     void getTrapIdList(std::vector<std::string> &trap_id_name_list, std::vector<sai_hostif_trap_type_t> &trap_id_list) const;
-    bool applyAttributesToTrapIds(sai_object_id_t trap_group_id, const std::vector<sai_hostif_trap_type_t> &trap_id_list, std::vector<sai_attribute_t> &trap_id_attribs);
+    bool applyAttributesToTrapIds(const std::string &trap_group_name, const std::vector<sai_hostif_trap_type_t> &trap_id_list, std::vector<sai_attribute_t> &trap_id_attribs);
 
     bool createPolicer(std::string trap_group, std::vector<sai_attribute_t> &policer_attribs);
     bool removePolicer(std::string trap_group_name);
@@ -168,12 +174,15 @@ protected:
                                        std::vector<sai_hostif_trap_type_t> &rem_trap_ids);
 
     bool processTrapGroupDel (std::string trap_group_name);
+    void setTrapGroupExcludePorts(const std::string &trap_group_name, const TrapExcludePorts &exclude_ports);
 
-    bool getAttribsFromTrapGroup (std::vector<swss::FieldValueTuple> &fv_tuple,
+    task_process_status getAttribsFromTrapGroup (std::vector<swss::FieldValueTuple> &fv_tuple,
                                   std::vector<sai_attribute_t> &trap_gr_attribs,
                                   std::vector<sai_attribute_t> &trap_id_attribs,
                                   std::vector<sai_attribute_t> &policer_attribs,
-                                  std::vector<sai_attribute_t> &genetlink_attribs);
+                                  std::vector<sai_attribute_t> &genetlink_attribs,
+                                  bool &has_exclude_ports,
+                                  TrapExcludePorts &exclude_ports);
 
     bool trapGroupUpdatePolicer (std::string trap_group_name, std::vector<sai_attribute_t> &policer_attribs);
 
