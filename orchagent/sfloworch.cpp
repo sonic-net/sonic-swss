@@ -2,6 +2,7 @@
 #include "sfloworch.h"
 #include "mirrororch.h"
 #include "directory.h"
+#include "switchorch.h"
 
 #include "tokenize.h"
 #include "warm_restart.h"
@@ -15,11 +16,11 @@ using namespace swss;
 extern sai_hostif_api_t*       sai_hostif_api;
 extern sai_policer_api_t*      sai_policer_api;
 extern sai_samplepacket_api_t* sai_samplepacket_api;
-extern sai_switch_api_t*       sai_switch_api;
 extern sai_tam_api_t*          sai_tam_api;
 extern sai_port_api_t*         sai_port_api;
 extern sai_object_id_t         gSwitchId;
 extern PortsOrch*              gPortsOrch;
+extern SwitchOrch*             gSwitchOrch;
 extern Directory<Orch*> gDirectory;
 
 // Default CPU queue for sFlow drop monitor.
@@ -42,23 +43,11 @@ bool SflowDropMonitor::enableDropMonitor(int32_t limit_rate)
         return false;
     }
 
-    // Bind the TAM object to switch
+    if (!gSwitchOrch->registerTamObject("SflowDropMonitor", m_tam))
     {
-        sai_status_t    status;
-        sai_attribute_t attr;
-        sai_object_id_t tam = m_tam;
-
-        attr.id = SAI_SWITCH_ATTR_TAM_OBJECT_ID;
-        attr.value.objlist.count = 1;
-        attr.value.objlist.list = &tam;
-
-        status = sai_switch_api->set_switch_attribute(gSwitchId, &attr);
-        if (status != SAI_STATUS_SUCCESS)
-        {
-            SWSS_LOG_ERROR("Failed to enable drop monitor when binding the TAM object to switch, rv:%d", status);
-            cleanupDropMonitor();
-            return false;
-        }
+        SWSS_LOG_ERROR("Failed to enable drop monitor when registering the TAM object");
+        cleanupDropMonitor();
+        return false;
     }
 
     m_limitRate = limit_rate;
@@ -68,22 +57,14 @@ bool SflowDropMonitor::enableDropMonitor(int32_t limit_rate)
 
 bool SflowDropMonitor::disableDropMonitor()
 {
-    sai_attribute_t attr;
-    sai_status_t    status;
-    sai_object_id_t null_oid = SAI_NULL_OBJECT_ID;
-
     if (!isEnabled())
     {
         return true;
     }
 
-    attr.id = SAI_SWITCH_ATTR_TAM_OBJECT_ID;
-    attr.value.objlist.count = 0;
-    attr.value.objlist.list = &null_oid;
-    status = sai_switch_api->set_switch_attribute(gSwitchId, &attr);
-    if (status != SAI_STATUS_SUCCESS)
+    if (!gSwitchOrch->unregisterTamObject("SflowDropMonitor"))
     {
-        SWSS_LOG_ERROR("Failed to disable drop monitor when unbinding the TAM object from switch, rv:%d", status);
+        SWSS_LOG_ERROR("Failed to disable drop monitor when unregistering the TAM object");
         return false;
     }
 

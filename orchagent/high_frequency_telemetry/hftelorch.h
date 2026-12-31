@@ -12,6 +12,7 @@
 #include "counternameupdater.h"
 #include "hftelprofile.h"
 
+class SwitchOrch;
 
 class HFTelOrch : public Orch
 {
@@ -19,7 +20,8 @@ public:
     HFTelOrch(
         swss::DBConnector *cfg_db,
         swss::DBConnector *state_db,
-        const std::vector<std::string> &tables);
+        const std::vector<std::string> &tables,
+        SwitchOrch *switch_orch);
     ~HFTelOrch();
     HFTelOrch(const HFTelOrch &) = delete;
     HFTelOrch &operator=(const HFTelOrch &) = delete;
@@ -40,6 +42,7 @@ public:
     static bool isSupportedHFTel(sai_object_id_t switch_id);
 
 private:
+    SwitchOrch *m_switch_orch;
     static bool querySupportedTelTypeModes(
         sai_object_id_t switch_id,
         bool &single_supported,

@@ -83,6 +83,12 @@ public:
     // Initialize the ACL groups bind to Switch
     void initAclGroupsBindToSwitch();
 
+    // SAI_SWITCH_ATTR_TAM_OBJECT_ID is a complete object list.  All TAM
+    // users register through SwitchOrch so one feature cannot replace the
+    // objects installed by another feature.
+    bool registerTamObject(const std::string &owner, sai_object_id_t tamObject);
+    bool unregisterTamObject(const std::string &owner);
+
     bool checkOrderedEcmpEnable() { return m_orderedEcmpEnable; }
 
     void onSwitchAsicSdkHealthEvent(sai_object_id_t switch_id,
@@ -189,7 +195,10 @@ private:
     swss::DBConnector *m_db;
     swss::Table m_switchTable;
     std::map<sai_acl_stage_t, referenced_object> m_aclGroups;
+    std::map<std::string, sai_object_id_t> m_tamObjects;
     sai_object_id_t m_switchTunnelId;
+
+    bool synchronizeTamObjects();
 
     // ASIC temperature sensors
     std::shared_ptr<swss::DBConnector> m_stateDb = nullptr;

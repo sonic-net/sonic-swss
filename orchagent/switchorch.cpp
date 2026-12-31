@@ -112,6 +112,69 @@ const std::set<sai_switch_asic_sdk_health_category_t> switch_asic_sdk_health_eve
 
 const std::set<std::string> switch_non_sai_attribute_set = {"ordered_ecmp"};
 
+bool SwitchOrch::synchronizeTamObjects()
+{
+    std::set<sai_object_id_t> uniqueObjects;
+    for (const auto &entry : m_tamObjects)
+    {
+        uniqueObjects.insert(entry.second);
+    }
+
+    std::vector<sai_object_id_t> objects(uniqueObjects.begin(), uniqueObjects.end());
+    sai_attribute_t attr = {};
+    attr.id = SAI_SWITCH_ATTR_TAM_OBJECT_ID;
+    attr.value.objlist.count = static_cast<uint32_t>(objects.size());
+    attr.value.objlist.list = objects.empty() ? nullptr : objects.data();
+
+    const auto status = sai_switch_api->set_switch_attribute(gSwitchId, &attr);
+    if (status != SAI_STATUS_SUCCESS)
+    {
+        SWSS_LOG_ERROR("Failed to synchronize switch TAM objects: %s",
+                       sai_serialize_status(status).c_str());
+        return false;
+    }
+
+    return true;
+}
+
+bool SwitchOrch::registerTamObject(const std::string &owner, sai_object_id_t tamObject)
+{
+    if (tamObject == SAI_NULL_OBJECT_ID)
+    {
+        SWSS_LOG_ERROR("Cannot register null TAM object for owner %s", owner.c_str());
+        return false;
+    }
+
+    const auto previous = m_tamObjects;
+    m_tamObjects[owner] = tamObject;
+    if (!synchronizeTamObjects())
+    {
+        m_tamObjects = previous;
+        return false;
+    }
+
+    return true;
+}
+
+bool SwitchOrch::unregisterTamObject(const std::string &owner)
+{
+    const auto entry = m_tamObjects.find(owner);
+    if (entry == m_tamObjects.end())
+    {
+        return true;
+    }
+
+    const auto previous = m_tamObjects;
+    m_tamObjects.erase(entry);
+    if (!synchronizeTamObjects())
+    {
+        m_tamObjects = previous;
+        return false;
+    }
+
+    return true;
+}
+
 // functions ----------------------------------------------------------------------------------------------------------
 
 static std::unordered_set<std::string> serializeSwitchCounterStats(const std::vector<sai_switch_stat_t> statIdList)

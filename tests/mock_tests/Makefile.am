@@ -115,6 +115,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 mirrororch_sample_port_sai_wrap.cpp \
                 hftelorch_ut.cpp \
                 hftelorch_notify_ut.cpp \
+                csigorch_ut.cpp \
                 coppstats_sai_wrap.cpp \
                 shlorch_ut.cpp \
                 mock_sai_fdb.cpp \
@@ -228,6 +229,7 @@ tests_SOURCES = aclorch_ut.cpp \
                 $(top_srcdir)/orchagent/dash/pbutils.cpp \
                 $(top_srcdir)/cfgmgr/coppmgr.cpp \
                 $(top_srcdir)/orchagent/twamporch.cpp \
+                $(top_srcdir)/orchagent/csigorch.cpp \
                 $(top_srcdir)/orchagent/stporch.cpp \
                 $(top_srcdir)/orchagent/nexthopkey.cpp \
                 $(top_srcdir)/orchagent/high_frequency_telemetry/hftelorch.cpp \

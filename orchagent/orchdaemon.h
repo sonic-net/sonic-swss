@@ -76,6 +76,7 @@
 #include "dash/dashmeterorch.h"
 #include "dash/dashportmaporch.h"
 #include "high_frequency_telemetry/hftelorch.h"
+#include "csigorch.h"
 #include <sairedis.h>
 #include "shlorch.h"
 
