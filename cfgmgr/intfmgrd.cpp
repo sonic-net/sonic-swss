@@ -1,4 +1,5 @@
 #include <unistd.h>
+#include <chrono>
 #include <vector>
 #include <mutex>
 #include "dbconnector.h"
@@ -67,6 +68,9 @@ int main(int argc, char **argv)
         SWSS_LOG_NOTICE("starting main loop");
         while (true)
         {
+            // Check MTU recovery even while other consumers keep select() busy.
+            intfmgr.runMtuRetries(chrono::steady_clock::now());
+
             Selectable *sel;
             int ret;
 
