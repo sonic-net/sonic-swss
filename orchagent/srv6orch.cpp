@@ -409,7 +409,20 @@ void Srv6Orch::addMySidCfgCacheEntry(const string& my_sid_key, const vector<Fiel
         dscp_mode = dscp_mode_sai;
     }
 
-    my_sid_dscp_cfg_cache_.insert({my_sid_prefix, {locator, dscp_mode}});
+    auto cfg_cache = my_sid_dscp_cfg_cache_.equal_range(my_sid_prefix);
+    auto it = cfg_cache.first;
+    for (; it != cfg_cache.second; ++it)
+    {
+        if (it->second.first == locator)
+        {
+            it->second.second = dscp_mode;
+            break;
+        }
+    }
+    if (it == cfg_cache.second)
+    {
+        my_sid_dscp_cfg_cache_.insert({my_sid_prefix, {locator, dscp_mode}});
+    }
     SWSS_LOG_INFO("Saving MySID entry %s %s DSCP mode %s", locator.c_str(), my_sid_prefix.c_str(), cfg ? cfg->c_str() : "none");
 }
 
@@ -437,6 +450,7 @@ void Srv6Orch::mySidCfgCacheRefresh()
     vector<KeyOpFieldsValuesTuple> entries;
     m_mysidCfgTable.getContent(entries);
 
+    my_sid_dscp_cfg_cache_.clear();
     for (const auto& entry : entries)
     {
         addMySidCfgCacheEntry(kfvKey(entry), kfvFieldsValues(entry));
