@@ -32,6 +32,7 @@ extern NeighOrch*           gNeighOrch;
 extern sai_switch_api_t*    sai_switch_api;
 extern Directory<Orch*>     gDirectory;
 extern string               gMySwitchType;
+extern MacAddress           gMacAddress;
 
 const map<string, sai_bfd_session_type_t> session_type_map =
 {
@@ -608,7 +609,9 @@ bool BfdOrch::create_bfd_session(const string& key, const vector<FieldValueTuple
             }
             else
             {
-                memcpy(attr.value.mac, port.m_mac.getMac(), sizeof(sai_mac_t));
+                // Physical ports have no m_mac; use the router MAC like the RIF does.
+                MacAddress port_mac = port.m_mac ? port.m_mac : gMacAddress;
+                memcpy(attr.value.mac, port_mac.getMac(), sizeof(sai_mac_t));
             }
             attrs.emplace_back(attr);
 
