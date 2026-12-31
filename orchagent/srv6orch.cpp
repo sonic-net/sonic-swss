@@ -1349,6 +1349,13 @@ void Srv6Orch::updateNeighbor(const NeighborUpdate& update)
 
             SWSS_LOG_INFO("SID %s removed successfully", my_sid_string.c_str());
 
+            // A newer SET or DEL for this SID takes precedence over replaying the old entry.
+            if (getRetryCache(APP_SRV6_MY_SID_TABLE_NAME)->getRetryMap().count(my_sid_string) != 0 ||
+                getConsumerBase(APP_SRV6_MY_SID_TABLE_NAME)->m_toSync.count(my_sid_string) != 0)
+            {
+                continue;
+            }
+
             vector<FieldValueTuple> fields = {{"action", end_action}, {"adj", adj}};
             if (!dt_vrf.empty())
             {
