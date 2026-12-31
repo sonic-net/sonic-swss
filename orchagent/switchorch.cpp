@@ -1279,13 +1279,6 @@ bool SwitchOrch::setSwitchTrimming(const SwitchTrimming &trim)
 
     auto tObj = trimHlpr.getConfig();
 
-    auto dscpBak = false;
-    auto tcBak = false;
-    auto queueBak = false;
-
-    auto tcUpdate = false;
-    auto tcSync = false;
-
     auto cfgUpd = false;
 
     if (!trimCap.isSwitchTrimmingSupported())
@@ -1304,6 +1297,7 @@ bool SwitchOrch::setSwitchTrimming(const SwitchTrimming &trim)
                 return false;
             }
 
+            trimHlpr.setSize(trim.size.value);
             cfgUpd = true;
         }
     }
@@ -1332,23 +1326,7 @@ bool SwitchOrch::setSwitchTrimming(const SwitchTrimming &trim)
                 return false;
             }
 
-            if (trimHlpr.isSymDscpMode(tObj))
-            {
-                dscpBak = true;
-            }
-
-            if (!trimHlpr.isSymDscpMode(trim))
-            {
-                if (!tObj.tc.cache.is_set)
-                {
-                    tcUpdate = true;
-                }
-                else
-                {
-                    tObj.tc.value = tObj.tc.cache.value;
-                }
-            }
-
+            trimHlpr.setDscpMode(trim.dscp.mode.value);
             cfgUpd = true;
         }
     }
@@ -1371,15 +1349,30 @@ bool SwitchOrch::setSwitchTrimming(const SwitchTrimming &trim)
                 return false;
             }
 
+            trimHlpr.setDscpValue(trim.dscp.value);
             cfgUpd = true;
         }
     }
 
     if (trim.tc.is_set)
     {
-        if (!tObj.tc.is_set || (tObj.tc.value != trim.tc.value) || tcUpdate)
+        if (trimHlpr.isSymDscpMode(trim))
         {
-            if (!trimHlpr.isSymDscpMode(trim))
+            if (!tObj.tc.cache.is_set || (tObj.tc.cache.value != trim.tc.value))
+            {
+                if (!trimCap.validateTrimTcCap(trim.tc.value))
+                {
+                    SWSS_LOG_ERROR("Failed to validate switch trimming TC value: capability is not supported");
+                    return false;
+                }
+
+                SWSS_LOG_WARN("Skip setting switch trimming TC value for symmetric DSCP mode");
+                trimHlpr.setTcCache(trim.tc.value);
+            }
+        }
+        else
+        {
+            if (!tObj.tc.is_set || (tObj.tc.value != trim.tc.value))
             {
                 if (!trimCap.validateTrimTcCap(trim.tc.value))
                 {
@@ -1393,25 +1386,19 @@ bool SwitchOrch::setSwitchTrimming(const SwitchTrimming &trim)
                     return false;
                 }
 
-                tcSync = true;
+                trimHlpr.setTcValue(trim.tc.value);
+                cfgUpd = true;
             }
-            else
+
+            if (!tObj.tc.cache.is_set || (tObj.tc.cache.value != trim.tc.value))
             {
-                SWSS_LOG_WARN("Skip setting switch trimming TC value for symmetric DSCP mode");
+                trimHlpr.setTcCache(trim.tc.value);
             }
-
-            cfgUpd = true;
-        }
-
-        // Cache synchronization and backup are mutually exclusive
-        if (!tcSync)
-        {
-            tcBak = true;
         }
     }
     else
     {
-        if (tObj.tc.is_set)
+        if (tObj.tc.cache.is_set)
         {
             SWSS_LOG_ERROR("Failed to remove switch trimming TC configuration: operation is not supported");
             return false;
@@ -1434,11 +1421,7 @@ bool SwitchOrch::setSwitchTrimming(const SwitchTrimming &trim)
                 return false;
             }
 
-            if (trimHlpr.isStaticQueueMode(tObj))
-            {
-                queueBak = true;
-            }
-
+            trimHlpr.setQueueMode(trim.queue.mode.value);
             cfgUpd = true;
         }
     }
@@ -1467,48 +1450,15 @@ bool SwitchOrch::setSwitchTrimming(const SwitchTrimming &trim)
                 return false;
             }
 
+            trimHlpr.setQueueIndex(trim.queue.index.value);
             cfgUpd = true;
         }
     }
 
-    // Don't update internal cache when config remains unchanged
     if (!cfgUpd)
     {
         SWSS_LOG_NOTICE("Switch trimming in SAI is up-to-date");
         return true;
-    }
-
-    if (dscpBak || tcBak || queueBak || tcSync) // Custom configuration update
-    {
-        auto cfg = trim;
-
-        if (dscpBak) // Override dscp configuration during transition from symmetric -> asymmetric
-        {
-            cfg.dscp = tObj.dscp;
-            cfg.dscp.mode = trim.dscp.mode;
-        }
-
-        if (tcBak) // Override tc configuration to pass synchronization cache
-        {
-            cfg.tc.cache = tObj.tc.cache;
-        }
-
-        if (queueBak) // override queue configuration during transition from static -> dynamic
-        {
-            cfg.queue.index = tObj.queue.index;
-        }
-
-        if (tcSync) // Update tc synchronization cache
-        {
-            cfg.tc.cache.value = trim.tc.value;
-            cfg.tc.cache.is_set = true;
-        }
-
-        trimHlpr.setConfig(cfg);
-    }
-    else // Regular configuration update
-    {
-        trimHlpr.setConfig(trim);
     }
 
     SWSS_LOG_NOTICE("Set switch trimming in SAI");

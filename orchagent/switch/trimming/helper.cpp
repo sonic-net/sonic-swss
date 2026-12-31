@@ -44,19 +44,51 @@ bool SwitchTrimmingHelper::isSymDscpMode(const SwitchTrimming &cfg) const
     return cfg.dscp.mode.is_set && (cfg.dscp.mode.value == SAI_PACKET_TRIM_DSCP_RESOLUTION_MODE_DSCP_VALUE);
 }
 
-bool SwitchTrimmingHelper::isStaticQueueMode(const SwitchTrimming &cfg) const
-{
-    return cfg.queue.mode.is_set && (cfg.queue.mode.value == SAI_PACKET_TRIM_QUEUE_RESOLUTION_MODE_STATIC);
-}
-
 const SwitchTrimming& SwitchTrimmingHelper::getConfig() const
 {
     return cfg;
 }
 
-void SwitchTrimmingHelper::setConfig(const SwitchTrimming &value)
+void SwitchTrimmingHelper::setSize(sai_uint32_t value)
 {
-    cfg = value;
+    cfg.size.value = value;
+    cfg.size.is_set = true;
+}
+
+void SwitchTrimmingHelper::setDscpMode(sai_packet_trim_dscp_resolution_mode_t value)
+{
+    cfg.dscp.mode.value = value;
+    cfg.dscp.mode.is_set = true;
+}
+
+void SwitchTrimmingHelper::setDscpValue(sai_uint8_t value)
+{
+    cfg.dscp.value = value;
+    cfg.dscp.is_set = true;
+}
+
+void SwitchTrimmingHelper::setTcValue(sai_uint8_t value)
+{
+    cfg.tc.value = value;
+    cfg.tc.is_set = true;
+}
+
+void SwitchTrimmingHelper::setTcCache(sai_uint8_t value)
+{
+    cfg.tc.cache.value = value;
+    cfg.tc.cache.is_set = true;
+}
+
+void SwitchTrimmingHelper::setQueueMode(sai_packet_trim_queue_resolution_mode_t value)
+{
+    cfg.queue.mode.value = value;
+    cfg.queue.mode.is_set = true;
+}
+
+void SwitchTrimmingHelper::setQueueIndex(sai_uint8_t value)
+{
+    cfg.queue.index.value = value;
+    cfg.queue.index.is_set = true;
 }
 
 bool SwitchTrimmingHelper::parseTrimSize(SwitchTrimming &cfg, const std::string &field, const std::string &value) const
