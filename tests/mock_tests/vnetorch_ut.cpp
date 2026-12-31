@@ -5220,6 +5220,171 @@ namespace vnetorch_test
             checkCustomMonitorDeleted("100.100.1.1/32", m);
     }
 
+    // Moving a router interface to another VNET: removing its IP must keep the
+    // VNET binding intact, and the SET that names the new VNET must wait while
+    // the old RIF is still in place and then create the RIF in the new VNET's
+    // virtual router.
+    TEST_F(VNetOrchTest, VnetIntfRebindWaitsForOldRif)
+    {
+        setVxlanTunnel("tunnel_6000", "60.60.60.60");
+        setVnet("Vnet6000", "tunnel_6000", "6000", "");
+        setVnet("Vnet6001", "tunnel_6000", "6001", "");
+        const sai_object_id_t vr_old = m_vnetOrch->getTypePtr<VNetVrfObject>("Vnet6000")->getVRidIngress();
+        const sai_object_id_t vr_new = m_vnetOrch->getTypePtr<VNetVrfObject>("Vnet6001")->getVRidIngress();
+        ASSERT_NE(vr_old, vr_new);
+
+        createVnetL3Interface("Ethernet20", "Vnet6000", "10.60.0.8/31");
+        addNeighbor("Ethernet20", "10.60.0.9", "00:01:02:03:04:05");
+        ASSERT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet20").vrf_id, vr_old);
+
+        // Removing the IP first must not erase the VNET binding while the RIF exists.
+        auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        intfConsumer->addToSync({{"Ethernet20:10.60.0.8/31", DEL_COMMAND, {}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+        EXPECT_EQ(intfConsumer->m_toSync.count("Ethernet20:10.60.0.8/31"), 0U);
+        EXPECT_EQ(gIntfsOrch->m_vnetInfses.at("Ethernet20"), "Vnet6000");
+
+        // Unbind and rebind arrive while the neighbor still holds the RIF.
+        intfConsumer->addToSync({{"Ethernet20", DEL_COMMAND, {}}});
+        intfConsumer->addToSync({{"Ethernet20", SET_COMMAND, {{"vnet_name", "Vnet6001"}}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+
+        EXPECT_EQ(intfConsumer->m_toSync.count("Ethernet20"), 2U);
+        EXPECT_EQ(gIntfsOrch->m_vnetInfses.at("Ethernet20"), "Vnet6000");
+        EXPECT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet20").vrf_id, vr_old);
+
+        // Releasing the neighbor lets the old RIF go and the new one be created.
+        auto neighConsumer = dynamic_cast<Consumer *>(gNeighOrch->getExecutor(APP_NEIGH_TABLE_NAME));
+        neighConsumer->addToSync({{"Ethernet20:10.60.0.9", DEL_COMMAND, {}}});
+        static_cast<Orch *>(gNeighOrch)->doTask(*neighConsumer);
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+
+        EXPECT_EQ(intfConsumer->m_toSync.count("Ethernet20"), 0U);
+        EXPECT_EQ(gIntfsOrch->m_vnetInfses.at("Ethernet20"), "Vnet6001");
+        EXPECT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet20").vrf_id, vr_new);
+    }
+
+    // Moving a VNET router interface to the default VRF must wait while the old
+    // VNET RIF is still held by a neighbor, then recreate the RIF in the default VR.
+    TEST_F(VNetOrchTest, VnetIntfRebindToDefaultVrfWaitsForOldRif)
+    {
+        setVxlanTunnel("tunnel_6002", "60.60.60.62");
+        setVnet("Vnet6002", "tunnel_6002", "6002", "");
+        const sai_object_id_t vr_old = m_vnetOrch->getTypePtr<VNetVrfObject>("Vnet6002")->getVRidIngress();
+        ASSERT_NE(vr_old, gVirtualRouterId);
+
+        createVnetL3Interface("Ethernet20", "Vnet6002", "10.60.0.10/31");
+        addNeighbor("Ethernet20", "10.60.0.11", "00:01:02:03:04:06");
+        ASSERT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet20").vrf_id, vr_old);
+
+        auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        intfConsumer->addToSync({{"Ethernet20:10.60.0.10/31", DEL_COMMAND, {}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+
+        intfConsumer->addToSync({{"Ethernet20", DEL_COMMAND, {}}});
+        intfConsumer->addToSync({{"Ethernet20", SET_COMMAND, {{"NULL", "NULL"}}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+
+        EXPECT_EQ(intfConsumer->m_toSync.count("Ethernet20"), 2U);
+        EXPECT_EQ(gIntfsOrch->m_vnetInfses.at("Ethernet20"), "Vnet6002");
+        EXPECT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet20").vrf_id, vr_old);
+
+        auto neighConsumer = dynamic_cast<Consumer *>(gNeighOrch->getExecutor(APP_NEIGH_TABLE_NAME));
+        neighConsumer->addToSync({{"Ethernet20:10.60.0.11", DEL_COMMAND, {}}});
+        static_cast<Orch *>(gNeighOrch)->doTask(*neighConsumer);
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+
+        EXPECT_EQ(intfConsumer->m_toSync.count("Ethernet20"), 0U);
+        EXPECT_EQ(gIntfsOrch->m_vnetInfses.count("Ethernet20"), 0U);
+        EXPECT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet20").vrf_id, gVirtualRouterId);
+    }
+
+    // Moving a VNET router interface to a regular VRF must wait while the old
+    // VNET RIF is still held by a neighbor, then recreate the RIF in the target VRF.
+    TEST_F(VNetOrchTest, VnetIntfRebindToVrfWaitsForOldRif)
+    {
+        setVxlanTunnel("tunnel_6003", "60.60.60.63");
+        setVnet("Vnet6003", "tunnel_6003", "6003", "");
+        const sai_object_id_t vr_old = m_vnetOrch->getTypePtr<VNetVrfObject>("Vnet6003")->getVRidIngress();
+
+        auto *vrfConsumer = dynamic_cast<Consumer *>(gVrfOrch->getExecutor(APP_VRF_TABLE_NAME));
+        vrfConsumer->addToSync({{"Vrf_6003", SET_COMMAND, {}}});
+        static_cast<Orch *>(gVrfOrch)->doTask(*vrfConsumer);
+        const sai_object_id_t vr_new = gVrfOrch->getVRFid("Vrf_6003");
+        ASSERT_NE(vr_old, vr_new);
+
+        createVnetL3Interface("Ethernet20", "Vnet6003", "10.60.0.12/31");
+        addNeighbor("Ethernet20", "10.60.0.13", "00:01:02:03:04:07");
+        ASSERT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet20").vrf_id, vr_old);
+
+        auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        intfConsumer->addToSync({{"Ethernet20:10.60.0.12/31", DEL_COMMAND, {}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+
+        intfConsumer->addToSync({{"Ethernet20", DEL_COMMAND, {}}});
+        intfConsumer->addToSync({{"Ethernet20", SET_COMMAND, {{"vrf_name", "Vrf_6003"}}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+
+        EXPECT_EQ(intfConsumer->m_toSync.count("Ethernet20"), 2U);
+        EXPECT_EQ(gIntfsOrch->m_vnetInfses.at("Ethernet20"), "Vnet6003");
+        EXPECT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet20").vrf_id, vr_old);
+
+        auto neighConsumer = dynamic_cast<Consumer *>(gNeighOrch->getExecutor(APP_NEIGH_TABLE_NAME));
+        neighConsumer->addToSync({{"Ethernet20:10.60.0.13", DEL_COMMAND, {}}});
+        static_cast<Orch *>(gNeighOrch)->doTask(*neighConsumer);
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+
+        EXPECT_EQ(intfConsumer->m_toSync.count("Ethernet20"), 0U);
+        EXPECT_EQ(gIntfsOrch->m_vnetInfses.count("Ethernet20"), 0U);
+        EXPECT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet20").vrf_id, vr_new);
+    }
+
+    // Rebinding a VNET sub-interface when removeSubPort() fails after the old
+    // RIF is deleted must retry sub-port cleanup, clear both tracking records
+    // once the port reference drops, and then drain the pending rebind SET.
+    TEST_F(VNetOrchTest, VnetSubIntfRebindRetriesSubPortRemoval)
+    {
+        setVxlanTunnel("tunnel_6004", "60.60.60.64");
+        setVnet("Vnet6004", "tunnel_6004", "6004", "");
+        setVnet("Vnet6005", "tunnel_6004", "6005", "");
+        const sai_object_id_t vr_old = m_vnetOrch->getTypePtr<VNetVrfObject>("Vnet6004")->getVRidIngress();
+        const sai_object_id_t vr_new = m_vnetOrch->getTypePtr<VNetVrfObject>("Vnet6005")->getVRidIngress();
+        ASSERT_NE(vr_old, vr_new);
+
+        auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        intfConsumer->addToSync({{"Ethernet20.10", SET_COMMAND,
+                                  {{"vnet_name", "Vnet6004"}, {"vlan", "10"}, {"admin_status", "up"}}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+        ASSERT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet20.10").vrf_id, vr_old);
+        ASSERT_EQ(gIntfsOrch->m_vnetInfses.at("Ethernet20.10"), "Vnet6004");
+
+        // Hold an extra port reference so removeSubPort() fails after RIF removal.
+        gPortsOrch->increasePortRefCount("Ethernet20.10");
+
+        intfConsumer->addToSync({{"Ethernet20.10", DEL_COMMAND, {}}});
+        intfConsumer->addToSync({{"Ethernet20.10", SET_COMMAND,
+                                  {{"vnet_name", "Vnet6005"}, {"vlan", "10"}, {"admin_status", "up"}}}});
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+
+        EXPECT_EQ(gIntfsOrch->getSyncdIntfses().count("Ethernet20.10"), 0U);
+        EXPECT_EQ(intfConsumer->m_toSync.count("Ethernet20.10"), 2U);
+        EXPECT_TRUE(gIntfsOrch->isIntfChangeInProgress("Ethernet20.10"));
+        EXPECT_EQ(gIntfsOrch->m_vnetInfses.at("Ethernet20.10"), "Vnet6004");
+
+        // Releasing the port reference lets sub-port cleanup and the rebind finish.
+        gPortsOrch->decreasePortRefCount("Ethernet20.10");
+        static_cast<Orch *>(gIntfsOrch)->doTask(*intfConsumer);
+
+        EXPECT_EQ(intfConsumer->m_toSync.count("Ethernet20.10"), 0U);
+        EXPECT_FALSE(gIntfsOrch->isIntfChangeInProgress("Ethernet20.10"));
+        EXPECT_EQ(gIntfsOrch->m_vnetInfses.at("Ethernet20.10"), "Vnet6005");
+        EXPECT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet20.10").vrf_id, vr_new);
+    }
+
     // test_vnet_local_route_single: a VNET local route with a single directly-
     // connected nexthop. The route is programmed inside the VNET's VR and points
     // at the neighbor's IP next hop; deleting it removes the route.

@@ -981,9 +981,17 @@ void IntfsOrch::doTask(Consumer &consumer)
                 }
             }
 
-            if (m_vnetInfses.find(alias) != m_vnetInfses.end())
+            auto vnet_it = m_vnetInfses.find(alias);
+            if (vnet_it != m_vnetInfses.end())
             {
-                vnet_name = m_vnetInfses.at(alias);
+                if ((!vnet_name.empty() && vnet_name != vnet_it->second) || !vrf_name.empty())
+                {
+                    SWSS_LOG_DEBUG("Interface '%s' is still bound to VNET '%s'; deferring rebind until the old binding is removed.",
+                                   alias.c_str(), vnet_it->second.c_str());
+                    it++;
+                    continue;
+                }
+                vnet_name = vnet_it->second;
             }
 
             if (!vnet_name.empty())
@@ -1181,12 +1189,31 @@ void IntfsOrch::doTask(Consumer &consumer)
             /* Cannot locate interface */
             if (!gPortsOrch->getPort(alias, port))
             {
+                if (!ip_prefix_in_key)
+                {
+                    m_vnetInfses.erase(alias);
+                    m_removingIntfses.erase(alias);
+                }
                 it = consumer.m_toSync.erase(it);
                 continue;
             }
 
             if (m_syncdIntfses.find(alias) == m_syncdIntfses.end())
             {
+                if (!ip_prefix_in_key && port.m_type == Port::SUBPORT)
+                {
+                    if (!gPortsOrch->removeSubPort(alias))
+                    {
+                        m_removingIntfses.insert(alias);
+                        it++;
+                        continue;
+                    }
+                }
+                if (!ip_prefix_in_key)
+                {
+                    m_vnetInfses.erase(alias);
+                    m_removingIntfses.erase(alias);
+                }
                 /* Cannot locate the interface */
                 it = consumer.m_toSync.erase(it);
                 continue;
@@ -1213,11 +1240,19 @@ void IntfsOrch::doTask(Consumer &consumer)
 
                 if (vnet_orch->delIntf(alias, vnet_name, ip_prefix_in_key ? &ip_prefix : nullptr))
                 {
-                    m_vnetInfses.erase(alias);
+                    if (!ip_prefix_in_key)
+                    {
+                        m_vnetInfses.erase(alias);
+                        m_removingIntfses.erase(alias);
+                    }
                     it = consumer.m_toSync.erase(it);
                 }
                 else
                 {
+                    if (!ip_prefix_in_key)
+                    {
+                        m_removingIntfses.insert(alias);
+                    }
                     it++;
                     continue;
                 }
