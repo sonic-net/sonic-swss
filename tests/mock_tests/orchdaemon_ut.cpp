@@ -68,6 +68,17 @@ namespace orchdaemon_test
         orchd->logRotate();
     }
 
+    TEST_F(OrchDaemonTest, sairedisLogRotateFlagNotClearedAtStartup)
+    {
+        Recorder::Instance().sairedis.setRotate(true);
+        // Set the shutdown flag so start() returns instead of looping forever
+        gOrchShutdownRequested = SIGTERM;
+        orchd->start(1000);
+        gOrchShutdownRequested = 0;
+        EXPECT_TRUE(Recorder::Instance().sairedis.isRotate());
+        Recorder::Instance().sairedis.setRotate(false);
+    }
+
     TEST(ExecutorStatTest, RecordAndReset)
     {
         ExecutorStat s;

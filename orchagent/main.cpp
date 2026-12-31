@@ -31,6 +31,7 @@ extern "C" {
 #include "notifications.h"
 #include <signal.h>
 #include "warm_restart.h"
+#include "sighup.h"
 #include "gearboxutils.h"
 #include "macsecpost.h"
 
@@ -119,17 +120,6 @@ void usage()
     cout << "    -R enable the ring thread feature" << endl;
     cout << "    -M enable SAI MACSec POST" << endl;
     cout << "    -F enable BGP FIB suppression" << endl;
-}
-
-void sighup_handler(int signo)
-{
-    /*
-     * Don't do any logging since they are using mutexes.
-     */
-    Recorder::Instance().retry.setRotate(true);
-    Recorder::Instance().swss.setRotate(true);
-    Recorder::Instance().sairedis.setRotate(true);
-    Recorder::Instance().respub.setRotate(true);
 }
 
 void fatal_signal_handler(int signo)
@@ -426,24 +416,19 @@ bool getSystemPortConfigList(DBConnector *cfgDb, DBConnector *appDb, vector<sai_
 
 int main(int argc, char **argv)
 {
+    /*
+     * Install the SIGHUP handler before any thread is started; until then
+     * SIGHUP terminates orchagent. This also constructs the Recorder
+     * singleton before any signal handler can use it.
+     */
+    setupSighupHandler();
+
     swss::Logger::linkToDbNative("orchagent", "NOTICE", true);
 
     SWSS_LOG_ENTER();
 
     WarmStart::initialize("orchagent", "swss", 0, false, true);
     WarmStart::checkWarmStart("orchagent", "swss");
-
-    /*
-     * Construct the Recorder singleton before registering fatal handlers so
-     * fatal_signal_handler() never triggers function-local static initialization.
-     */
-    (void)Recorder::Instance();
-
-    if (signal(SIGHUP, sighup_handler) == SIG_ERR)
-    {
-        SWSS_LOG_ERROR("failed to setup SIGHUP action");
-        exit(1);
-    }
 
     register_fatal_signal_handler(SIGABRT);
     register_fatal_signal_handler(SIGSEGV);

@@ -53,6 +53,7 @@ orchagent_SOURCES = \
             $(top_srcdir)/lib/recorder.cpp \
             $(top_srcdir)/lib/orch_zmq_config.cpp \
             orchdaemon.cpp \
+            sighup.cpp \
             orch.cpp \
             notifications.cpp \
             nhgorch.cpp \
