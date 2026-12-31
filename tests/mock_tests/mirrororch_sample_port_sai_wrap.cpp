@@ -14,6 +14,12 @@
 extern sai_port_api_t *sai_port_api;
 extern sai_samplepacket_api_t *sai_samplepacket_api;
 
+namespace mirror_sample_port_wrap_ut
+{
+    extern sai_object_id_t g_fail_ingress_mirror_session_port_id;
+    extern sai_object_id_t g_fail_egress_mirror_session_port_id;
+}
+
 namespace
 {
     sai_port_api_t *g_real_port_api = nullptr;
@@ -27,13 +33,17 @@ namespace
     std::map<sai_object_id_t, sai_object_id_t> g_egress_samplepacket;
     std::map<sai_object_id_t, sai_object_id_t> g_ingress_mirror;
     std::map<sai_object_id_t, sai_object_id_t> g_egress_mirror;
+    std::map<sai_object_id_t, sai_object_id_t> g_ingress_port_mirror;
+    std::map<sai_object_id_t, sai_object_id_t> g_egress_port_mirror;
 
     bool isIntercepted(sai_attr_id_t id)
     {
         return id == SAI_PORT_ATTR_INGRESS_SAMPLEPACKET_ENABLE
             || id == SAI_PORT_ATTR_INGRESS_SAMPLE_MIRROR_SESSION
             || id == SAI_PORT_ATTR_EGRESS_SAMPLEPACKET_ENABLE
-            || id == SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION;
+            || id == SAI_PORT_ATTR_EGRESS_SAMPLE_MIRROR_SESSION
+            || id == SAI_PORT_ATTR_INGRESS_MIRROR_SESSION
+            || id == SAI_PORT_ATTR_EGRESS_MIRROR_SESSION;
     }
 
     extern "C" sai_status_t wrap_set_port_attribute(
@@ -97,6 +107,34 @@ namespace
             return SAI_STATUS_INVALID_PARAMETER;
         }
 
+        if (attr->id == SAI_PORT_ATTR_INGRESS_MIRROR_SESSION
+            || attr->id == SAI_PORT_ATTR_EGRESS_MIRROR_SESSION)
+        {
+            const bool ingress = (attr->id == SAI_PORT_ATTR_INGRESS_MIRROR_SESSION);
+            const sai_object_id_t fail_port_id = ingress
+                ? mirror_sample_port_wrap_ut::g_fail_ingress_mirror_session_port_id
+                : mirror_sample_port_wrap_ut::g_fail_egress_mirror_session_port_id;
+            if (fail_port_id != SAI_NULL_OBJECT_ID && fail_port_id == port_id)
+            {
+                return SAI_STATUS_INSUFFICIENT_RESOURCES;
+            }
+
+            auto &store = ingress ? g_ingress_port_mirror : g_egress_port_mirror;
+            if (attr->value.objlist.count == 0)
+            {
+                store.erase(port_id);
+                return SAI_STATUS_SUCCESS;
+            }
+            if (attr->value.objlist.count == 1
+                && attr->value.objlist.list != nullptr
+                && attr->value.objlist.list[0] != SAI_NULL_OBJECT_ID)
+            {
+                store[port_id] = attr->value.objlist.list[0];
+                return SAI_STATUS_SUCCESS;
+            }
+            return SAI_STATUS_INVALID_PARAMETER;
+        }
+
         return g_real_port_api->set_port_attribute(port_id, attr);
     }
 
@@ -116,6 +154,27 @@ namespace
                 auto it = store.find(port_id);
                 attr_list[0].value.oid =
                     (it != store.end()) ? it->second : SAI_NULL_OBJECT_ID;
+                return SAI_STATUS_SUCCESS;
+            }
+
+            if (attr_list[0].id == SAI_PORT_ATTR_INGRESS_MIRROR_SESSION
+                || attr_list[0].id == SAI_PORT_ATTR_EGRESS_MIRROR_SESSION)
+            {
+                auto &store = (attr_list[0].id == SAI_PORT_ATTR_INGRESS_MIRROR_SESSION)
+                    ? g_ingress_port_mirror : g_egress_port_mirror;
+                auto it = store.find(port_id);
+                if (it == store.end())
+                {
+                    attr_list[0].value.objlist.count = 0;
+                    return SAI_STATUS_SUCCESS;
+                }
+                if (attr_list[0].value.objlist.count < 1 || !attr_list[0].value.objlist.list)
+                {
+                    attr_list[0].value.objlist.count = 1;
+                    return SAI_STATUS_BUFFER_OVERFLOW;
+                }
+                attr_list[0].value.objlist.count = 1;
+                attr_list[0].value.objlist.list[0] = it->second;
                 return SAI_STATUS_SUCCESS;
             }
 
@@ -171,6 +230,8 @@ namespace
 namespace mirror_sample_port_wrap_ut
 {
     bool g_fail_mirror_session_set = false;
+    sai_object_id_t g_fail_ingress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+    sai_object_id_t g_fail_egress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
     bool g_fail_samplepacket_enable_set = false;
     bool g_fail_egress_samplepacket_enable_set = false;
     bool g_fail_samplepacket_create = false;
@@ -179,6 +240,8 @@ namespace mirror_sample_port_wrap_ut
     void install()
     {
         g_fail_mirror_session_set = false;
+        g_fail_ingress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+        g_fail_egress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
         g_fail_samplepacket_enable_set = false;
         g_fail_egress_samplepacket_enable_set = false;
         g_fail_samplepacket_create = false;
@@ -206,6 +269,8 @@ namespace mirror_sample_port_wrap_ut
         g_egress_samplepacket.clear();
         g_ingress_mirror.clear();
         g_egress_mirror.clear();
+        g_ingress_port_mirror.clear();
+        g_egress_port_mirror.clear();
         sai_port_api = &g_wrap_port_api;
         sai_samplepacket_api = &g_wrap_samplepacket_api;
     }
@@ -213,6 +278,8 @@ namespace mirror_sample_port_wrap_ut
     void uninstall()
     {
         g_fail_mirror_session_set = false;
+        g_fail_ingress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
+        g_fail_egress_mirror_session_port_id = SAI_NULL_OBJECT_ID;
         g_fail_samplepacket_enable_set = false;
         g_fail_egress_samplepacket_enable_set = false;
         g_fail_samplepacket_create = false;
@@ -230,5 +297,7 @@ namespace mirror_sample_port_wrap_ut
         g_egress_samplepacket.clear();
         g_ingress_mirror.clear();
         g_egress_mirror.clear();
+        g_ingress_port_mirror.clear();
+        g_egress_port_mirror.clear();
     }
 }
