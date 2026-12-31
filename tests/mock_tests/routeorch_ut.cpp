@@ -2952,6 +2952,264 @@ namespace routeorch_test
     }
 
     /*
+     * With the group table full, a group starts as a temporary one: a single
+     * next hop standing in for it. Taking another next hop, and later the
+     * promotion to the real group, change its SAI ID. The route moves to the
+     * new ID in the same NhgOrch pass, before the old next hop is released.
+     */
+    TEST_F(RouteOrchTest, NhgTemporaryGroupMovesItsRouteBeforeReleasingItsNextHop)
+    {
+        const string index = "nhg_temp_replace";
+        const IpPrefix prefix("2.2.5.0/24");
+        const NextHopKey nh2("10.0.0.2@Ethernet0");
+        const NextHopKey nh3("10.0.0.3@Ethernet0");
+
+        auto nhg_consumer = dynamic_cast<Consumer *>(gNhgOrch->getExecutor(APP_NEXTHOP_GROUP_TABLE_NAME));
+        auto route_consumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        ASSERT_NE(nhg_consumer, nullptr);
+        ASSERT_NE(route_consumer, nullptr);
+
+        auto feed = [](Consumer *consumer, Orch *orch, const KeyOpFieldsValuesTuple &entry) {
+            deque<KeyOpFieldsValuesTuple> entries{entry};
+            consumer->addToSync(entries);
+            orch->doTask();
+        };
+        auto routeNextHopId = [&prefix]() {
+            sai_route_entry_t route_entry;
+            route_entry.vr_id = gVirtualRouterId;
+            route_entry.switch_id = gSwitchId;
+            swss::copy(route_entry.destination, prefix);
+            sai_attribute_t attr;
+            attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+            attr.value.oid = SAI_NULL_OBJECT_ID;
+            EXPECT_EQ(sai_route_api->get_route_entry_attribute(&route_entry, 1, &attr), SAI_STATUS_SUCCESS);
+            return attr.value.oid;
+        };
+
+        struct MaxNhgCount
+        {
+            unsigned saved = gRouteOrch->m_maxNextHopGroupCount;
+            ~MaxNhgCount() { gRouteOrch->m_maxNextHopGroupCount = saved; }
+        } max_nhg_count;
+        gRouteOrch->m_maxNextHopGroupCount = gRouteOrch->getNhgCount() + NhgOrch::getSyncedNhgCount();
+
+        feed(nhg_consumer, gNhgOrch, {index, "SET", {{"nexthop", "10.0.0.2,10.0.0.3"}, {"ifname", "Ethernet0,Ethernet0"}}});
+        ASSERT_TRUE(gNhgOrch->hasNhg(index));
+        ASSERT_TRUE(gNhgOrch->getNhg(index).isTemp());
+        const NextHopKey first = *gNhgOrch->getNhg(index).getKey().getNextHops().begin();
+        const NextHopKey other = (first == nh2) ? nh3 : nh2;
+        const sai_object_id_t first_id = gNeighOrch->getNextHopId(first);
+        const sai_object_id_t other_id = gNeighOrch->getNextHopId(other);
+        ASSERT_EQ(gNhgOrch->getNhg(index).getId(), first_id);
+
+        feed(route_consumer, gRouteOrch, {prefix.to_string(), "SET", {{"nexthop_group", index}}});
+        ASSERT_EQ(routeNextHopId(), first_id);
+        const int first_refs = gNeighOrch->getNextHopRefCount(first);
+        const int other_refs = gNeighOrch->getNextHopRefCount(other);
+
+        /* The table is still full and the key no longer has the temporary
+         * group's next hop; 10.0.0.99 is not resolved, so the other one is
+         * the only candidate. */
+        feed(nhg_consumer, gNhgOrch, {index, "SET", {{"nexthop", other.ip_address.to_string() + ",10.0.0.99"},
+                                                     {"ifname", "Ethernet0,Ethernet0"}}});
+        ASSERT_TRUE(gNhgOrch->getNhg(index).isTemp());
+        EXPECT_EQ(gNhgOrch->getNhg(index).getId(), other_id);
+        EXPECT_EQ(routeNextHopId(), other_id);
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(first), first_refs - 1);
+        EXPECT_EQ(gNeighOrch->getNextHopRefCount(other), other_refs + 1);
+
+        /* Room again: the promotion creates the group and moves the route. */
+        gRouteOrch->m_maxNextHopGroupCount = max_nhg_count.saved;
+        feed(nhg_consumer, gNhgOrch, {index, "SET", {{"nexthop", "10.0.0.2,10.0.0.3"}, {"ifname", "Ethernet0,Ethernet0"}}});
+        EXPECT_TRUE(nhg_consumer->m_toSync.empty());
+        ASSERT_FALSE(gNhgOrch->getNhg(index).isTemp());
+        const sai_object_id_t group_id = gNhgOrch->getNhg(index).getId();
+        EXPECT_NE(group_id, other_id);
+        EXPECT_EQ(routeNextHopId(), group_id);
+
+        feed(route_consumer, gRouteOrch, {prefix.to_string(), "DEL", {}});
+        feed(nhg_consumer, gNhgOrch, {index, "DEL", {}});
+        ASSERT_FALSE(gNhgOrch->hasNhg(index));
+    }
+
+    /*
+     * A group that shrank to one next hop keeps its SAI group object. With the
+     * group table full, a new group of several next hops takes the entry of
+     * such a group instead of starting as a temporary one: the kept group is
+     * replaced by its next hop, one no route uses first.
+     */
+    TEST_F(RouteOrchTest, NhgTableFullReleasesAKeptGroupOfOneNextHop)
+    {
+        const string used = "nhg_kept_used";
+        const string unused = "nhg_kept_unused";
+        const string new1 = "nhg_new1";
+        const string new2 = "nhg_new2";
+        const IpPrefix prefix("2.2.6.0/24");
+        const NextHopKey nh2("10.0.0.2@Ethernet0");
+        const NextHopKey nh3("10.0.0.3@Ethernet0");
+
+        auto nhg_consumer = dynamic_cast<Consumer *>(gNhgOrch->getExecutor(APP_NEXTHOP_GROUP_TABLE_NAME));
+        auto route_consumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        ASSERT_NE(nhg_consumer, nullptr);
+        ASSERT_NE(route_consumer, nullptr);
+
+        auto feed = [](Consumer *consumer, Orch *orch, const KeyOpFieldsValuesTuple &entry) {
+            deque<KeyOpFieldsValuesTuple> entries{entry};
+            consumer->addToSync(entries);
+            orch->doTask();
+        };
+        auto routeNextHopId = [&prefix]() {
+            sai_route_entry_t route_entry;
+            route_entry.vr_id = gVirtualRouterId;
+            route_entry.switch_id = gSwitchId;
+            swss::copy(route_entry.destination, prefix);
+            sai_attribute_t attr;
+            attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+            attr.value.oid = SAI_NULL_OBJECT_ID;
+            EXPECT_EQ(sai_route_api->get_route_entry_attribute(&route_entry, 1, &attr), SAI_STATUS_SUCCESS);
+            return attr.value.oid;
+        };
+        const FieldValueTuple two_nhs{"nexthop", "10.0.0.2,10.0.0.3"};
+        const FieldValueTuple two_ifs{"ifname", "Ethernet0,Ethernet0"};
+
+        struct MaxNhgCount
+        {
+            unsigned saved = gRouteOrch->m_maxNextHopGroupCount;
+            ~MaxNhgCount() { gRouteOrch->m_maxNextHopGroupCount = saved; }
+        } max_nhg_count;
+
+        /* Two groups shrink to one next hop and keep their group objects; a
+         * route uses one of them. */
+        feed(nhg_consumer, gNhgOrch, {used, "SET", {two_nhs, two_ifs}});
+        feed(nhg_consumer, gNhgOrch, {unused, "SET", {two_nhs, two_ifs}});
+        feed(route_consumer, gRouteOrch, {prefix.to_string(), "SET", {{"nexthop_group", used}}});
+        const sai_object_id_t used_group_id = gNhgOrch->getNhg(used).getId();
+        ASSERT_EQ(routeNextHopId(), used_group_id);
+        feed(nhg_consumer, gNhgOrch, {used, "SET", {{"nexthop", "10.0.0.2"}, {"ifname", "Ethernet0"}}});
+        feed(nhg_consumer, gNhgOrch, {unused, "SET", {{"nexthop", "10.0.0.3"}, {"ifname", "Ethernet0"}}});
+        ASSERT_EQ(gNhgOrch->getNhg(used).getId(), used_group_id);
+        ASSERT_EQ(gNhgOrch->getKeptSingleNextHopGroupCount(), 2u);
+        const unsigned synced = NhgOrch::getSyncedNhgCount();
+
+        gRouteOrch->m_maxNextHopGroupCount = gRouteOrch->getNhgCount() + synced;
+
+        /* A group none of whose next hops is resolved could not use an
+         * entry, so no kept group gives one up for it. */
+        const string unresolved = "nhg_unresolved";
+        feed(nhg_consumer, gNhgOrch, {unresolved, "SET", {{"nexthop", "10.0.0.98,10.0.0.99"}, two_ifs}});
+        EXPECT_FALSE(gNhgOrch->hasNhg(unresolved));
+        EXPECT_EQ(gNhgOrch->getKeptSingleNextHopGroupCount(), 2u);
+        feed(nhg_consumer, gNhgOrch, {unresolved, "DEL", {}});
+
+        /* The group no route uses gives its entry up first. */
+        feed(nhg_consumer, gNhgOrch, {new1, "SET", {two_nhs, two_ifs}});
+        EXPECT_TRUE(nhg_consumer->m_toSync.empty());
+        ASSERT_TRUE(gNhgOrch->hasNhg(new1));
+        EXPECT_FALSE(gNhgOrch->getNhg(new1).isTemp());
+        EXPECT_TRUE(gNhgOrch->getNhg(new1).usesGroupObject());
+        EXPECT_EQ(gNhgOrch->getNhg(unused).getId(), gNeighOrch->getNextHopId(nh3));
+        EXPECT_EQ(gNhgOrch->getNhg(used).getId(), used_group_id);
+        EXPECT_EQ(routeNextHopId(), used_group_id);
+        EXPECT_EQ(gNhgOrch->getKeptSingleNextHopGroupCount(), 1u);
+        EXPECT_EQ(NhgOrch::getSyncedNhgCount(), synced);
+
+        /* Then the one the route uses: the route moves to its next hop. */
+        feed(nhg_consumer, gNhgOrch, {new2, "SET", {two_nhs, two_ifs}});
+        EXPECT_TRUE(nhg_consumer->m_toSync.empty());
+        ASSERT_TRUE(gNhgOrch->hasNhg(new2));
+        EXPECT_FALSE(gNhgOrch->getNhg(new2).isTemp());
+        EXPECT_EQ(gNhgOrch->getNhg(used).getId(), gNeighOrch->getNextHopId(nh2));
+        EXPECT_EQ(routeNextHopId(), gNeighOrch->getNextHopId(nh2));
+        EXPECT_EQ(gNhgOrch->getKeptSingleNextHopGroupCount(), 0u);
+        EXPECT_EQ(NhgOrch::getSyncedNhgCount(), synced);
+
+        /* None left: the next one is temporary. */
+        const string new3 = "nhg_new3";
+        feed(nhg_consumer, gNhgOrch, {new3, "SET", {two_nhs, two_ifs}});
+        ASSERT_TRUE(gNhgOrch->hasNhg(new3));
+        EXPECT_TRUE(gNhgOrch->getNhg(new3).isTemp());
+
+        gRouteOrch->m_maxNextHopGroupCount = max_nhg_count.saved;
+        feed(route_consumer, gRouteOrch, {prefix.to_string(), "DEL", {}});
+        for (const auto &index : {used, unused, new1, new2, new3})
+        {
+            feed(nhg_consumer, gNhgOrch, {index, "DEL", {}});
+            EXPECT_FALSE(gNhgOrch->hasNhg(index));
+        }
+    }
+
+    /*
+     * A temporary group waiting for a group entry is promoted once a group
+     * shrinks to one next hop: that group gives its entry up.
+     */
+    TEST_F(RouteOrchTest, NhgTemporaryGroupIsPromotedWhenAGroupShrinksToOneNextHop)
+    {
+        const string kept = "nhg_kept";
+        const string waiting = "nhg_waiting";
+        const IpPrefix prefix("2.2.7.0/24");
+        const NextHopKey nh3("10.0.0.3@Ethernet0");
+
+        auto nhg_consumer = dynamic_cast<Consumer *>(gNhgOrch->getExecutor(APP_NEXTHOP_GROUP_TABLE_NAME));
+        auto route_consumer = dynamic_cast<Consumer *>(gRouteOrch->getExecutor(APP_ROUTE_TABLE_NAME));
+        ASSERT_NE(nhg_consumer, nullptr);
+        ASSERT_NE(route_consumer, nullptr);
+
+        auto feed = [](Consumer *consumer, Orch *orch, const KeyOpFieldsValuesTuple &entry) {
+            deque<KeyOpFieldsValuesTuple> entries{entry};
+            consumer->addToSync(entries);
+            orch->doTask();
+        };
+        auto routeNextHopId = [&prefix]() {
+            sai_route_entry_t route_entry;
+            route_entry.vr_id = gVirtualRouterId;
+            route_entry.switch_id = gSwitchId;
+            swss::copy(route_entry.destination, prefix);
+            sai_attribute_t attr;
+            attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+            attr.value.oid = SAI_NULL_OBJECT_ID;
+            EXPECT_EQ(sai_route_api->get_route_entry_attribute(&route_entry, 1, &attr), SAI_STATUS_SUCCESS);
+            return attr.value.oid;
+        };
+        const FieldValueTuple two_nhs{"nexthop", "10.0.0.2,10.0.0.3"};
+        const FieldValueTuple two_ifs{"ifname", "Ethernet0,Ethernet0"};
+
+        struct MaxNhgCount
+        {
+            unsigned saved = gRouteOrch->m_maxNextHopGroupCount;
+            ~MaxNhgCount() { gRouteOrch->m_maxNextHopGroupCount = saved; }
+        } max_nhg_count;
+
+        /* Room for one more group, which the first one takes. */
+        gRouteOrch->m_maxNextHopGroupCount = gRouteOrch->getNhgCount() + NhgOrch::getSyncedNhgCount() + 1;
+        feed(nhg_consumer, gNhgOrch, {kept, "SET", {two_nhs, two_ifs}});
+        feed(route_consumer, gRouteOrch, {prefix.to_string(), "SET", {{"nexthop_group", kept}}});
+        ASSERT_FALSE(gNhgOrch->getNhg(kept).isTemp());
+
+        feed(nhg_consumer, gNhgOrch, {waiting, "SET", {two_nhs, two_ifs}});
+        ASSERT_TRUE(gNhgOrch->hasNhg(waiting));
+        ASSERT_TRUE(gNhgOrch->getNhg(waiting).isTemp());
+        ASSERT_FALSE(nhg_consumer->m_toSync.empty());
+
+        /* The waiting group's SET is retried in the same pass, after the
+         * shrink: m_toSync is ordered by key and "nhg_kept" sorts first. */
+        feed(nhg_consumer, gNhgOrch, {kept, "SET", {{"nexthop", "10.0.0.3"}, {"ifname", "Ethernet0"}}});
+        EXPECT_TRUE(nhg_consumer->m_toSync.empty());
+        EXPECT_FALSE(gNhgOrch->getNhg(waiting).isTemp());
+        EXPECT_TRUE(gNhgOrch->getNhg(waiting).usesGroupObject());
+        EXPECT_EQ(gNhgOrch->getNhg(kept).getId(), gNeighOrch->getNextHopId(nh3));
+        EXPECT_EQ(routeNextHopId(), gNeighOrch->getNextHopId(nh3));
+        EXPECT_EQ(gNhgOrch->getKeptSingleNextHopGroupCount(), 0u);
+
+        gRouteOrch->m_maxNextHopGroupCount = max_nhg_count.saved;
+        feed(route_consumer, gRouteOrch, {prefix.to_string(), "DEL", {}});
+        for (const auto &index : {kept, waiting})
+        {
+            feed(nhg_consumer, gNhgOrch, {index, "DEL", {}});
+            EXPECT_FALSE(gNhgOrch->hasNhg(index));
+        }
+    }
+
+    /*
      * Routes through neighbors on the SVI of a VNI VLAN (default VRF, no L3 VNI)
      * whose MAC is behind a remote VTEP.
      */
