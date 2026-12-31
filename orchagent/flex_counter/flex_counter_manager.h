@@ -182,6 +182,23 @@ struct CachedObjects
         pending_objects_map[key].emplace(object_id);
     }
 
+    void cancelPendingStart(const sai_object_id_t object_id)
+    {
+        for (auto entry = pending_objects_map.begin(); entry != pending_objects_map.end(); )
+        {
+            entry->second.erase(object_id);
+
+            if (entry->second.empty())
+            {
+                entry = pending_objects_map.erase(entry);
+            }
+            else
+            {
+                ++entry;
+            }
+        }
+    }
+
     void flush(const std::string &group_name)
     {
         if (pending_objects_map.empty())
@@ -265,32 +282,8 @@ class FlexCounterCachedManager : public FlexCounterManager
             struct CachedObjects &cached_objects,
             const sai_object_id_t object_id)
         {
-            bool found = false;
-            for (auto entry = cached_objects.pending_objects_map.begin(); entry != cached_objects.pending_objects_map.end(); )
-            {
-                if (entry->second.find(object_id) != entry->second.end())
-                {
-                    found = true;
-                    installed_counters.erase(object_id);
-                    entry->second.erase(object_id);
-                }
-
-                if (found && entry->second.empty())
-                {
-                    entry = cached_objects.pending_objects_map.erase(entry);
-                    break;
-                }
-                else
-                {
-                    ++entry;
-                }
-            }
-
-            if (!found)
-            {
-                /* If the object is not found in the cached objects, clear the counter id list assuming it is already installed */
-                FlexCounterManager::clearCounterIdList(object_id);
-            }
+            cached_objects.cancelPendingStart(object_id);
+            FlexCounterManager::clearCounterIdList(object_id);
         }
 };
 

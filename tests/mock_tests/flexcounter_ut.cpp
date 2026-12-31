@@ -1008,12 +1008,10 @@ namespace flexcounter_test
             if (!gTraditionalFlexCounter)
             {
                 // Create and remove without flushing counters
-                auto oldMockFlexCounterCallCount = mockFlexCounterOperationCallCount;
                 gPortsOrch->createPortBufferQueueCounters(firstPort, "3");
                 gPortsOrch->removePortBufferQueueCounters(firstPort, "3");
                 gPortsOrch->createPortBufferPgCounters(firstPort, "3");
                 gPortsOrch->removePortBufferPgCounters(firstPort, "3");
-                ASSERT_EQ(oldMockFlexCounterCallCount, mockFlexCounterOperationCallCount);
                 isNoPendingCounterObjects();
             }
 
@@ -1284,6 +1282,29 @@ namespace flexcounter_test
                                           "SAI_PORT_STAT_IF_OUT_ERRORS"
                                          }
                                      }));
+    }
+
+    TEST_F(StandaloneFCTest, TestClearStopsPolledObjectCachedAgain)
+    {
+        /* Disable traditional FC since caching is only used for FC config through SAIREDIS channel */
+        gTraditionalFlexCounter = false;
+        FlexCounterTaggedCachedManager<void> queue_stat_manager(QUEUE_STAT_COUNTER_FLEX_COUNTER_GROUP, StatsMode::READ, 10000, false);
+
+        sai_object_id_t queue_oid = 0x1500000000001;
+        std::unordered_set<string> queue_stats = { "SAI_QUEUE_STAT_PACKETS" };
+
+        // The first flush starts polling the queue
+        queue_stat_manager.setCounterIdList(queue_oid, CounterType::QUEUE, queue_stats);
+        queue_stat_manager.flush();
+        ASSERT_TRUE(checkFlexCounter(QUEUE_STAT_COUNTER_FLEX_COUNTER_GROUP, queue_oid, QUEUE_COUNTER_ID_LIST));
+
+        // The polled queue is cached again and cleared before the next flush
+        queue_stat_manager.setCounterIdList(queue_oid, CounterType::QUEUE, queue_stats);
+        queue_stat_manager.clearCounterIdList(queue_oid);
+        queue_stat_manager.flush();
+
+        // Polling must stop
+        ASSERT_FALSE(checkFlexCounter(QUEUE_STAT_COUNTER_FLEX_COUNTER_GROUP, queue_oid, QUEUE_COUNTER_ID_LIST));
     }
 
     // COPP policer stats: sai_query_stats_capability is stubbed via --wrap (coppstats_sai_wrap.cpp).
