@@ -7,6 +7,7 @@
 #include "warm_restart.h"
 
 extern std::vector<std::string> mockCallArgs;
+extern int (*callback)(const std::string &cmd, std::string &stdout);
 
 namespace vrfmgr_ut
 {
@@ -599,6 +600,142 @@ TEST_F(VrfMgrTest, DefaultVrfReaddSupersedesPendingDelete)
     values.clear();
     EXPECT_TRUE(app_vxlan_vrf.get(new_map_key, values));
     EXPECT_EQ(m_vrf_mgr->getVRFmappedVNI("default"), 5000u);
+}
+
+/* "ip <family> rule show table local" output per family; every command is recorded. */
+string g_localRules4;
+string g_localRules6;
+vector<string> g_ruleCommands;
+
+int localRuleCallback(const string &cmd, string &stdout)
+{
+    g_ruleCommands.push_back(cmd);
+    stdout.clear();
+    if (cmd == "/sbin/ip -4 rule show table local")
+    {
+        stdout = g_localRules4;
+    }
+    else if (cmd == "/sbin/ip -6 rule show table local")
+    {
+        stdout = g_localRules6;
+    }
+    return 0;
+}
+
+class VrfMgrLocalRuleTest : public VrfMgrTest
+{
+  protected:
+    vector<string> constructWithLocalRules(const string &rules4, const string &rules6)
+    {
+        g_localRules4 = rules4;
+        g_localRules6 = rules6;
+        g_ruleCommands.clear();
+        callback = localRuleCallback;
+        vector<string> tables = {CFG_VRF_TABLE_NAME};
+        TestableVrfMgr vrf_mgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), tables);
+        callback = nullptr;
+
+        vector<string> rule_cmds;
+        for (const auto &cmd : g_ruleCommands)
+        {
+            if (cmd.find(" rule ") != string::npos)
+            {
+                rule_cmds.push_back(cmd);
+            }
+        }
+        return rule_cmds;
+    }
+
+    void TearDown() override
+    {
+        callback = nullptr;
+    }
+};
+
+TEST_F(VrfMgrLocalRuleTest, MovesKernelDefaultLocalRule)
+{
+    auto cmds = constructWithLocalRules("0:\tfrom all lookup local\n", "0:\tfrom all lookup local\n");
+
+    vector<string> expected = {
+        "/sbin/ip -4 rule show table local",
+        "/sbin/ip -4 rule add pref 1001 table local",
+        "/sbin/ip -4 rule del pref 0 table local",
+        "/sbin/ip -6 rule show table local",
+        "/sbin/ip -6 rule add pref 1001 table local",
+        "/sbin/ip -6 rule del pref 0 table local",
+    };
+    EXPECT_EQ(cmds, expected);
+}
+
+TEST_F(VrfMgrLocalRuleTest, MovesLocalRuleLeftByIfupdown2)
+{
+    // Booted with the mgmt VRF: ifupdown2 moved the rule to 32765, next to the mgmt source rule.
+    auto cmds = constructWithLocalRules(
+        "32765:\tfrom all lookup local\n",
+        "32765:\tfrom all lookup local\n");
+
+    vector<string> expected = {
+        "/sbin/ip -4 rule show table local",
+        "/sbin/ip -4 rule add pref 1001 table local",
+        "/sbin/ip -4 rule del pref 32765 table local",
+        "/sbin/ip -6 rule show table local",
+        "/sbin/ip -6 rule add pref 1001 table local",
+        "/sbin/ip -6 rule del pref 32765 table local",
+    };
+    EXPECT_EQ(cmds, expected);
+}
+
+TEST_F(VrfMgrLocalRuleTest, LeavesRuleAtLocalPref)
+{
+    auto cmds = constructWithLocalRules("1001:\tfrom all lookup local\n", "1001:\tfrom all lookup local\n");
+
+    vector<string> expected = {
+        "/sbin/ip -4 rule show table local",
+        "/sbin/ip -6 rule show table local",
+    };
+    EXPECT_EQ(cmds, expected);
+}
+
+TEST_F(VrfMgrLocalRuleTest, HandlesEachFamilySeparately)
+{
+    auto cmds = constructWithLocalRules(
+        "1001:\tfrom all lookup local\n",
+        "32765:\tfrom all lookup local proto kernel\n");
+
+    vector<string> expected = {
+        "/sbin/ip -4 rule show table local",
+        "/sbin/ip -6 rule show table local",
+        "/sbin/ip -6 rule add pref 1001 table local",
+        "/sbin/ip -6 rule del pref 32765 table local",
+    };
+    EXPECT_EQ(cmds, expected);
+}
+
+TEST_F(VrfMgrLocalRuleTest, RemovesDuplicateAndIgnoresOtherLocalRules)
+{
+    // Only "from all" rules count; a rule with another selector is not the local table rule.
+    auto cmds = constructWithLocalRules(
+        "1001:\tfrom all lookup local\n32765:\tfrom all lookup local\n32766:\tfrom 10.0.0.1 lookup local\n",
+        "1001:\tfrom all lookup local\n");
+
+    vector<string> expected = {
+        "/sbin/ip -4 rule show table local",
+        "/sbin/ip -4 rule del pref 32765 table local",
+        "/sbin/ip -6 rule show table local",
+    };
+    EXPECT_EQ(cmds, expected);
+}
+
+TEST_F(VrfMgrLocalRuleTest, AddsMissingLocalRule)
+{
+    auto cmds = constructWithLocalRules("", "1001:\tfrom all lookup local\n");
+
+    vector<string> expected = {
+        "/sbin/ip -4 rule show table local",
+        "/sbin/ip -4 rule add pref 1001 table local",
+        "/sbin/ip -6 rule show table local",
+    };
+    EXPECT_EQ(cmds, expected);
 }
 
 } // namespace vrfmgr_ut

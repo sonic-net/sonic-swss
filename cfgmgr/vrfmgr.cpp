@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <string.h>
+#include <sstream>
 #include "logger.h"
 #include "dbconnector.h"
 #include "producerstatetable.h"
@@ -123,21 +124,86 @@ VrfMgr::VrfMgr(DBConnector *cfgDb, DBConnector *appDb, DBConnector *stateDb, con
         }
     }
 
-    cmd.str("");
-    cmd.clear();
-    cmd << IP_CMD << " rule | grep '^0:'";
-    if (swss::exec(cmd.str(), res) == 0)
-    {
-        cmd.str("");
-        cmd.clear();
-        cmd << IP_CMD << " rule add pref " << TABLE_LOCAL_PREF << " table local && " << IP_CMD << " rule del pref 0 && "
-            << IP_CMD << " -6 rule add pref " << TABLE_LOCAL_PREF << " table local && " << IP_CMD << " -6 rule del pref 0";
-        EXEC_WITH_ERROR_THROW(cmd.str(), res);
-    }
+    moveLocalTableRule("-4");
+    moveLocalTableRule("-6");
 
     if (!WarmStart::isWarmStart())
     {
         WarmStart::setWarmStartState("vrfmgrd", WarmStart::WSDISABLED);
+    }
+}
+
+/*
+ * Put the "from all lookup local" rule of one address family at TABLE_LOCAL_PREF,
+ * right after the l3mdev rule, wherever it is now. The kernel creates it at 0.
+ * When ifupdown2 creates a VRF before vrfmgrd starts (the mgmt VRF at boot), its
+ * VRF addon has already moved it to 32765, behind the forced management route
+ * rules at 32764; addresses in a forced management prefix would then be routed
+ * out of the management port instead of delivered locally. If the rule is
+ * missing, it is added at TABLE_LOCAL_PREF.
+ *
+ * iproute2 cannot match "from all" exactly: add and del treat a missing selector
+ * as a wildcard, so they also match a table local rule with a source selector at
+ * the same priority. No SONiC component creates such a rule.
+ */
+void VrfMgr::moveLocalTableRule(const string& family)
+{
+    stringstream cmd;
+    string res;
+
+    cmd << IP_CMD << " " << family << " rule show table local";
+    EXEC_WITH_ERROR_THROW(cmd.str(), res);
+
+    bool atLocalPref = false;
+    vector<string> otherPrefs;
+    istringstream rows(res);
+    string row;
+    while (getline(rows, row))
+    {
+        istringstream fields(row);
+        vector<string> tokens;
+        string token;
+        while (fields >> token)
+        {
+            tokens.push_back(token);
+        }
+        // "<pref>: from all lookup local", optionally followed by "proto <name>"
+        if (!(tokens.size() == 5 || (tokens.size() == 7 && tokens[5] == "proto")) ||
+            tokens[0].size() < 2 || tokens[0].back() != ':' ||
+            tokens[1] != "from" || tokens[2] != "all" ||
+            tokens[3] != "lookup" || tokens[4] != "local")
+        {
+            continue;
+        }
+        string pref = tokens[0].substr(0, tokens[0].size() - 1);
+        if (pref == to_string(TABLE_LOCAL_PREF))
+        {
+            atLocalPref = true;
+        }
+        else
+        {
+            otherPrefs.push_back(pref);
+        }
+    }
+
+    // Add the new rule before deleting the old one, so local delivery never stops.
+    if (!atLocalPref)
+    {
+        cmd.str("");
+        cmd.clear();
+        cmd << IP_CMD << " " << family << " rule add pref " << TABLE_LOCAL_PREF << " table local";
+        EXEC_WITH_ERROR_THROW(cmd.str(), res);
+    }
+
+    for (const auto& pref : otherPrefs)
+    {
+        SWSS_LOG_NOTICE("Remove %s local table rule at priority %s; it is at %d",
+                        family == "-6" ? "IPv6" : "IPv4", pref.c_str(), TABLE_LOCAL_PREF);
+        cmd.str("");
+        cmd.clear();
+        // "table local" keeps other rules at the same priority, such as the mgmt source rule at 32765
+        cmd << IP_CMD << " " << family << " rule del pref " << pref << " table local";
+        EXEC_WITH_ERROR_THROW(cmd.str(), res);
     }
 }
 

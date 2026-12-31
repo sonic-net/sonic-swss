@@ -30,6 +30,7 @@ private:
     bool isVrfObjExist(const std::string& vrfName);
     void recycleTable(uint32_t table);
     uint32_t getFreeTable(void);
+    void moveLocalTableRule(const std::string& family);
     void handleVnetConfigSet(KeyOpFieldsValuesTuple &t);
     bool doVrfEvpnNvoAddTask(const KeyOpFieldsValuesTuple & t);
     bool doVrfEvpnNvoDelTask(const KeyOpFieldsValuesTuple & t);
