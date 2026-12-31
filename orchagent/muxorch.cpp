@@ -25,6 +25,7 @@
 #include "routeorch.h"
 #include "fdborch.h"
 #include "qosorch.h"
+#include "timer.h"
 #include "warm_restart.h"
 
 /* Global variables */
@@ -121,7 +122,7 @@ static sai_status_t create_route(IpPrefix &pfx, sai_object_id_t nh)
     {
         if (status == SAI_STATUS_ITEM_ALREADY_EXISTS) {
             SWSS_LOG_NOTICE("Tunnel route to %s already exists", pfx.to_string().c_str());
-            return SAI_STATUS_SUCCESS;
+            return status;
         }
         SWSS_LOG_ERROR("Failed to create tunnel route %s,nh %" PRIx64 " rv:%d",
                 pfx.getIp().to_string().c_str(), nh, status);
@@ -721,7 +722,7 @@ void MuxCable::refreshSliceRoute()
     if (slice_route_nh_oid_ == SAI_NULL_OBJECT_ID)
     {
         sai_status_t status = create_route(slice_pfx, desired);
-        if (status != SAI_STATUS_SUCCESS)
+        if (status != SAI_STATUS_SUCCESS && status != SAI_STATUS_ITEM_ALREADY_EXISTS)
         {
             SWSS_LOG_ERROR("Mux %s: failed to install slice route %s nh 0x%" PRIx64 " rv %d",
                            mux_name_.c_str(), slice_pfx.to_string().c_str(),
@@ -787,7 +788,16 @@ void MuxNbrHandler::update(NextHopKey nh, sai_object_id_t tunnelId, bool add, Mu
             gNeighOrch->decreaseNextHopRefCount(nh, num_routes);
             gNeighOrch->disableNeighbor(nh);
             updateTunnelRoute(nh, true);
-            create_route(pfx, tunnelId);
+            if (tunnel_routes_.count(pfx) == 0 &&
+                (!gRouteOrch || !gRouteOrch->isRouteExists(gVirtualRouterId, pfx)))
+            {
+                sai_status_t status = create_route(pfx, tunnelId);
+                if (status == SAI_STATUS_SUCCESS ||
+                    (status == SAI_STATUS_ITEM_ALREADY_EXISTS && WarmStart::isWarmStart()))
+                {
+                    tunnel_routes_.insert(pfx);
+                }
+            }
             break;
         default:
             SWSS_LOG_NOTICE("State '%s' not handled for nbr %s update",
@@ -800,7 +810,21 @@ void MuxNbrHandler::update(NextHopKey nh, sai_object_id_t tunnelId, bool add, Mu
         /* if current state is standby, remove the tunnel route */
         if (state == MuxState::MUX_STATE_STANDBY)
         {
-            remove_route(pfx);
+            if (tunnel_routes_.count(pfx) > 0)
+            {
+                if (!gRouteOrch || !gRouteOrch->isRouteExists(gVirtualRouterId, pfx))
+                {
+                    sai_status_t status = remove_route(pfx);
+                    if (status == SAI_STATUS_SUCCESS || status == SAI_STATUS_ITEM_NOT_FOUND)
+                    {
+                        tunnel_routes_.erase(pfx);
+                    }
+                }
+                else
+                {
+                    tunnel_routes_.erase(pfx);
+                }
+            }
             updateTunnelRoute(nh, false);
         }
         neighbors_.erase(nh.ip_address);
@@ -871,7 +895,15 @@ bool MuxNbrHandler::enable(bool update_rt)
         IpPrefix pfx = it->first.to_string();
         if (update_rt)
         {
-            route_ctx_list.push_back(MuxRouteBulkContext(pfx));
+            if (tunnel_routes_.count(pfx) > 0 &&
+                (!gRouteOrch || !gRouteOrch->isRouteExists(gVirtualRouterId, pfx)))
+            {
+                route_ctx_list.push_back(MuxRouteBulkContext(pfx));
+            }
+            else
+            {
+                tunnel_routes_.erase(pfx);
+            }
             updateTunnelRoute(nh_key, false);
         }
 
@@ -932,7 +964,11 @@ bool MuxNbrHandler::disable(sai_object_id_t tnh)
         updateTunnelRoute(nh_key, true);
 
         IpPrefix pfx = it->first.to_string();
-        route_ctx_list.push_back(MuxRouteBulkContext(pfx, it->second));
+        if (tunnel_routes_.count(pfx) == 0 &&
+            (!gRouteOrch || !gRouteOrch->isRouteExists(gVirtualRouterId, pfx)))
+        {
+            route_ctx_list.push_back(MuxRouteBulkContext(pfx, it->second));
+        }
 
         neigh = NeighborEntry(it->first, alias_);
         // Create neighbor context with bulk_op enabled
@@ -967,71 +1003,130 @@ sai_object_id_t MuxNbrHandler::getNextHopId(const NextHopKey nhKey)
 
 bool MuxNbrHandler::addRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list)
 {
-    sai_status_t status;
     bool ret = true;
-
-    for (auto ctx = bulk_ctx_list.begin(); ctx != bulk_ctx_list.end(); ctx++)
+    std::list<MuxRouteBulkContext*> pending;
+    for (auto &ctx : bulk_ctx_list)
     {
-        auto& object_statuses = ctx->object_statuses;
-        sai_route_entry_t route_entry;
-        route_entry.switch_id = gSwitchId;
-        route_entry.vr_id = gVirtualRouterId;
-        copy(route_entry.destination, ctx->pfx);
-        subnet(route_entry.destination, route_entry.destination);
-
-        SWSS_LOG_INFO("Adding route entry %s, nh %" PRIx64 " to bulker", ctx->pfx.getIp().to_string().c_str(), ctx->nh);
-
-        object_statuses.emplace_back();
-        sai_attribute_t attr;
-        vector<sai_attribute_t> attrs;
-
-        attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
-        attr.value.s32 = SAI_PACKET_ACTION_FORWARD;
-        attrs.push_back(attr);
-
-        attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
-        attr.value.oid = ctx->nh;
-        attrs.push_back(attr);
-
-        status = gRouteBulker.create_entry(&object_statuses.back(), &route_entry, (uint32_t)attrs.size(), attrs.data());
+        pending.push_back(&ctx);
     }
 
-    gRouteBulker.flush();
-
-    for (auto ctx = bulk_ctx_list.begin(); ctx != bulk_ctx_list.end(); ctx++)
+    while (!pending.empty())
     {
-        auto& object_statuses = ctx->object_statuses;
-        auto it_status = object_statuses.begin();
-        status = *it_status++;
-
-        sai_route_entry_t route_entry;
-        route_entry.switch_id = gSwitchId;
-        route_entry.vr_id = gVirtualRouterId;
-        copy(route_entry.destination, ctx->pfx);
-        subnet(route_entry.destination, route_entry.destination);
-
-        if (status != SAI_STATUS_SUCCESS)
+        for (auto *ctx : pending)
         {
-            if (status == SAI_STATUS_ITEM_ALREADY_EXISTS) {
-                SWSS_LOG_INFO("Tunnel route to %s already exists", ctx->pfx.to_string().c_str());
+            ctx->object_statuses.clear();
+            sai_route_entry_t route_entry;
+            route_entry.switch_id = gSwitchId;
+            route_entry.vr_id = gVirtualRouterId;
+            copy(route_entry.destination, ctx->pfx);
+            subnet(route_entry.destination, route_entry.destination);
+
+            SWSS_LOG_INFO("Adding route entry %s, nh %" PRIx64 " to bulker",
+                          ctx->pfx.getIp().to_string().c_str(), ctx->nh);
+
+            ctx->object_statuses.emplace_back();
+            sai_attribute_t attr;
+            vector<sai_attribute_t> attrs;
+
+            attr.id = SAI_ROUTE_ENTRY_ATTR_PACKET_ACTION;
+            attr.value.s32 = SAI_PACKET_ACTION_FORWARD;
+            attrs.push_back(attr);
+
+            attr.id = SAI_ROUTE_ENTRY_ATTR_NEXT_HOP_ID;
+            attr.value.oid = ctx->nh;
+            attrs.push_back(attr);
+
+            gRouteBulker.create_entry(&ctx->object_statuses.back(), &route_entry,
+                                      (uint32_t)attrs.size(), attrs.data());
+        }
+
+        auto recordCreatedRoute = [&](const MuxRouteBulkContext *ctx)
+        {
+            if (ctx->pfx.getIp().isV4())
+            {
+                gCrmOrch->incCrmResUsedCounter(CrmResourceType::CRM_IPV4_ROUTE);
+            }
+            else
+            {
+                gCrmOrch->incCrmResUsedCounter(CrmResourceType::CRM_IPV6_ROUTE);
+            }
+
+            tunnel_routes_.insert(ctx->pfx);
+            SWSS_LOG_NOTICE("Created tunnel route to %s ", ctx->pfx.to_string().c_str());
+        };
+
+        try
+        {
+            gRouteBulker.flush();
+        }
+        catch (...)
+        {
+            for (auto *ctx : pending)
+            {
+                if (ctx->object_statuses.empty())
+                {
+                    continue;
+                }
+
+                sai_status_t entry_status = ctx->object_statuses.front();
+                if (entry_status == SAI_STATUS_SUCCESS)
+                {
+                    recordCreatedRoute(ctx);
+                }
+                else if (entry_status == SAI_STATUS_ITEM_ALREADY_EXISTS)
+                {
+                    SWSS_LOG_INFO("Tunnel route to %s already exists", ctx->pfx.to_string().c_str());
+                    if (WarmStart::isWarmStart())
+                    {
+                        tunnel_routes_.insert(ctx->pfx);
+                    }
+                }
+            }
+            throw;
+        }
+
+        bool batch_aborted_on_existing = false;
+        for (auto *ctx : pending)
+        {
+            if (!ctx->object_statuses.empty() &&
+                ctx->object_statuses.front() == SAI_STATUS_ITEM_ALREADY_EXISTS)
+            {
+                batch_aborted_on_existing = true;
+                break;
+            }
+        }
+
+        std::list<MuxRouteBulkContext*> retry_pending;
+        for (auto *ctx : pending)
+        {
+            sai_status_t status = ctx->object_statuses.front();
+
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                if (status == SAI_STATUS_ITEM_ALREADY_EXISTS)
+                {
+                    SWSS_LOG_INFO("Tunnel route to %s already exists", ctx->pfx.to_string().c_str());
+                    if (WarmStart::isWarmStart())
+                    {
+                        tunnel_routes_.insert(ctx->pfx);
+                    }
+                    continue;
+                }
+                if (status == SAI_STATUS_NOT_EXECUTED && batch_aborted_on_existing)
+                {
+                    retry_pending.push_back(ctx);
+                    continue;
+                }
+                SWSS_LOG_ERROR("Failed to create tunnel route %s,nh %" PRIx64 " rv:%d",
+                               ctx->pfx.getIp().to_string().c_str(), ctx->nh, status);
+                ret = false;
                 continue;
             }
-            SWSS_LOG_ERROR("Failed to create tunnel route %s,nh %" PRIx64 " rv:%d",
-                    ctx->pfx.getIp().to_string().c_str(), ctx->nh, status);
-            ret = false;
-            continue;
+
+            recordCreatedRoute(ctx);
         }
 
-        if (route_entry.destination.addr_family == SAI_IP_ADDR_FAMILY_IPV4)
-        {
-            gCrmOrch->incCrmResUsedCounter(CrmResourceType::CRM_IPV4_ROUTE);
-        }
-        else
-        {
-            gCrmOrch->incCrmResUsedCounter(CrmResourceType::CRM_IPV6_ROUTE);
-        }
-
-        SWSS_LOG_NOTICE("Created tunnel route to %s ", ctx->pfx.to_string().c_str());
+        pending.swap(retry_pending);
     }
 
     gRouteBulker.clear();
@@ -1046,6 +1141,7 @@ bool MuxNbrHandler::removeRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list)
     for (auto ctx = bulk_ctx_list.begin(); ctx != bulk_ctx_list.end(); ctx++)
     {
         auto& object_statuses = ctx->object_statuses;
+        object_statuses.clear();
         sai_route_entry_t route_entry;
         route_entry.switch_id = gSwitchId;
         route_entry.vr_id = gVirtualRouterId;
@@ -1058,33 +1154,9 @@ bool MuxNbrHandler::removeRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list)
         status = gRouteBulker.remove_entry(&object_statuses.back(), &route_entry);
     }
 
-    gRouteBulker.flush();
-
-    for (auto ctx = bulk_ctx_list.begin(); ctx != bulk_ctx_list.end(); ctx++)
+    auto recordRemovedRoute = [&](const MuxRouteBulkContext &ctx)
     {
-        auto& object_statuses = ctx->object_statuses;
-        auto it_status = object_statuses.begin();
-        status = *it_status++;
-
-        sai_route_entry_t route_entry;
-        route_entry.switch_id = gSwitchId;
-        route_entry.vr_id = gVirtualRouterId;
-        copy(route_entry.destination, ctx->pfx);
-        subnet(route_entry.destination, route_entry.destination);
-
-        if (status != SAI_STATUS_SUCCESS)
-        {
-            if (status == SAI_STATUS_ITEM_NOT_FOUND) {
-                SWSS_LOG_INFO("Tunnel route to %s already removed", ctx->pfx.to_string().c_str());
-                continue;
-            }
-            SWSS_LOG_ERROR("Failed to remove tunnel route %s, rv:%d",
-                            ctx->pfx.getIp().to_string().c_str(), status);
-            ret = false;
-            continue;
-        }
-
-        if (route_entry.destination.addr_family == SAI_IP_ADDR_FAMILY_IPV4)
+        if (ctx.pfx.getIp().isV4())
         {
             gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_IPV4_ROUTE);
         }
@@ -1093,11 +1165,116 @@ bool MuxNbrHandler::removeRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list)
             gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_IPV6_ROUTE);
         }
 
-        SWSS_LOG_NOTICE("Removed tunnel route to %s ", ctx->pfx.to_string().c_str());
+        tunnel_routes_.erase(ctx.pfx);
+        SWSS_LOG_NOTICE("Removed tunnel route to %s ", ctx.pfx.to_string().c_str());
+    };
+
+    try
+    {
+        gRouteBulker.flush();
+    }
+    catch (...)
+    {
+        for (const auto &ctx : bulk_ctx_list)
+        {
+            if (ctx.object_statuses.empty())
+            {
+                continue;
+            }
+
+            sai_status_t entry_status = ctx.object_statuses.front();
+            if (entry_status == SAI_STATUS_SUCCESS)
+            {
+                recordRemovedRoute(ctx);
+            }
+            else if (entry_status == SAI_STATUS_ITEM_NOT_FOUND)
+            {
+                SWSS_LOG_INFO("Tunnel route to %s already removed", ctx.pfx.to_string().c_str());
+                tunnel_routes_.erase(ctx.pfx);
+            }
+        }
+        throw;
+    }
+
+    for (auto ctx = bulk_ctx_list.begin(); ctx != bulk_ctx_list.end(); ctx++)
+    {
+        auto& object_statuses = ctx->object_statuses;
+        auto it_status = object_statuses.begin();
+        status = *it_status++;
+
+        if (status != SAI_STATUS_SUCCESS)
+        {
+            if (status == SAI_STATUS_ITEM_NOT_FOUND) {
+                SWSS_LOG_INFO("Tunnel route to %s already removed", ctx->pfx.to_string().c_str());
+                tunnel_routes_.erase(ctx->pfx);
+                continue;
+            }
+            SWSS_LOG_ERROR("Failed to remove tunnel route %s, rv:%d",
+                            ctx->pfx.getIp().to_string().c_str(), status);
+            ret = false;
+            continue;
+        }
+
+        recordRemovedRoute(*ctx);
     }
 
     gRouteBulker.clear();
     return ret;
+}
+
+bool MuxNbrHandler::removeTunnelRouteEntry(const IpPrefix &pfx)
+{
+    if (tunnel_routes_.count(pfx) == 0)
+    {
+        return true;
+    }
+
+    IpPrefix route_pfx = pfx;
+    sai_status_t status = remove_route(route_pfx);
+    if (status == SAI_STATUS_SUCCESS || status == SAI_STATUS_ITEM_NOT_FOUND)
+    {
+        tunnel_routes_.erase(pfx);
+        return true;
+    }
+    return false;
+}
+
+bool MuxNbrHandler::restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t tunnel_nh_id, bool &restored)
+{
+    if (!pfx.isFullMask() || !hasNeighbor(pfx.getIp()))
+    {
+        restored = true;
+        return false;
+    }
+
+    if (tunnel_routes_.count(pfx) > 0)
+    {
+        restored = true;
+        return true;
+    }
+
+    if (tunnel_nh_id == SAI_NULL_OBJECT_ID)
+    {
+        restored = false;
+        return true;
+    }
+
+    IpPrefix route_pfx = pfx;
+    sai_status_t status = create_route(route_pfx, tunnel_nh_id);
+    if (status == SAI_STATUS_SUCCESS || status == SAI_STATUS_ITEM_ALREADY_EXISTS)
+    {
+        if (status == SAI_STATUS_SUCCESS || WarmStart::isWarmStart())
+        {
+            tunnel_routes_.insert(pfx);
+        }
+        restored = true;
+    }
+    else
+    {
+        restored = false;
+    }
+
+    return true;
 }
 
 void MuxNbrHandler::updateTunnelRoute(NextHopKey nh, bool add)
@@ -2179,9 +2356,9 @@ void MuxOrch::updateNeighbor(const NeighborUpdate& update)
 
         if (update.add)
         {
-            if (!is_tunnel_route_installed)
+            if (is_tunnel_route_installed || createStandaloneTunnelRoute(update.entry.ip_address))
             {
-                createStandaloneTunnelRoute(update.entry.ip_address);
+                standalone_zero_mac_neighbors_.insert(update.entry.ip_address);
             }
             /* If the MAC address in the neighbor entry is zero but the neighbor IP
              * is already present in standalone_tunnel_neighbors_, assume we have already
@@ -2190,6 +2367,8 @@ void MuxOrch::updateNeighbor(const NeighborUpdate& update)
             return;
         }
     }
+
+    bool had_zero_mac_neighbor = standalone_zero_mac_neighbors_.erase(update.entry.ip_address) > 0;
     /* If the update operation for a neighbor contains a non-zero MAC,
      * remove any existing tunnel routes only if it is unused by mux neighbors.
      * Neighbor deletion code will eventually cleanup this route.
@@ -2197,13 +2376,18 @@ void MuxOrch::updateNeighbor(const NeighborUpdate& update)
     if (is_tunnel_route_installed)
     {
         removeStandaloneTunnelRoute(update.entry.ip_address);
+    }
+    if ((is_tunnel_route_installed || had_zero_mac_neighbor) && !update.add)
+    {
+        IpPrefix pfx(update.entry.ip_address.to_string());
+        if (pending_tunnel_route_restores_.erase(pfx) > 0)
+        {
+            updateRestoreTimer();
+        }
         // For deletions, standalone cleanup is complete. The neighbor was never
         // registered with MuxNbrHandler, so skip the downstream isIpInSubnet path
         // to avoid a double remove_route() on the already-removed SAI entry.
-        if (!update.add)
-        {
-            return;
-        }
+        return;
     }
 
     // Suppress in-slice IPs whose FDB resolves to the slice cable's own port
@@ -2486,6 +2670,12 @@ MuxOrch::MuxOrch(DBConnector *db, const std::vector<std::string> &tables,
 
     std::unique_ptr<DBConnector> state_db = std::make_unique<DBConnector>("STATE_DB", 0, false, "", true);
     state_mux_cable_table_ = std::make_unique<Table>(state_db.get(), STATE_MUX_CABLE_TABLE_NAME);
+
+    auto interv = timespec { .tv_sec = 1, .tv_nsec = 0 };
+    // Owned by Orch::m_consumerMap via ExecutableTimer, whose destructor deletes restore_timer_.
+    restore_timer_ = new swss::SelectableTimer(interv);
+    auto executor = new ExecutableTimer(restore_timer_, this, "MUX_TUNNEL_ROUTE_RESTORE_TIMER");
+    Orch::addExecutor(executor);
 }
 
 MuxOrch::~MuxOrch()
@@ -2809,17 +2999,31 @@ bool MuxOrch::delOperation(const Request& request)
     return true;
 }
 
-void MuxOrch::createStandaloneTunnelRoute(IpAddress neighborIp)
+bool MuxOrch::createStandaloneTunnelRoute(IpAddress neighborIp)
 {
     SWSS_LOG_INFO("Creating standalone tunnel route for neighbor %s", neighborIp.to_string().c_str());
     sai_object_id_t tunnel_nexthop = getNextHopTunnelId(MUX_TUNNEL, mux_peer_switch_);
     if (tunnel_nexthop == SAI_NULL_OBJECT_ID) {
         SWSS_LOG_NOTICE("%s nexthop not created yet, ignoring tunnel route creation for %s", MUX_TUNNEL, neighborIp.to_string().c_str());
-        return;
+        return false;
     }
     IpPrefix pfx = neighborIp.to_string();
-    create_route(pfx, tunnel_nexthop);
-    standalone_tunnel_neighbors_.insert(neighborIp);
+    if (gRouteOrch && gRouteOrch->isRouteExists(gVirtualRouterId, pfx))
+    {
+        SWSS_LOG_INFO("Route %s already exists in RouteOrch, skipping standalone tunnel route creation",
+                      pfx.to_string().c_str());
+        return true;
+    }
+    sai_status_t status = create_route(pfx, tunnel_nexthop);
+    if (status == SAI_STATUS_SUCCESS || status == SAI_STATUS_ITEM_ALREADY_EXISTS)
+    {
+        if (status == SAI_STATUS_SUCCESS || WarmStart::isWarmStart())
+        {
+            standalone_tunnel_neighbors_.insert(neighborIp);
+        }
+        return true;
+    }
+    return false;
 }
 
 void MuxOrch::removeStandaloneTunnelRoute(IpAddress neighborIp)
@@ -2833,14 +3037,169 @@ void MuxOrch::removeStandaloneTunnelRoute(IpAddress neighborIp)
         !isMuxPortPrefixNbr(neighborIp, mac, neighbor.alias))
     {
         IpPrefix pfx = neighborIp.to_string();
-        remove_route(pfx);
+        if (!gRouteOrch || !gRouteOrch->isRouteExists(gVirtualRouterId, pfx))
+        {
+            sai_status_t status = remove_route(pfx);
+            if (status != SAI_STATUS_SUCCESS && status != SAI_STATUS_ITEM_NOT_FOUND)
+            {
+                return;
+            }
+        }
     }
     standalone_tunnel_neighbors_.erase(neighborIp);
+}
+
+bool MuxOrch::tryRestoreMuxTunnelRoute(const IpPrefix &pfx)
+{
+    if (!pfx.isFullMask() || mux_cable_tb_.empty())
+    {
+        return true;
+    }
+
+    if (gRouteOrch && gRouteOrch->isRouteExists(gVirtualRouterId, pfx))
+    {
+        return true;
+    }
+
+    sai_object_id_t tunnel_nh_id = getTunnelNextHopId();
+    bool handled_by_cable = false;
+    bool all_restored = true;
+    for (auto &it : mux_cable_tb_)
+    {
+        bool restored = true;
+        if (it.second->restoreTunnelRouteEntry(pfx, tunnel_nh_id, restored))
+        {
+            handled_by_cable = true;
+            if (!restored)
+            {
+                all_restored = false;
+            }
+        }
+    }
+
+    IpAddress ip = pfx.getIp();
+    if (!handled_by_cable &&
+        standalone_zero_mac_neighbors_.count(ip) > 0 &&
+        standalone_tunnel_neighbors_.count(ip) == 0)
+    {
+        if (!createStandaloneTunnelRoute(ip))
+        {
+            all_restored = false;
+        }
+    }
+
+    return all_restored;
+}
+
+void MuxOrch::updateRestoreTimer()
+{
+    if (!restore_timer_)
+    {
+        return;
+    }
+
+    if (pending_tunnel_route_restores_.empty())
+    {
+        if (restore_timer_armed_)
+        {
+            restore_timer_->stop();
+            restore_timer_armed_ = false;
+        }
+    }
+    else if (!restore_timer_armed_)
+    {
+        restore_timer_->start();
+        restore_timer_armed_ = true;
+    }
+}
+
+void MuxOrch::retryPendingTunnelRouteRestores()
+{
+    for (auto it = pending_tunnel_route_restores_.begin();
+         it != pending_tunnel_route_restores_.end(); )
+    {
+        if (tryRestoreMuxTunnelRoute(*it))
+        {
+            it = pending_tunnel_route_restores_.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+
+    updateRestoreTimer();
+}
+
+void MuxOrch::doTask(swss::SelectableTimer &timer)
+{
+    SWSS_LOG_ENTER();
+    if (&timer == restore_timer_)
+    {
+        retryPendingTunnelRouteRestores();
+    }
+}
+
+bool MuxOrch::updateMuxTunnelRoute(const IpPrefix &pfx, bool route_added)
+{
+    if (!pfx.isFullMask() || mux_cable_tb_.empty())
+    {
+        return true;
+    }
+
+    IpAddress ip = pfx.getIp();
+    if (route_added)
+    {
+        pending_tunnel_route_restores_.erase(pfx);
+        updateRestoreTimer();
+
+        bool ok = true;
+        if (standalone_tunnel_neighbors_.count(ip) > 0)
+        {
+            IpPrefix route_pfx = pfx;
+            sai_status_t status = remove_route(route_pfx);
+            if (status == SAI_STATUS_SUCCESS || status == SAI_STATUS_ITEM_NOT_FOUND)
+            {
+                standalone_tunnel_neighbors_.erase(ip);
+            }
+            else
+            {
+                ok = false;
+            }
+        }
+
+        for (auto &it : mux_cable_tb_)
+        {
+            if (!it.second->removeTunnelRouteEntry(pfx))
+            {
+                ok = false;
+            }
+        }
+
+        return ok;
+    }
+
+    if (!tryRestoreMuxTunnelRoute(pfx))
+    {
+        pending_tunnel_route_restores_.insert(pfx);
+    }
+    else
+    {
+        pending_tunnel_route_restores_.erase(pfx);
+    }
+    updateRestoreTimer();
+    return true;
 }
 
 bool MuxOrch::isStandaloneTunnelRouteInstalled(const IpAddress& neighborIp)
 {
     return standalone_tunnel_neighbors_.find(neighborIp) != standalone_tunnel_neighbors_.end();
+}
+
+bool MuxOrch::isStandaloneTunnelNeighborTracked(const IpAddress& neighborIp) const
+{
+    return standalone_tunnel_neighbors_.count(neighborIp) > 0 ||
+           standalone_zero_mac_neighbors_.count(neighborIp) > 0;
 }
 
 void MuxOrch::updateCachedNeighbors()
