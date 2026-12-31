@@ -542,6 +542,13 @@ namespace flexcounter_test
                                               {FLEX_COUNTER_STATUS_FIELD, "disable"},
                                               {QUEUE_PLUGIN_FIELD, ""}
                                           }));
+        ASSERT_TRUE(checkFlexCounterGroup(QUEUE_STAT_COUNTER_FLEX_COUNTER_GROUP,
+                                         {
+                                              {STATS_MODE_FIELD, STATS_MODE_READ},
+                                              {POLL_INTERVAL_FIELD, QUEUE_RATE_FLEX_COUNTER_POLLING_INTERVAL_MS},
+                                              {FLEX_COUNTER_STATUS_FIELD, "disable"},
+                                              {QUEUE_PLUGIN_FIELD, ""}
+                                         }));
         ASSERT_TRUE(checkFlexCounterGroup(PG_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP,
                                           {
                                               {STATS_MODE_FIELD, STATS_MODE_READ_AND_CLEAR},
@@ -738,9 +745,10 @@ namespace flexcounter_test
                                           }));
         ASSERT_TRUE(checkFlexCounterGroup(QUEUE_STAT_COUNTER_FLEX_COUNTER_GROUP,
                                           {
-                                              {POLL_INTERVAL_FIELD, "10000"},
+                                              {POLL_INTERVAL_FIELD, QUEUE_RATE_FLEX_COUNTER_POLLING_INTERVAL_MS},
                                               {STATS_MODE_FIELD, STATS_MODE_READ},
                                               {FLEX_COUNTER_STATUS_FIELD, "enable"},
+					      {QUEUE_PLUGIN_FIELD, ""}
                                           }));
 
         sai_object_id_t pool_oid;
