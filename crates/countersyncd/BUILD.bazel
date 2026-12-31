@@ -6,6 +6,8 @@ load("@rules_shell//shell:sh_test.bzl", "sh_test")
 
 package(default_visibility = ["//visibility:public"])
 
+exports_files(["clickhouse/tables.sql"])
+
 # rules_rs has no cargo_toml_env_vars helper for first-party targets.
 # Keep these values aligned with Cargo.toml so Clap preserves the Cargo-built CLI.
 CARGO_PACKAGE_ENV = {
