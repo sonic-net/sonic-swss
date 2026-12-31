@@ -2336,7 +2336,7 @@ task_process_status MACsecOrch::createMACsecSA(
         if (sak.m_sak_256_enable)
         {
             if (ctx.get_macsec_port()->m_cipher_suite == SAI_MACSEC_CIPHER_SUITE_GCM_AES_128 
-                && ctx.get_macsec_port()->m_cipher_suite == SAI_MACSEC_CIPHER_SUITE_GCM_AES_XPN_128)
+                || ctx.get_macsec_port()->m_cipher_suite == SAI_MACSEC_CIPHER_SUITE_GCM_AES_XPN_128)
             {
                 SWSS_LOG_WARN("Wrong SAK with 256 bit, expect 128 bit");
                 return task_failed;
@@ -2345,7 +2345,7 @@ task_process_status MACsecOrch::createMACsecSA(
         else
         {
             if (ctx.get_macsec_port()->m_cipher_suite == SAI_MACSEC_CIPHER_SUITE_GCM_AES_256 
-                && ctx.get_macsec_port()->m_cipher_suite == SAI_MACSEC_CIPHER_SUITE_GCM_AES_XPN_256)
+                || ctx.get_macsec_port()->m_cipher_suite == SAI_MACSEC_CIPHER_SUITE_GCM_AES_XPN_256)
             {
                 SWSS_LOG_WARN("Wrong SAK with 128 bit, expect 256 bit");
                 return task_failed;

@@ -774,7 +774,7 @@ class TestMACsec(object):
         peer_mac_address = "00-15-5D-78-FF-C2"
         macsec_port_identifier = 1
         macsec_port = "macsec_eth1"
-        sak = "0" * 32
+        sak = "0" * 64
         auth_key = "0" * 32
         packet_number = 1
         ssci = 1

@@ -853,6 +853,43 @@ namespace macsecorch_test
         EXPECT_FALSE(macsec_flow_was_disabled());
     }
 
+    // ------------------------------------------------------------------
+    // A SAK whose length does not match the port's cipher suite is
+    // rejected before anything is created in SAI.
+    // ------------------------------------------------------------------
+    TEST_F(MacsecOrchStaleSakTest,
+           createMACsecSA_rejects_sak_length_mismatch)
+    {
+        const sai_uint64_t sci = parseSciHex(kIngressSciHex);
+        seedSurvivingSa(SAI_MACSEC_DIRECTION_INGRESS, sci);
+        auto port = orch->m_macsec_ports[kPortName];
+
+        const std::string key = std::string(kPortName) + ":" + kIngressSciHex + ":1";
+        const auto sak_128 = buildSaFvs(kNewSakHex, false, false, false);
+        const auto sak_256 = buildSaFvs(kNewSakHex + kNewSakHex, false, false, false);
+
+        for (auto cs : { SAI_MACSEC_CIPHER_SUITE_GCM_AES_128,
+                         SAI_MACSEC_CIPHER_SUITE_GCM_AES_XPN_128 })
+        {
+            port->m_cipher_suite = cs;
+            EXPECT_EQ(orch->createMACsecSA(key, sak_256, SAI_MACSEC_DIRECTION_INGRESS),
+                      task_failed);
+        }
+        for (auto cs : { SAI_MACSEC_CIPHER_SUITE_GCM_AES_256,
+                         SAI_MACSEC_CIPHER_SUITE_GCM_AES_XPN_256 })
+        {
+            port->m_cipher_suite = cs;
+            EXPECT_EQ(orch->createMACsecSA(key, sak_128, SAI_MACSEC_DIRECTION_INGRESS),
+                      task_failed);
+        }
+        EXPECT_EQ(g_created_sas.size(), 0u);
+
+        port->m_cipher_suite = SAI_MACSEC_CIPHER_SUITE_GCM_AES_256;
+        EXPECT_EQ(orch->createMACsecSA(key, sak_256, SAI_MACSEC_DIRECTION_INGRESS),
+                  task_success);
+        EXPECT_EQ(g_created_sas.size(), 1u);
+    }
+
 
     // Replay protection (MACsec profile -> ingress SC SAI attrs)
     // ------------------------------------------------------------------
