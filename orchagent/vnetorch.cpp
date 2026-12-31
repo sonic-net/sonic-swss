@@ -615,6 +615,21 @@ bool VNetOrch::delOperation(const Request& request)
                 return false;
             }
 
+            /*
+             * Wait for the interface delete.
+             * IntfsOrch needs this VNET to exist to remove the RIF.
+             */
+            const auto vr_ids = vrf_obj->getVRids();
+            for (const auto& intf : gIntfsOrch->getSyncdIntfses())
+            {
+                if (intf.second.vrf_id != gVirtualRouterId && vr_ids.count(intf.second.vrf_id))
+                {
+                    SWSS_LOG_NOTICE("VNET '%s': interface %s still bound, deferring delete",
+                                    vnet_name.c_str(), intf.first.c_str());
+                    return false;
+                }
+            }
+
             if (!vxlan_orch->removeVxlanTunnelMap(vrf_obj->getTunnelName(), vrf_obj->getVni()))
             {
                 SWSS_LOG_ERROR("VNET '%s' map delete failed", vnet_name.c_str());

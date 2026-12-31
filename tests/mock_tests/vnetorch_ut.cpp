@@ -2548,13 +2548,64 @@ namespace vnetorch_test
         {
             Table intfTable(m_app_db.get(), APP_INTF_TABLE_NAME);
             intfTable.set(port, {{"vnet_name", vnet}});
-            intfTable.set(port + ":" + ipPrefix, {{"scope", "global"}, {"family", "IPv4"}});
+            if (!ipPrefix.empty())
+            {
+                intfTable.set(port + ":" + ipPrefix, {{"scope", "global"}, {"family", "IPv4"}});
+            }
             gIntfsOrch->addExistingData(&intfTable);
             static_cast<Orch *>(gIntfsOrch)->doTask();
 
             // Bring the port up so neighbors learned on it produce programmable
             // (non-IFDOWN) next hops.
             setPortOperStatus(port, SAI_PORT_OPER_STATUS_UP);
+        }
+
+        // Unbind a VNET router interface the way intfmgrd does: the IP DEL and
+        // the interface DEL are separate INTF_TABLE deletes. IntfsOrch keeps the
+        // interface DEL pending until the IP is gone, so drain twice.
+        void delVnetL3Interface(const string &port, const string &ipPrefix)
+        {
+            auto consumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+            if (!ipPrefix.empty())
+            {
+                consumer->addToSync({{port + ":" + ipPrefix, DEL_COMMAND, {}}});
+            }
+            consumer->addToSync({{port, DEL_COMMAND, {}}});
+            static_cast<Orch *>(gIntfsOrch)->doTask(*consumer);
+            static_cast<Orch *>(gIntfsOrch)->doTask(*consumer);
+        }
+
+        // cfgmgr can deliver the VNET delete before the delete of an interface
+        // bound to it. The VNET must wait until the interface is gone: removing
+        // it first fails the VR removal (the RIF still references the VR) and
+        // leaves the interface delete waiting for a VNET that no longer exists.
+        void checkVnetDeleteWaitsForBoundInterface(const string &ipPrefix)
+        {
+            setVxlanTunnel("tunnel_v4", "10.1.0.32");
+            setVnet("Vnet1", "tunnel_v4", "10001", "");
+            const sai_object_id_t vnetVr = m_vrMock->created_oid;
+            createVnetL3Interface("Ethernet20", "Vnet1", ipPrefix);
+            ASSERT_NE(rifOf("Ethernet20"), SAI_NULL_OBJECT_ID);
+
+            EXPECT_CALL(*mock_sai_virtual_router_api, remove_virtual_router(vnetVr))
+                .Times(1)
+                .WillOnce(Invoke(m_vrMock.get(), &VirtualRouterSaiMock::handleRemove));
+
+            // The VNET delete arrives first: nothing is torn down yet.
+            delVnet("Vnet1");
+            EXPECT_TRUE(m_vnetOrch->isVnetExists("Vnet1"));
+            EXPECT_EQ(m_vrMock->removed_oid, SAI_NULL_OBJECT_ID);
+            EXPECT_EQ(m_tun.removedMapEntries.size(), 0U);
+
+            // The interface delete still finds its VNET and removes the RIF.
+            delVnetL3Interface("Ethernet20", ipPrefix);
+            EXPECT_EQ(rifOf("Ethernet20"), SAI_NULL_OBJECT_ID);
+
+            // The pending VNET delete is retried and now completes.
+            static_cast<Orch *>(m_vnetOrch)->doTask();
+            EXPECT_FALSE(m_vnetOrch->isVnetExists("Vnet1"));
+            EXPECT_EQ(m_vrMock->removed_oid, vnetVr);
+            EXPECT_EQ(m_tun.removedMapEntries.size(), 2U);
         }
 
         // The VS test writes CONFIG_DB VNET_ROUTE (ifname + nexthop) and relies on
@@ -2787,6 +2838,20 @@ namespace vnetorch_test
         EXPECT_EQ(m_tun.removedTunnels.size(), 1U);
         EXPECT_EQ(m_tun.removedMaps.size(), 4U);
         EXPECT_EQ(m_tun.removedTerms.size(), 1U);
+    }
+
+    // Numbered interface: the IP DEL clears IntfsOrch's VNET binding, so the
+    // interface DEL removes the RIF without going through VNetOrch.
+    TEST_F(VNetOrchTest, VnetDeleteWaitsForBoundInterface)
+    {
+        checkVnetDeleteWaitsForBoundInterface("10.10.0.8/31");
+    }
+
+    // Unnumbered (ipv6_use_link_local_only) interface: the interface DEL goes
+    // through VNetOrch::delIntf() and needs the VNET to still exist.
+    TEST_F(VNetOrchTest, VnetDeleteWaitsForBoundUnnumberedInterface)
+    {
+        checkVnetDeleteWaitsForBoundInterface("");
     }
 
     // Mock equivalent of test_vnet_vxlan_multi_map: on a tunnel that a VNET has
