@@ -1933,9 +1933,10 @@ TEST_F(MacSyncEsReReportTest, DfMessageReachesMacSync)
 }
 
 /*
- * A cold start finds Vlan100:PortChannel1 in EVPN_DF_TABLE, with a local MAC
- * on that port. zebra sending the key while it is still known reports
- * nothing; sending it after it was taken as gone reports the MAC again.
+ * A cold start finds Vlan100:PortChannel1 and Vlan200:PortChannel1 in
+ * EVPN_DF_TABLE, with a local MAC on that port in Vlan100. zebra sending a key
+ * while it is still known reports nothing; sending it after it was taken as
+ * gone reports the MAC again. A key taken as gone loses its APPL_DB row.
  */
 class MacSyncDfExpiryTest : public MacSyncEsReReportTest
 {
@@ -1945,6 +1946,7 @@ public:
         MacSyncEsReReportTest::SetUp();
         Table df(m_appDb.get(), "EVPN_DF_TABLE");
         df.set("Vlan100:PortChannel1", std::vector<FieldValueTuple>{{"df", "true"}});
+        df.set("Vlan200:PortChannel1", std::vector<FieldValueTuple>{{"df", "false"}});
         m_cold = std::make_unique<MacSync>(m_pipeline.get(), m_stateDb.get(), m_cfgDb.get());
         m_cold->m_fpmMode = true;
         m_cold->m_ifNameToIndex = m_macSync->m_ifNameToIndex;
@@ -1952,23 +1954,32 @@ public:
         m_cold->processStateFdbEntry(KeyOpFieldsValuesTuple{"Vlan100:00:11:22:33:44:01", SET_COMMAND,
                                                             {{"port", "PortChannel1"}, {"type", "dynamic"}}});
         ASSERT_EQ(m_coldFpm.count(), 1u);
-        ASSERT_EQ(m_cold->startDfKeyExpiry(m_t0), MacSync::STALE_SWEEP_HOLD);
+        m_routeSync->setMacSync(m_cold.get());
+        m_coldWait = m_cold->startDfKeyExpiry(m_t0);
     }
 
     void TearDown() override
     {
+        m_routeSync->setMacSync(m_macSync.get());
         m_cold.reset();
         MacSyncEsReReportTest::TearDown();
     }
 
     time_t expiry(std::chrono::seconds sinceConnect)
     {
-        return m_cold->onDfKeyExpiryTimer(m_t0 + sinceConnect);
+        return m_routeSync->onDfKeyExpiryTimer(m_t0 + sinceConnect);
     }
 
-    bool waiting()
+    bool waiting(const std::string& key = "Vlan100:PortChannel1")
     {
-        return m_cold->m_esDfKeys.count("Vlan100:PortChannel1") != 0;
+        return m_cold->m_esDfKeys.count(key) != 0;
+    }
+
+    bool hasRow(const std::string& key)
+    {
+        std::vector<FieldValueTuple> values;
+
+        return Table(m_appDb.get(), "EVPN_DF_TABLE").get(key, values);
     }
 
     /* zebra sends the key; true when the port's MAC was reported again. */
@@ -1994,132 +2005,87 @@ public:
     std::chrono::steady_clock::time_point m_t0 = std::chrono::steady_clock::now();
     RecordingFpm m_coldFpm;
     std::unique_ptr<MacSync> m_cold;
+    time_t m_coldWait = 0;
 };
 
 constexpr std::chrono::seconds MacSyncDfExpiryTest::HOLD;
 constexpr std::chrono::seconds MacSyncDfExpiryTest::QUIET;
 constexpr std::chrono::seconds MacSyncDfExpiryTest::MAX;
 
-TEST_F(MacSyncDfExpiryTest, NothingExpiresBeforeTheHold)
+TEST_F(MacSyncDfExpiryTest, ColdConnectArmsTheBound)
 {
-    otherDfEntry(std::chrono::seconds(0));
-
-    EXPECT_EQ(expiry(HOLD - std::chrono::seconds(1)), 1);
-    EXPECT_TRUE(waiting());
-    EXPECT_FALSE(keyReturnsAsAChange());
+    EXPECT_EQ(m_coldWait, MacSync::STALE_SWEEP_MAX);
 }
 
-/* zebra is still replaying its routes at the hold and has sent no DF entry:
- * a key it sends after the hold is still known. */
-TEST_F(MacSyncDfExpiryTest, KeyAfterTheHoldOnABusyChannelIsKept)
-{
-    using std::chrono::seconds;
-
-    m_cold->noteFpmMessage(m_t0 + HOLD - seconds(1));
-    EXPECT_EQ(expiry(HOLD), MacSync::STALE_SWEEP_QUIET);
-    m_cold->noteFpmMessage(m_t0 + HOLD + seconds(9));
-    EXPECT_GT(expiry(HOLD + seconds(10)), 0);
-    EXPECT_TRUE(waiting());
-
-    EXPECT_FALSE(keyReturnsAsAChange());
-}
-
-/* zebra has started on its DF entries but the channel is not quiet yet. */
-TEST_F(MacSyncDfExpiryTest, KeyAfterOtherDfEntriesOnABusyChannelIsKept)
-{
-    using std::chrono::seconds;
-
-    otherDfEntry(HOLD - seconds(5));
-    m_cold->noteFpmMessage(m_t0 + HOLD - seconds(1));
-    EXPECT_EQ(expiry(HOLD), MacSync::STALE_SWEEP_QUIET - 1);
-    m_cold->noteFpmMessage(m_t0 + HOLD + seconds(8));
-    EXPECT_EQ(expiry(HOLD + QUIET - seconds(1)), MacSync::STALE_SWEEP_QUIET - 1);
-    EXPECT_TRUE(waiting());
-
-    EXPECT_FALSE(keyReturnsAsAChange());
-}
-
-TEST_F(MacSyncDfExpiryTest, KeyExpiresOnceZebrasDfEntriesGoQuiet)
-{
-    using std::chrono::seconds;
-
-    otherDfEntry(HOLD + seconds(5));
-    EXPECT_EQ(expiry(HOLD + seconds(5) + QUIET - seconds(1)), 1);
-    EXPECT_TRUE(waiting());
-
-    EXPECT_EQ(expiry(HOLD + seconds(5) + QUIET), 0);
-    EXPECT_FALSE(waiting());
-    EXPECT_TRUE(keyReturnsAsAChange());
-}
-
-/* A DF delete from zebra counts as a DF entry. */
-TEST_F(MacSyncDfExpiryTest, DfDeleteCountsAsADfEntry)
-{
-    using std::chrono::seconds;
-
-    m_cold->onEsPortVlan("Vlan200:Ethernet4", false);
-    m_cold->noteFpmMessage(m_t0 + HOLD + seconds(5));
-    EXPECT_EQ(expiry(HOLD + seconds(5) + QUIET), 0);
-    EXPECT_FALSE(waiting());
-}
-
-/* No DF entry from zebra, however quiet the channel: the key waits for the bound. */
-TEST_F(MacSyncDfExpiryTest, KeyExpiresAtTheBoundWithoutADfEntry)
-{
-    using std::chrono::seconds;
-
-    EXPECT_EQ(expiry(HOLD), MacSync::STALE_SWEEP_QUIET);
-    EXPECT_EQ(expiry(MAX - seconds(1)), 1);
-    EXPECT_TRUE(waiting());
-
-    EXPECT_EQ(expiry(MAX), 0);
-    EXPECT_FALSE(waiting());
-    EXPECT_TRUE(keyReturnsAsAChange());
-}
-
-TEST_F(MacSyncDfExpiryTest, KeyExpiresAtTheBoundOnABusyChannel)
-{
-    using std::chrono::seconds;
-
-    otherDfEntry(HOLD);
-    m_cold->noteFpmMessage(m_t0 + MAX - seconds(1));
-    EXPECT_GT(expiry(MAX - seconds(1)), 0);
-
-    EXPECT_EQ(expiry(MAX), 0);
-    EXPECT_FALSE(waiting());
-}
-
-/* zebra's DF entry can be read in the same poll that returns the expiry
- * timer, before the main loop notes the FPM message: the channel is not
- * quiet then. */
-TEST_F(MacSyncDfExpiryTest, DfEntryOfTheSamePollIsNotQuiet)
-{
-    auto now = std::chrono::steady_clock::now();
-
-    ASSERT_EQ(m_cold->startDfKeyExpiry(now - HOLD - std::chrono::seconds(5)), MacSync::STALE_SWEEP_HOLD);
-    m_cold->onEsPortVlan("Vlan200:Ethernet4", true);
-    EXPECT_GT(m_cold->onDfKeyExpiryTimer(std::chrono::steady_clock::now()), 0);
-    EXPECT_TRUE(waiting());
-}
-
-/* A DF entry before a reconnect says nothing about zebra's replay after it. */
-TEST_F(MacSyncDfExpiryTest, ReconnectWaitsForANewDfEntry)
+/* zebra's other DF entries and a quiet channel do not end the wait early. */
+TEST_F(MacSyncDfExpiryTest, NothingExpiresBeforeTheBound)
 {
     using std::chrono::seconds;
 
     otherDfEntry(seconds(0));
-    auto reconnect = m_t0 + seconds(30);
-    ASSERT_EQ(m_cold->startDfKeyExpiry(reconnect), MacSync::STALE_SWEEP_HOLD);
-
-    EXPECT_EQ(m_cold->onDfKeyExpiryTimer(reconnect + HOLD), MacSync::STALE_SWEEP_QUIET);
+    EXPECT_EQ(expiry(HOLD), MacSync::STALE_SWEEP_MAX - MacSync::STALE_SWEEP_HOLD);
+    EXPECT_EQ(expiry(HOLD + QUIET), MacSync::STALE_SWEEP_MAX - MacSync::STALE_SWEEP_HOLD - MacSync::STALE_SWEEP_QUIET);
+    EXPECT_EQ(expiry(MAX - seconds(1)), 1);
     EXPECT_TRUE(waiting());
+    EXPECT_TRUE(hasRow("Vlan100:PortChannel1"));
+    EXPECT_FALSE(keyReturnsAsAChange());
+}
+
+/* zebra sends its DF entries per ES as the config replay reaches it: a gap
+ * longer than the FPM quiet time between two ESes keeps the later one known. */
+TEST_F(MacSyncDfExpiryTest, AGapBetweenDfBurstsKeepsTheLaterKey)
+{
+    using std::chrono::seconds;
+
+    otherDfEntry(HOLD + seconds(5));
+    EXPECT_GT(expiry(HOLD + seconds(5) + QUIET), 0);
+    EXPECT_GT(expiry(HOLD + seconds(5) + 3 * QUIET), 0);
+    EXPECT_TRUE(waiting());
+
+    EXPECT_FALSE(keyReturnsAsAChange());
+}
+
+TEST_F(MacSyncDfExpiryTest, KeyAndItsRowGoAtTheBound)
+{
+    EXPECT_EQ(expiry(MAX), 0);
+    EXPECT_FALSE(waiting());
+    EXPECT_FALSE(hasRow("Vlan100:PortChannel1"));
+    EXPECT_FALSE(hasRow("Vlan200:PortChannel1"));
+    EXPECT_TRUE(keyReturnsAsAChange());
+}
+
+/* Only the rows of the keys zebra did not send again are deleted. */
+TEST_F(MacSyncDfExpiryTest, AKeyZebraSentAgainKeepsItsRow)
+{
+    m_cold->onEsPortVlan("Vlan200:PortChannel1", true);
+
+    EXPECT_EQ(expiry(MAX), 0);
+    EXPECT_TRUE(waiting("Vlan200:PortChannel1"));
+    EXPECT_TRUE(hasRow("Vlan200:PortChannel1"));
+    EXPECT_FALSE(waiting("Vlan100:PortChannel1"));
+    EXPECT_FALSE(hasRow("Vlan100:PortChannel1"));
+}
+
+/* A connect starts the bound again. */
+TEST_F(MacSyncDfExpiryTest, ReconnectStartsTheBoundAgain)
+{
+    using std::chrono::seconds;
+
+    m_cold->startDfKeyExpiry(m_t0 + seconds(30));
+
+    EXPECT_EQ(expiry(MAX), 30);
+    EXPECT_TRUE(waiting());
+    EXPECT_TRUE(hasRow("Vlan100:PortChannel1"));
 }
 
 TEST_F(MacSyncDfExpiryTest, EveryKeyBackEndsTheWait)
 {
     EXPECT_FALSE(keyReturnsAsAChange());
+    m_cold->onEsPortVlan("Vlan200:PortChannel1", true);
     EXPECT_EQ(expiry(HOLD), 0);
     EXPECT_TRUE(waiting());
+    EXPECT_TRUE(hasRow("Vlan100:PortChannel1"));
+    EXPECT_TRUE(hasRow("Vlan200:PortChannel1"));
 }
 
 TEST_F(MacSyncDfExpiryTest, NoKeyWaitingArmsNoTimer)

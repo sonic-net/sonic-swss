@@ -2498,6 +2498,25 @@ void RouteSync::onEvpnDfMsg(struct nlmsghdr *h, int len)
     }
 }
 
+time_t RouteSync::onDfKeyExpiryTimer(std::chrono::steady_clock::time_point now)
+{
+    std::vector<string> gone;
+
+    if (!m_macsync)
+    {
+        return 0;
+    }
+
+    time_t wait = m_macsync->onDfKeyExpiryTimer(gone, now);
+
+    for (const auto& key : gone)
+    {
+        SWSS_LOG_NOTICE("Cold start: deleting EVPN_DF_TABLE %s, which zebra did not send again", key.c_str());
+        m_evpn_dfTable.del(key);
+    }
+    return wait;
+}
+
 void RouteSync::onEvpnEsBackupNhgMsg(struct nlmsghdr *h, int len)
 {
     char if_name[IFNAMSIZ] = "0";

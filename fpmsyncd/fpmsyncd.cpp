@@ -256,8 +256,9 @@ int main(int argc, char **argv)
                 sync.startRouteCoalescer();
                 sync.getWarmStartHelper().setState(WarmStart::WSDISABLED);
 
-                /* The EVPN_DF_TABLE keys read at start go once zebra's DF
-                 * entries have settled, as remote MACs do; see MacSync. */
+                /* The EVPN_DF_TABLE keys read at start that zebra does not
+                 * send again, and their rows, go at a fixed bound; see
+                 * MacSync::onDfKeyExpiryTimer(). */
                 time_t dfWait = macsync.startDfKeyExpiry();
                 if (dfWait)
                 {
@@ -365,7 +366,9 @@ int main(int argc, char **argv)
                 }
                 else if (temps == &esDfExpiryTimer)
                 {
-                    time_t wait = macsync.onDfKeyExpiryTimer();
+                    time_t wait = sync.onDfKeyExpiryTimer();
+
+                    pipeline.flush();
 
                     if (wait)
                     {
