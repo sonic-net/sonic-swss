@@ -27,6 +27,7 @@ struct IntfsEntry
     sai_object_id_t     vrf_id;
     bool                proxy_arp;
     bool                sag_enabled = false;
+    sai_packet_action_t loopback_action = SAI_PACKET_ACTION_FORWARD;
     MacAddress          mac;
 };
 
@@ -107,6 +108,7 @@ private:
 
     bool addRouterIntfs(sai_object_id_t vrf_id, Port &port, string loopbackAction);
     bool removeRouterIntfs(Port &port);
+    bool keepRifForSameVrfReAdd(const string &alias, const Port &port, KeyOpFieldsValuesTuple &reAdd);
 
     void addDirectedBroadcast(const Port &port, const IpPrefix &ip_prefix);
     void removeDirectedBroadcast(const Port &port, const IpPrefix &ip_prefix);

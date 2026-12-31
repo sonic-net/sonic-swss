@@ -18,6 +18,7 @@
 #include "directory.h"
 #include "vnetorch.h"
 #include "subscriberstatetable.h"
+#include "redisutility.h"
 
 extern sai_object_id_t gVirtualRouterId;
 extern Directory<Orch*> gDirectory;
@@ -199,6 +200,50 @@ void IntfsOrch::decreaseRouterIntfsRefCount(const string &alias)
 bool IntfsOrch::isIntfChangeInProgress(const string &alias)
 {
     return m_removingIntfses.find(alias) != m_removingIntfses.end();
+}
+
+bool IntfsOrch::keepRifForSameVrfReAdd(const string &alias, const Port &port, KeyOpFieldsValuesTuple &reAdd)
+{
+    auto &fvs = kfvFieldsValues(reAdd);
+    auto it_intfs = m_syncdIntfses.find(alias);
+    /* A SET with only a MAC, as mclagsyncd sends, does not name the VRF */
+    if (it_intfs == m_syncdIntfses.end() || fvsGetValue(fvs, "vnet_name") ||
+        (fvs.size() == 1 && fvField(fvs[0]) == "mac_addr"))
+    {
+        return false;
+    }
+
+    string vrf_name = fvsGetValue(fvs, "vrf_name").value_or("");
+    sai_object_id_t vrf_id = vrf_name.empty() ? gVirtualRouterId :
+        (m_vrfOrch->isVRFexists(vrf_name) ? m_vrfOrch->getVRFid(vrf_name) : SAI_NULL_OBJECT_ID);
+    if (vrf_id != it_intfs->second.vrf_id ||
+        (port.m_type == Port::SUBPORT && fvsGetValue(fvs, "vlan").value_or("") != std::to_string(port.m_vlan_info.vlan_id)))
+    {
+        return false;
+    }
+
+    if (it_intfs->second.sag_enabled)
+    {
+        removeLinkLocalRouteToMeSag(it_intfs->second.vrf_id);
+        it_intfs->second.sag_enabled = false;
+    }
+
+    /* Unset attributes get the defaults of a new RIF */
+    fvs.emplace(fvs.begin(), "nat_zone", "0");
+    if (it_intfs->second.loopback_action != SAI_PACKET_ACTION_FORWARD)
+    {
+        fvs.emplace(fvs.begin(), "loopback_action", "forward");
+    }
+    Port parent;
+    if (port.m_type == Port::SUBPORT && fvsGetValue(fvs, "mtu").value_or("0") == "0" &&
+        gPortsOrch->getPort(port.m_parent_port_id, parent))
+    {
+        fvs.emplace_back("mtu", std::to_string(parent.m_mtu));
+    }
+
+    SWSS_LOG_NOTICE("Interface %s is re-added to the same VRF; keeping its router interface", alias.c_str());
+    m_removingIntfses.erase(alias);
+    return true;
 }
 
 bool IntfsOrch::setRouterIntfsMpls(const Port &port)
@@ -462,6 +507,7 @@ bool IntfsOrch::setIntfLoopbackAction(const Port &port, string actionStr)
         }
     }
 
+    m_syncdIntfses[port.m_alias].loopback_action = action;
     SWSS_LOG_NOTICE("Loopback action [%s] set success, interface [%s]",
                     actionStr.c_str(), port.m_alias.c_str());
     return true;
@@ -509,6 +555,10 @@ bool IntfsOrch::setIntf(const string& alias, sai_object_id_t vrf_id, const IpPre
             intfs_entry.proxy_arp = false;
             intfs_entry.vrf_id = vrf_id;
             intfs_entry.sag_enabled = false;
+            if (!loopbackAction.empty())
+            {
+                getSaiLoopbackAction(loopbackAction, intfs_entry.loopback_action);
+            }
             // use the configured MAC address for setting router interface's attribute via SAI api
             // or use the system's MAC address instead
             if (port.m_mac)
@@ -1231,6 +1281,13 @@ void IntfsOrch::doTask(Consumer &consumer)
                 }
                 else
                 {
+                    auto next = std::next(it);
+                    if (!ip_prefix_in_key && next != consumer.m_toSync.end() && next->first == it->first &&
+                        kfvOp(next->second) == SET_COMMAND && keepRifForSameVrfReAdd(alias, port, next->second))
+                    {
+                        it = consumer.m_toSync.erase(it);
+                        continue;
+                    }
                     m_removingIntfses.insert(alias);
                     it++;
                     continue;

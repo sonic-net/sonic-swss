@@ -334,8 +334,13 @@ namespace intfsorch_test
 
     TEST_F(IntfsOrchTest, IntfsOrchDeleteCreateRetry)
     {
-        // create a interface
         std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"Vrf-Blue", "SET", { {"NULL", "NULL"}}});
+        dynamic_cast<Consumer *>(gVrfOrch->getExecutor(APP_VRF_TABLE_NAME))->addToSync(entries);
+        static_cast<Orch *>(gVrfOrch)->doTask();
+
+        // create a interface
+        entries.clear();
         entries.push_back({"Ethernet0", "SET", { {"mtu", "9100"}}});
         auto consumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
         consumer->addToSync(entries);
@@ -355,9 +360,15 @@ namespace intfsorch_test
         static_cast<Orch *>(gIntfsOrch)->doTask();
         ASSERT_EQ(current_remove_count, remove_rif_count);
 
-        // create the interface again, expect retry because interface is in removing
+        // a SET with only a MAC does not name the VRF, expect the delete to stay pending
         entries.clear();
-        entries.push_back({"Ethernet0", "SET", { {"mtu", "9100"}}});
+        entries.push_back({"Ethernet0", "SET", { {"mac_addr", "02:03:04:05:06:07"}}});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+
+        // create the interface again in another VRF, expect retry because interface is in removing
+        entries.clear();
+        entries.push_back({"Ethernet0", "SET", { {"mtu", "9100"}, {"vrf_name", "Vrf-Blue"}}});
         consumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
         consumer->addToSync(entries);
         current_create_count = create_rif_count;
@@ -371,6 +382,7 @@ namespace intfsorch_test
         static_cast<Orch *>(gIntfsOrch)->doTask();
         ASSERT_EQ(current_create_count + 1, create_rif_count);
         ASSERT_EQ(current_remove_count + 1, remove_rif_count);
+        ASSERT_EQ(gIntfsOrch->getSyncdIntfses().at("Ethernet0").vrf_id, gVrfOrch->getVRFid("Vrf-Blue"));
     };
 
     TEST_F(IntfsOrchTest, IntfsOrchVrfUpdate)
@@ -878,5 +890,66 @@ namespace intfsorch_test
         ASSERT_EQ(create_rif_count, rif_creates + 1);
 
         ASSERT_NO_FATAL_FAILURE(expectRoutedPort());
+    }
+
+    TEST_F(IntfsOrchTest, NeighOrchDefersNeighborOnRemovingInterface)
+    {
+        // NeighOrch::addNeighbor looks PortsOrch up in gDirectory; this fixture does not register it
+        if (!gDirectory.get<PortsOrch *>())
+        {
+            gDirectory.set(gPortsOrch);
+        }
+        auto intfConsumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        auto neighConsumer = dynamic_cast<Consumer *>(gNeighOrch->getExecutor(APP_NEIGH_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"Ethernet0", "SET", { {"mtu", "9100"} }});
+        intfConsumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        ASSERT_NE(gIntfsOrch->getRouterIntfsId("Ethernet0"), SAI_NULL_OBJECT_ID);
+
+        gIntfsOrch->increaseRouterIntfsRefCount("Ethernet0");
+        entries.clear();
+        entries.push_back({"Ethernet0", "DEL", {}});
+        intfConsumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        ASSERT_TRUE(gIntfsOrch->isIntfChangeInProgress("Ethernet0"));
+
+        entries.clear();
+        entries.push_back({"Ethernet0:10.0.0.1", "SET", { {"neigh", "00:00:0a:00:00:01"}, {"family", "IPv4"} }});
+        neighConsumer->addToSync(entries);
+        static_cast<Orch *>(gNeighOrch)->doTask();
+        NextHopKey nexthop(IpAddress("10.0.0.1"), "Ethernet0");
+        ASSERT_FALSE(gNeighOrch->hasNextHop(nexthop));
+        ASSERT_EQ(neighConsumer->m_toSync.size(), static_cast<size_t>(1));
+    }
+
+    TEST_F(IntfsOrchTest, IntfsOrchSameVrfReAddResetsRifAttributes)
+    {
+        auto consumer = dynamic_cast<Consumer *>(gIntfsOrch->getExecutor(APP_INTF_TABLE_NAME));
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        entries.push_back({"Ethernet0.10", "SET", { {"vlan", "10"}, {"mtu", "1500"}, {"admin_status", "up"},
+                                                    {"nat_zone", "1"}, {"loopback_action", "drop"} }});
+        consumer->addToSync(entries);
+        static_cast<Orch *>(gIntfsOrch)->doTask();
+        gIntfsOrch->increaseRouterIntfsRefCount("Ethernet0.10");
+
+        // The second round must not set the loopback action again
+        for (int i = 0; i < 2; i++)
+        {
+            entries.clear();
+            entries.push_back({"Ethernet0.10", "DEL", {}});
+            entries.push_back({"Ethernet0.10", "SET", { {"vlan", "10"}, {"mtu", "0"}, {"admin_status", "up"} }});
+            consumer->addToSync(entries);
+            static_cast<Orch *>(gIntfsOrch)->doTask();
+            ASSERT_TRUE(consumer->m_toSync.empty());
+        }
+
+        Port port, parent;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0.10", port));
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", parent));
+        EXPECT_EQ(port.m_nat_zone_id, 0u);
+        EXPECT_EQ(port.m_mtu, parent.m_mtu);
+        EXPECT_EQ(last_loopback_action, SAI_PACKET_ACTION_FORWARD);
+        EXPECT_EQ(loopback_action_set_count, 2);
     }
 }
