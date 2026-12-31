@@ -108,6 +108,8 @@ public:
     void clearBulkers() { gRouteBulker.clear(); };
     virtual bool removeTunnelRouteEntry(const IpPrefix &pfx);
     virtual bool restoreTunnelRouteEntry(const IpPrefix &pfx, sai_object_id_t tunnel_nh_id, bool &restored);
+    // True if a standby neighbor is reached through a tunnel route entry owned by this handler
+    virtual bool usesTunnelRouteEntry() const { return true; }
 
 protected:
     bool removeRoutes(std::list<MuxRouteBulkContext>& bulk_ctx_list);
@@ -139,6 +141,7 @@ public:
         restored = true;
         return hasNeighbor(pfx.getIp());
     }
+    bool usesTunnelRouteEntry() const override { return false; }
 };
 
 // Mux Cable object
@@ -171,6 +174,9 @@ public:
         restored = true;
         return nbr_handler_->hasNeighbor(pfx.getIp());
     }
+
+    bool hasNeighbor(const IpAddress &ip) const { return nbr_handler_->hasNeighbor(ip); }
+    bool usesTunnelRouteEntry() const { return isStandby() && nbr_handler_->usesTunnelRouteEntry(); }
 
     using handler_pair = pair<MuxStateChange, bool (MuxCable::*)()>;
     using state_machine_handlers = map<MuxStateChange, bool (MuxCable::*)()>;
@@ -348,6 +354,7 @@ public:
 
     void updateRoute(const IpPrefix &pfx);
     bool updateMuxTunnelRoute(const IpPrefix &pfx, bool route_added);
+    bool isMuxTunnelRouteNeeded(const IpPrefix &pfx) const;
     bool isStandaloneTunnelRouteInstalled(const IpAddress& neighborIp);
     bool isStandaloneTunnelNeighborTracked(const IpAddress& neighborIp) const;
 

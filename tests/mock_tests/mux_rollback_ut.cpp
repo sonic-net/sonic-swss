@@ -1079,6 +1079,22 @@ namespace mux_rollback_test
             }
             ProgramRoutes(entries);
         }
+
+        // The SET that fpmsyncd sends when the kernel tunnel route becomes the best route.
+        void SelectKernelTunnelRoute(const string &prefix)
+        {
+            ProgramRoutes({ { prefix, SET_COMMAND,
+                              { { "protocol", "kernel" }, { "nexthop", "0.0.0.0" }, { "ifname", "tun0" } } } });
+        }
+    };
+
+    class MuxVipRoutePrefixModeTest : public MuxVipRouteCoexistenceTest
+    {
+    public:
+        MuxVipRoutePrefixModeTest()
+        {
+            m_neighbor_mode = "prefix-route";
+        }
     };
 
     // When a /32 BGP VIP route owned by RouteOrch is also learned as an ARP
@@ -1154,6 +1170,75 @@ namespace mux_rollback_test
 
         SetAndAssertMuxState(ACTIVE_STATE);
         EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(IpPrefix(vip_prefix)), 0u);
+    }
+
+    // FRR prefers the kernel route to tun0 over the BGP route while the port is
+    // standby, so RouteOrch never gets a DEL if BGP withdraws the prefix. The
+    // SET for tun0 must release the BGP route and restore the tunnel route.
+    TEST_F(MuxVipRouteCoexistenceTest, KernelTunnelRouteReplacesRouteOrchRouteOnStandby)
+    {
+        const string vip_ip = "10.100.0.19";
+        const string vip_prefix = "10.100.0.19/32";
+        const IpPrefix vip(vip_prefix);
+        setSaiFailureStatus(false);
+
+        InjectMuxPortFdb(MacAddress(MAC4));
+        AddVlanNeighbor(BACKUP_NH_IP, BACKUP_NH_MAC);
+        SetAndAssertMuxState(ACTIVE_STATE);
+        AddVlanNeighbor(vip_ip, MAC4);
+        ProgramRoute(vip_prefix, BACKUP_NH_IP, true);
+
+        // An outdated SET for tun0 that arrives while the port is active is ignored.
+        SelectKernelTunnelRoute(vip_prefix);
+        EXPECT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, vip));
+
+        SetAndAssertMuxState(STANDBY_STATE);
+        ASSERT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, vip));
+        ASSERT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(vip), 0u);
+        uint32_t crm_routes = GetCrmIpv4RouteUsed();
+
+        SelectKernelTunnelRoute(vip_prefix);
+        EXPECT_FALSE(gRouteOrch->isRouteExists(gVirtualRouterId, vip));
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(vip), 1u);
+        EXPECT_TRUE(IsSaiRoutePresent(vip_prefix));
+        EXPECT_EQ(GetCrmIpv4RouteUsed(), crm_routes);
+
+        // A DEL and the SET for tun0 handled in one batch must not remove the route twice.
+        ProgramRoute(vip_prefix, BACKUP_NH_IP, true);
+        ASSERT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(vip), 0u);
+        ProgramRoutes({ { vip_prefix, DEL_COMMAND, {} },
+                        { vip_prefix, SET_COMMAND, { { "nexthop", "0.0.0.0" }, { "ifname", "tun0" } } } });
+        EXPECT_FALSE(gRouteOrch->isRouteExists(gVirtualRouterId, vip));
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(vip), 1u);
+
+        // Back to active, FRR selects the BGP route again.
+        SetAndAssertMuxState(ACTIVE_STATE);
+        EXPECT_EQ(m_MuxCable->nbr_handler_->tunnel_routes_.count(vip), 0u);
+        ProgramRoute(vip_prefix, BACKUP_NH_IP, true);
+        EXPECT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, vip));
+
+        string sai_err;
+        EXPECT_FALSE(getSaiFailureStatus(sai_err)) << sai_err;
+
+        ProgramRoute(vip_prefix, "", false);
+    }
+
+    // In prefix-route mode MuxOrch has no separate tunnel route to restore, so
+    // the SET for tun0 must leave the programmed route in place.
+    TEST_F(MuxVipRoutePrefixModeTest, KernelTunnelRouteKeepsRouteOrchRoute)
+    {
+        const string vip_ip = "10.100.0.20";
+        const string vip_prefix = "10.100.0.20/32";
+        ProgramRoute(vip_prefix, SERVER_IP1, true);
+        ASSERT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
+        ASSERT_TRUE(m_MuxCable->isStandby());
+        m_MuxCable->nbr_handler_->neighbors_[IpAddress(vip_ip)] = SAI_NULL_OBJECT_ID;
+
+        SelectKernelTunnelRoute(vip_prefix);
+        EXPECT_TRUE(gRouteOrch->isRouteExists(gVirtualRouterId, IpPrefix(vip_prefix)));
+
+        m_MuxCable->nbr_handler_->neighbors_.erase(IpAddress(vip_ip));
+        ProgramRoute(vip_prefix, "", false);
     }
 
     // Zero-MAC standalone neighbor updates driven through NEIGH_TABLE must not

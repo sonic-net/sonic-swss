@@ -1164,7 +1164,28 @@ void RouteOrch::doTask(ConsumerBase& consumer)
                     /* skip direct routes to tun0 */
                     else if (alsv[0] == "tun0")
                     {
-                        it = consumer.m_toSync.erase(it);
+                        MuxOrch* mux_orch = gDirectory.get<MuxOrch*>();
+
+                        /* The kernel tunnel route of a standby mux neighbor replaced the route programmed
+                         * for the same prefix. A later withdrawal or next hop change of the replaced route
+                         * is not reported while the tunnel route is selected, so release the prefix now and
+                         * let MuxOrch install its tunnel route. */
+                        if (vrf_id == gVirtualRouterId && mux_orch && mux_orch->isMuxTunnelRouteNeeded(ip_prefix) &&
+                            isRouteExists(vrf_id, ip_prefix) && !gRouteBulker.bulk_entry_pending_removal(route_entry))
+                        {
+                            /* Handled as a removal, also when publishing the route state */
+                            excp_intfs_flag = true;
+                            ctx.is_set = false;
+
+                            if (removeRoute(ctx))
+                                it = consumer.m_toSync.erase(it);
+                            else
+                                it++;
+                        }
+                        else
+                        {
+                            it = consumer.m_toSync.erase(it);
+                        }
                     }
                     /* directly connected route to VRF interface which come from kernel */
                     else if (!alsv[0].compare(0, strlen(VRF_PREFIX), VRF_PREFIX))

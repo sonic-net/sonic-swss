@@ -3164,6 +3164,25 @@ bool MuxOrch::updateMuxTunnelRoute(const IpPrefix &pfx, bool route_added)
     return true;
 }
 
+bool MuxOrch::isMuxTunnelRouteNeeded(const IpPrefix &pfx) const
+{
+    if (!pfx.isFullMask())
+    {
+        return false;
+    }
+
+    IpAddress ip = pfx.getIp();
+    for (const auto &it : mux_cable_tb_)
+    {
+        if (it.second->hasNeighbor(ip))
+        {
+            return it.second->usesTunnelRouteEntry();
+        }
+    }
+
+    return false;
+}
+
 bool MuxOrch::isStandaloneTunnelRouteInstalled(const IpAddress& neighborIp)
 {
     return standalone_tunnel_neighbors_.find(neighborIp) != standalone_tunnel_neighbors_.end();
