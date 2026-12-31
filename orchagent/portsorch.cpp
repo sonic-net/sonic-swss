@@ -5809,15 +5809,24 @@ void PortsOrch::doPortTask(Consumer &consumer)
             SWSS_LOG_NOTICE("Deleting Port %s", alias.c_str());
             auto port_id = m_portList[alias].m_port_id;
             auto hif_id = m_portList[alias].m_hif_id;
-            auto bridge_port_oid = m_portList[alias].m_bridge_port_id;
 
-            if (bridge_port_oid != SAI_NULL_OBJECT_ID)
+            if (p.m_bridge_port_id != SAI_NULL_OBJECT_ID && getBridgePortReferenceCount(p) == 0)
+            {
+                // No VLAN member holds this bridge port, so no VLAN member
+                // removal will take it away: StpOrch made it for a port state
+                // that came after the port had left its last VLAN.
+                // The return value is also true for a SAI failure that is not
+                // to be retried, so the check below looks at the OID.
+                removeBridgePort(p);
+            }
+
+            if (p.m_bridge_port_id != SAI_NULL_OBJECT_ID)
             {
                 // Bridge port OID is set on a port as long as
                 // port is part of at-least one VLAN.
                 // Ideally this should be tracked by SAI redis.
                 // Until then, let this snippet be here.
-                SWSS_LOG_WARN("Cannot remove port as bridge port OID is present %" PRIx64 , bridge_port_oid);
+                SWSS_LOG_WARN("Cannot remove port as bridge port OID is present %" PRIx64 , p.m_bridge_port_id);
                 it++;
                 continue;
             }
@@ -8379,6 +8388,12 @@ bool PortsOrch::removeLag(Port lag)
     {
         SWSS_LOG_ERROR("Failed to remove LAG %s, it is still in VLAN", lag.m_alias.c_str());
         return false;
+    }
+
+    if (lag.m_bridge_port_id != SAI_NULL_OBJECT_ID && getBridgePortReferenceCount(lag) == 0)
+    {
+        // No VLAN member holds this bridge port, see doPortTask()
+        removeBridgePort(lag);
     }
 
     if (lag.m_bridge_port_id != SAI_NULL_OBJECT_ID)

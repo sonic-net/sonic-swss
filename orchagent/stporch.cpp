@@ -277,6 +277,18 @@ bool StpOrch::removeStpPort(Port &port, sai_uint16_t stp_instance)
             port.m_stp_port_ids[stp_instance], port.m_stp_port_ids.size());
     port.m_stp_port_ids.erase(stp_instance);
     gPortsOrch->setPort(port.m_alias, port);
+
+    /*
+     * addStpPort() makes the bridge port of a port that is in no VLAN. If no
+     * VLAN member holds it when the last STP port goes, nothing else will
+     * remove it. A port that joins a VLAN later gets a new one.
+     */
+    if (port.m_stp_port_ids.empty() &&
+        (port.m_type == Port::PHY || port.m_type == Port::LAG) &&
+        gPortsOrch->getBridgePortReferenceCount(port) == 0)
+    {
+        gPortsOrch->removeBridgePort(port);
+    }
     return true;
 }
 
