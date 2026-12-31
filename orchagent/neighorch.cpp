@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <unordered_set>
 #include "neighorch.h"
 #include "logger.h"
 #include "swssnet.h"
@@ -795,29 +796,58 @@ bool NeighOrch::processBulkAddNextHop(NeighborContext& ctx)
 
 bool NeighOrch::setNextHopFlag(const NextHopKey &nexthop, const uint32_t nh_flag)
 {
+    return setNextHopsFlag({nexthop}, nh_flag);
+}
+
+bool NeighOrch::setNextHopsFlag(const vector<NextHopKey> &nexthops, const uint32_t nh_flag)
+{
     SWSS_LOG_ENTER();
 
-    auto nhop = m_syncdNextHops.find(nexthop);
-    bool rc = false;
+    vector<NextHopKey> changed;
+    set<NextHopKey> seen;
+    for (const auto &nexthop : nexthops)
+    {
+        auto nhop = m_syncdNextHops.find(nexthop);
 
-    SWSS_LOG_INFO("setNextHopFlag on %s seen on port %s ",
-                    nexthop.ip_address.to_string().c_str(), nexthop.alias.c_str());
-    assert(nhop != m_syncdNextHops.end());
+        SWSS_LOG_INFO("setNextHopFlag on %s seen on port %s ",
+                        nexthop.ip_address.to_string().c_str(), nexthop.alias.c_str());
+        assert(nhop != m_syncdNextHops.end());
 
-    if (nhop->second.nh_flags & nh_flag)
+        if ((nhop->second.nh_flags & nh_flag) || !seen.insert(nexthop).second)
+        {
+            continue;
+        }
+
+        changed.push_back(nexthop);
+    }
+
+    if (changed.empty())
     {
         return true;
     }
 
-    nhop->second.nh_flags |= nh_flag;
+    bool rc = false;
     uint32_t count;
     switch (nh_flag)
     {
         case NHFLAGS_IFDOWN:
-            rc = gRouteOrch->invalidnexthopinNextHopGroup(nexthop, count);
-            rc &= gNhgOrch->invalidateNextHop(nexthop);
+            /* The ECMP member update does not read the flags, so it runs first, in bulk */
+            rc = gRouteOrch->invalidnexthopsinNextHopGroups(changed, count);
+            /*
+             * Protection groups check whether a leg still has a live member, so
+             * flag and report one next hop at a time, as without batching
+             */
+            for (const auto &nexthop : changed)
+            {
+                m_syncdNextHops.at(nexthop).nh_flags |= nh_flag;
+                rc &= gNhgOrch->invalidateNextHop(nexthop);
+            }
             break;
         default:
+            for (const auto &nexthop : changed)
+            {
+                m_syncdNextHops.at(nexthop).nh_flags |= nh_flag;
+            }
             assert(0);
             break;
     }
@@ -827,29 +857,55 @@ bool NeighOrch::setNextHopFlag(const NextHopKey &nexthop, const uint32_t nh_flag
 
 bool NeighOrch::clearNextHopFlag(const NextHopKey &nexthop, const uint32_t nh_flag)
 {
+    return clearNextHopsFlag({nexthop}, nh_flag);
+}
+
+bool NeighOrch::clearNextHopsFlag(const vector<NextHopKey> &nexthops, const uint32_t nh_flag)
+{
     SWSS_LOG_ENTER();
 
-    auto nhop = m_syncdNextHops.find(nexthop);
-    bool rc = false;
+    vector<NextHopKey> changed;
+    set<NextHopKey> seen;
+    for (const auto &nexthop : nexthops)
+    {
+        auto nhop = m_syncdNextHops.find(nexthop);
 
-    assert(nhop != m_syncdNextHops.end());
+        assert(nhop != m_syncdNextHops.end());
 
-    if (!(nhop->second.nh_flags & nh_flag))
+        if (!(nhop->second.nh_flags & nh_flag) || !seen.insert(nexthop).second)
+        {
+            continue;
+        }
+
+        SWSS_LOG_INFO("clearnexthop on %s seen on port %s ",
+                            nexthop.ip_address.to_string().c_str(), nexthop.alias.c_str());
+        changed.push_back(nexthop);
+    }
+
+    if (changed.empty())
     {
         return true;
     }
 
-    nhop->second.nh_flags &= ~nh_flag;
+    bool rc = false;
     uint32_t count;
-    SWSS_LOG_INFO("clearnexthop on %s seen on port %s ",
-                        nexthop.ip_address.to_string().c_str(), nexthop.alias.c_str());
     switch (nh_flag)
     {
         case NHFLAGS_IFDOWN:
-            rc = gRouteOrch->validnexthopinNextHopGroup(nexthop, count);
-            rc &= gNhgOrch->validateNextHop(nexthop);
+            /* The ECMP member update does not read the flags, so it runs first, in bulk */
+            rc = gRouteOrch->validnexthopsinNextHopGroups(changed, count);
+            /* Clear and report one next hop at a time, as without batching */
+            for (const auto &nexthop : changed)
+            {
+                m_syncdNextHops.at(nexthop).nh_flags &= ~nh_flag;
+                rc &= gNhgOrch->validateNextHop(nexthop);
+            }
             break;
         default:
+            for (const auto &nexthop : changed)
+            {
+                m_syncdNextHops.at(nexthop).nh_flags &= ~nh_flag;
+            }
             assert(0);
             break;
     }
@@ -878,34 +934,78 @@ bool NeighOrch::isNextHopFlagSet(const NextHopKey &nexthop, const uint32_t nh_fl
 
 bool NeighOrch::ifChangeInformNextHop(const string &alias, bool if_up)
 {
-    SWSS_LOG_ENTER();
-    bool rc = true;
+    return ifChangeInformNextHops({alias}, if_up);
+}
 
+vector<NextHopKey> NeighOrch::getNextHopsOnInterfaces(const vector<string> &aliases)
+{
+    vector<NextHopKey> nexthops;
+    if (aliases.empty())
+    {
+        return nexthops;
+    }
+
+    std::unordered_set<string> alias_set(aliases.begin(), aliases.end());
     for (auto nhop = m_syncdNextHops.begin(); nhop != m_syncdNextHops.end(); ++nhop)
     {
-        if (nhop->first.alias != alias)
+        if (alias_set.count(nhop->first.alias))
         {
-            continue;
-        }
-
-        if (if_up)
-        {
-            rc = clearNextHopFlag(nhop->first, NHFLAGS_IFDOWN);
-        }
-        else
-        {
-            rc = setNextHopFlag(nhop->first, NHFLAGS_IFDOWN);
-        }
-
-        if (rc == true)
-        {
-            continue;
-        }
-        else
-        {
-            break;
+            nexthops.push_back(nhop->first);
         }
     }
+
+    return nexthops;
+}
+
+bool NeighOrch::ifChangeInformNextHops(const vector<string> &aliases, bool if_up)
+{
+    SWSS_LOG_ENTER();
+
+    vector<NextHopKey> nexthops = getNextHopsOnInterfaces(aliases);
+    if (nexthops.empty())
+    {
+        return true;
+    }
+
+    if (if_up)
+    {
+        return clearNextHopsFlag(nexthops, NHFLAGS_IFDOWN);
+    }
+
+    return setNextHopsFlag(nexthops, NHFLAGS_IFDOWN);
+}
+
+bool NeighOrch::ifChangeInformNextHopsBatch(const vector<string> &down_aliases, const vector<string> &up_aliases)
+{
+    SWSS_LOG_ENTER();
+
+    vector<NextHopKey> down_nexthops = getNextHopsOnInterfaces(down_aliases);
+    vector<NextHopKey> up_nexthops = getNextHopsOnInterfaces(up_aliases);
+    if (down_nexthops.empty() && up_nexthops.empty())
+    {
+        return true;
+    }
+
+    bool rc = true;
+    gRouteOrch->beginNextHopBatch();
+    try
+    {
+        /* Down first so failed members leave hardware as early as possible */
+        if (!down_nexthops.empty())
+        {
+            rc = setNextHopsFlag(down_nexthops, NHFLAGS_IFDOWN) && rc;
+        }
+        if (!up_nexthops.empty())
+        {
+            rc = clearNextHopsFlag(up_nexthops, NHFLAGS_IFDOWN) && rc;
+        }
+    }
+    catch (...)
+    {
+        gRouteOrch->endNextHopBatch();
+        throw;
+    }
+    gRouteOrch->endNextHopBatch();
 
     return rc;
 }

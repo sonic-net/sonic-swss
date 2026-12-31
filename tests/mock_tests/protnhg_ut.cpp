@@ -2507,6 +2507,51 @@ namespace protnhg_test
         unregisterNhgKey(standby_nhg_key);
     }
 
+    /*
+     * Both primaries of a 2:2 group go down in one batch of port events while
+     * the standby leg is already down. The group still sees the next hops go
+     * down one at a time, so it keeps only the last live primary, and the
+     * recovery of that primary leaves no failed member programmed.
+     */
+    TEST_F(ProtNhgTest, TwoLevelBatchedPrimaryFailureKeepsOnlyLastMember)
+    {
+        NextHopGroupKey primary_nhg_key("10.0.0.1@Ethernet0,10.0.0.2@Ethernet8");
+        NextHopGroupKey standby_nhg_key("10.0.0.100@Ethernet4,10.0.0.101@Ethernet4");
+
+        registerNhgKey(primary_nhg_key);
+        registerNhgKey(standby_nhg_key);
+
+        string key = "prot_two_level_batched";
+        ASSERT_TRUE(gNhgOrch->createProtNhg(key, primary_nhg_key, standby_nhg_key));
+        electLiveness(key);
+        const ProtNhg &nhg = gNhgOrch->getProtNhg(key);
+        ASSERT_EQ(nhg.getPrimaryMember()->getType(), ProtNhgMemberType::OWNED_NHG);
+        uint32_t members_before = crmUsed(CrmResourceType::CRM_NEXTHOP_GROUP_MEMBER);
+
+        // The standby leg goes down first; the primary leg stays active.
+        ASSERT_TRUE(gNeighOrch->ifChangeInformNextHops({"Ethernet4"}, false));
+        EXPECT_FALSE(nhg.isSwitchedOver());
+        EXPECT_EQ(crmUsed(CrmResourceType::CRM_NEXTHOP_GROUP_MEMBER), members_before - 2);
+
+        // Both primaries go down in one batch: one is pruned, the last is kept.
+        gNeighOrch->ifChangeInformNextHopsBatch({"Ethernet0", "Ethernet8"}, {});
+        EXPECT_FALSE(nhg.isSwitchedOver());
+        EXPECT_EQ(crmUsed(CrmResourceType::CRM_NEXTHOP_GROUP_MEMBER), members_before - 3);
+
+        // The kept primary recovers; the failed one must not stay programmed.
+        gNeighOrch->ifChangeInformNextHopsBatch({}, {"Ethernet8"});
+        EXPECT_FALSE(nhg.isSwitchedOver());
+        EXPECT_EQ(crmUsed(CrmResourceType::CRM_NEXTHOP_GROUP_MEMBER), members_before - 3);
+
+        // The other primary recovers and is added back.
+        gNeighOrch->ifChangeInformNextHopsBatch({}, {"Ethernet0"});
+        EXPECT_EQ(crmUsed(CrmResourceType::CRM_NEXTHOP_GROUP_MEMBER), members_before - 2);
+
+        ASSERT_TRUE(gNhgOrch->removeProtNhg(key));
+        unregisterNhgKey(primary_nhg_key);
+        unregisterNhgKey(standby_nhg_key);
+    }
+
     /* A single-next-hop leg aliases its next hop and is never pruned: on its
      * next hop going down nothing is removed and, with the primary live,
      * nothing switches. */

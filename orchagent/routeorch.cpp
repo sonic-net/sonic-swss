@@ -452,158 +452,272 @@ bool RouteOrch::addDefaultRouteNexthopsInNextHopGroup(NextHopGroupEntry& origina
 
 bool RouteOrch::validnexthopinNextHopGroup(const NextHopKey &nexthop, uint32_t& count)
 {
+    return validnexthopsinNextHopGroups({nexthop}, count);
+}
+
+bool RouteOrch::validnexthopsinNextHopGroups(const std::vector<NextHopKey> &nexthops, uint32_t& count)
+{
     SWSS_LOG_ENTER();
 
-    sai_object_id_t nexthop_id;
-    sai_status_t status;
-    count = 0;
+    struct PendingMember
+    {
+        NextHopGroupEntry *nhg;
+        NextHopKey nexthop;
+        vector<sai_attribute_t> attrs;
+        sai_object_id_t member_id;
+    };
 
+    count = 0;
+    bool rc = true;
+    std::vector<PendingMember> pending;
+    const std::set<NextHopKey> unique_nexthops(nexthops.begin(), nexthops.end());
+
+    /* Pointers, not iterators: references into m_syncdNextHopGroups stay valid on rehash */
     for (auto nhopgroup = m_syncdNextHopGroups.begin();
          nhopgroup != m_syncdNextHopGroups.end(); ++nhopgroup)
     {
-
-        if (!(nhopgroup->first.contains(nexthop)))
+        // Route NHOP Group is swapped by default route nh memeber . do not add Nexthop again.
+        // Wait for Nexthop Group Cleanup
+        if (nhopgroup->second.is_default_route_nh_swap)
         {
             continue;
         }
 
-       // Route NHOP Group is swapped by default route nh memeber . do not add Nexthop again.
-       // Wait for Nexthop Group Cleanup
-        if (nhopgroup->second.is_default_route_nh_swap)
+        for (const auto &nexthop : unique_nexthops)
         {
-           continue;
-        }
-        
-        vector<sai_attribute_t> nhgm_attrs;
-        sai_attribute_t nhgm_attr;
-
-        /* get updated nhkey with possible weight */
-        auto nhkey = nhopgroup->first.getNextHops().find(nexthop);
-
-        nhgm_attr.id = SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_GROUP_ID;
-        nhgm_attr.value.oid = nhopgroup->second.next_hop_group_id;
-        nhgm_attrs.push_back(nhgm_attr);
-
-        nhgm_attr.id = SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID;
-        nhgm_attr.value.oid = m_neighOrch->getNextHopId(nexthop);
-        nhgm_attrs.push_back(nhgm_attr);
-
-        if (nhkey->weight)
-        {
-            nhgm_attr.id = SAI_NEXT_HOP_GROUP_MEMBER_ATTR_WEIGHT;
-            nhgm_attr.value.s32 = nhkey->weight;
-            nhgm_attrs.push_back(nhgm_attr);
-        }
-
-        if (m_switchOrch->checkOrderedEcmpEnable())
-        {
-            nhgm_attr.id = SAI_NEXT_HOP_GROUP_MEMBER_ATTR_SEQUENCE_ID;
-            nhgm_attr.value.u32 = nhopgroup->second.nhopgroup_members[nexthop].seq_id;
-            nhgm_attrs.push_back(nhgm_attr);
-        }
-
-        status = sai_next_hop_group_api->create_next_hop_group_member(&nexthop_id, gSwitchId,
-                                                                      (uint32_t)nhgm_attrs.size(),
-                                                                      nhgm_attrs.data());
-
-        if (status != SAI_STATUS_SUCCESS)
-        {
-            SWSS_LOG_ERROR("Failed to add next hop member to group %" PRIx64 ": %d\n",
-                           nhopgroup->second.next_hop_group_id, status);
-            task_process_status handle_status = handleSaiCreateStatus(SAI_API_NEXT_HOP_GROUP, status);
-            if (handle_status != task_success)
+            if (!(nhopgroup->first.contains(nexthop)))
             {
-                return parseHandleSaiStatusFailure(handle_status);
+                continue;
+            }
+
+            vector<sai_attribute_t> nhgm_attrs;
+            sai_attribute_t nhgm_attr;
+
+            /* get updated nhkey with possible weight */
+            auto nhkey = nhopgroup->first.getNextHops().find(nexthop);
+
+            nhgm_attr.id = SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_GROUP_ID;
+            nhgm_attr.value.oid = nhopgroup->second.next_hop_group_id;
+            nhgm_attrs.push_back(nhgm_attr);
+
+            nhgm_attr.id = SAI_NEXT_HOP_GROUP_MEMBER_ATTR_NEXT_HOP_ID;
+            nhgm_attr.value.oid = m_neighOrch->getNextHopId(nexthop);
+            nhgm_attrs.push_back(nhgm_attr);
+
+            if (nhkey->weight)
+            {
+                nhgm_attr.id = SAI_NEXT_HOP_GROUP_MEMBER_ATTR_WEIGHT;
+                nhgm_attr.value.s32 = nhkey->weight;
+                nhgm_attrs.push_back(nhgm_attr);
+            }
+
+            if (m_switchOrch->checkOrderedEcmpEnable())
+            {
+                nhgm_attr.id = SAI_NEXT_HOP_GROUP_MEMBER_ATTR_SEQUENCE_ID;
+                nhgm_attr.value.u32 = nhopgroup->second.nhopgroup_members[nexthop].seq_id;
+                nhgm_attrs.push_back(nhgm_attr);
+            }
+
+            pending.push_back({&nhopgroup->second, nexthop, std::move(nhgm_attrs), SAI_NULL_OBJECT_ID});
+        }
+    }
+
+    for (auto &p : pending)
+    {
+        gNextHopGroupMemberBulker.create_entry(&p.member_id, (uint32_t)p.attrs.size(), p.attrs.data());
+    }
+    gNextHopGroupMemberBulker.flush();
+
+    for (auto &p : pending)
+    {
+        if (p.member_id == SAI_NULL_OBJECT_ID)
+        {
+            /* Failed, or not executed because bulk stopped on an earlier error; retry on its own */
+            sai_status_t status = sai_next_hop_group_api->create_next_hop_group_member(&p.member_id, gSwitchId,
+                                                                                    (uint32_t)p.attrs.size(),
+                                                                                    p.attrs.data());
+            if (status != SAI_STATUS_SUCCESS)
+            {
+                SWSS_LOG_ERROR("Failed to add next hop member to group %" PRIx64 ": %d\n",
+                               p.nhg->next_hop_group_id, status);
+                task_process_status handle_status = handleSaiCreateStatus(SAI_API_NEXT_HOP_GROUP, status);
+                if (handle_status != task_success)
+                {
+                    rc = parseHandleSaiStatusFailure(handle_status) && rc;
+                    continue;
+                }
             }
         }
 
         ++count;
         gCrmOrch->incCrmResUsedCounter(CrmResourceType::CRM_NEXTHOP_GROUP_MEMBER);
-        nhopgroup->second.nhopgroup_members[nexthop].next_hop_id = nexthop_id;
+        p.nhg->nhopgroup_members[p.nexthop].next_hop_id = p.member_id;
         /* Keep the count of number of nexthop members are present in Nexthop Group
          * when the links became active again*/
-        nhopgroup->second.nh_member_install_count++;
+        p.nhg->nh_member_install_count++;
     }
 
-    if (!m_fgNhgOrch->validNextHopInNextHopGroup(nexthop))
+    for (const auto &nexthop : unique_nexthops)
     {
-        return false;
+        if (!m_fgNhgOrch->validNextHopInNextHopGroup(nexthop))
+        {
+            rc = false;
+        }
     }
 
-    return true;
+    return rc;
 }
 
 bool RouteOrch::invalidnexthopinNextHopGroup(const NextHopKey &nexthop, uint32_t& count)
 {
+    return invalidnexthopsinNextHopGroups({nexthop}, count);
+}
+
+bool RouteOrch::invalidnexthopsinNextHopGroups(const std::vector<NextHopKey> &nexthops, uint32_t& count)
+{
     SWSS_LOG_ENTER();
 
-    sai_object_id_t nexthop_id;
-    sai_status_t status;
-    count = 0;
+    struct PendingMember
+    {
+        const NextHopGroupKey *nhg_key;
+        NextHopGroupEntry *nhg;
+        NextHopKey nexthop;
+        sai_object_id_t member_id;
+        sai_status_t status;
+    };
 
+    count = 0;
+    bool rc = true;
+    std::vector<PendingMember> pending;
+    const std::set<NextHopKey> unique_nexthops(nexthops.begin(), nexthops.end());
+
+    /* Pointers, not iterators: references into m_syncdNextHopGroups stay valid on rehash */
     for (auto nhopgroup = m_syncdNextHopGroups.begin();
          nhopgroup != m_syncdNextHopGroups.end(); ++nhopgroup)
     {
-
-        if (!(nhopgroup->first.contains(nexthop)))
+        // Route NHOP Group is already swapped by default route nh memeber . do not delete actual nexthop again.
+        if (nhopgroup->second.is_default_route_nh_swap)
         {
             continue;
         }
 
-        // Route NHOP Group is already swapped by default route nh memeber . do not delete actual nexthop again.
-   
-        if (nhopgroup->second.is_default_route_nh_swap)
+        for (const auto &nexthop : unique_nexthops)
         {
-           continue;
+            if (!(nhopgroup->first.contains(nexthop)))
+            {
+                continue;
+            }
+
+            sai_object_id_t member_id = nhopgroup->second.nhopgroup_members[nexthop].next_hop_id;
+            if (member_id == SAI_NULL_OBJECT_ID)
+            {
+                SWSS_LOG_INFO("Next hop member %s of group %" PRIx64 " is already removed from SAI",
+                              nexthop.to_string().c_str(), nhopgroup->second.next_hop_group_id);
+                continue;
+            }
+            pending.push_back({&nhopgroup->first, &nhopgroup->second, nexthop, member_id, SAI_STATUS_NOT_EXECUTED});
         }
- 
+    }
 
-        nexthop_id = nhopgroup->second.nhopgroup_members[nexthop].next_hop_id;
-        status = sai_next_hop_group_api->remove_next_hop_group_member(nexthop_id);
+    for (auto &p : pending)
+    {
+        gNextHopGroupMemberBulker.remove_entry(&p.status, p.member_id);
+    }
+    gNextHopGroupMemberBulker.flush();
 
-        if (status != SAI_STATUS_SUCCESS)
+    for (auto &p : pending)
+    {
+        if (p.status == SAI_STATUS_NOT_EXECUTED)
+        {
+            /* Bulk stopped on an earlier error; retry this member on its own */
+            p.status = sai_next_hop_group_api->remove_next_hop_group_member(p.member_id);
+        }
+
+        if (p.status != SAI_STATUS_SUCCESS)
         {
             SWSS_LOG_ERROR("Failed to remove next hop member %" PRIx64 " from group %" PRIx64 ": %d\n",
-                           nexthop_id, nhopgroup->second.next_hop_group_id, status);
-            task_process_status handle_status = handleSaiRemoveStatus(SAI_API_NEXT_HOP_GROUP, status);
+                           p.member_id, p.nhg->next_hop_group_id, p.status);
+            task_process_status handle_status = handleSaiRemoveStatus(SAI_API_NEXT_HOP_GROUP, p.status);
             if (handle_status != task_success)
             {
-                return parseHandleSaiStatusFailure(handle_status);
+                rc = parseHandleSaiStatusFailure(handle_status) && rc;
+                continue;
             }
         }
 
         // Mark member as removed from SAI so removeNextHopGroup() skips it.
         // Preserves seq_id for ordered ECMP re-add via validnexthopinNextHopGroup().
-        nhopgroup->second.nhopgroup_members[nexthop].next_hop_id = SAI_NULL_OBJECT_ID;
+        p.nhg->nhopgroup_members[p.nexthop].next_hop_id = SAI_NULL_OBJECT_ID;
 
         // Reduce the member install count when links down
-        if (nhopgroup->second.nh_member_install_count)
+        if (p.nhg->nh_member_install_count)
         {
-            nhopgroup->second.nh_member_install_count--;
+            p.nhg->nh_member_install_count--;
         }
         // Nexthop Group member count has become zero so swap it's memebers with default route
         // nexthop's if this route is eligible for such a swap
-        if (nhopgroup->second.nh_member_install_count == 0 && nhopgroup->second.eligible_for_default_route_nh_swap && !nhopgroup->second.is_default_route_nh_swap)
+        if (p.nhg->nh_member_install_count == 0 && p.nhg->eligible_for_default_route_nh_swap && !p.nhg->is_default_route_nh_swap)
         {
-            if(nexthop.ip_address.isV4())
-            { 
-                addDefaultRouteNexthopsInNextHopGroup(nhopgroup->second, v4_active_default_route_nhops);
+            bool is_v4 = p.nexthop.ip_address.isV4();
+            if (m_nhBatchActive)
+            {
+                /* Members may be re-added later in the same batch; decide at endNextHopBatch() */
+                m_pendingDefaultRouteSwaps.emplace_back(*p.nhg_key, is_v4);
             }
             else
             {
-                addDefaultRouteNexthopsInNextHopGroup(nhopgroup->second, v6_active_default_route_nhops);
+                addDefaultRouteNexthopsInNextHopGroup(*p.nhg, is_v4 ? v4_active_default_route_nhops
+                                                                    : v6_active_default_route_nhops);
             }
         }
         ++count;
         gCrmOrch->decCrmResUsedCounter(CrmResourceType::CRM_NEXTHOP_GROUP_MEMBER);
     }
 
-    if (!m_fgNhgOrch->invalidNextHopInNextHopGroup(nexthop))
+    for (const auto &nexthop : unique_nexthops)
     {
-        return false;
+        if (!m_fgNhgOrch->invalidNextHopInNextHopGroup(nexthop))
+        {
+            rc = false;
+        }
     }
 
-    return true;
+    return rc;
+}
+
+void RouteOrch::beginNextHopBatch()
+{
+    m_nhBatchActive = true;
+    m_pendingDefaultRouteSwaps.clear();
+}
+
+void RouteOrch::endNextHopBatch()
+{
+    SWSS_LOG_ENTER();
+
+    m_nhBatchActive = false;
+    auto pending = std::move(m_pendingDefaultRouteSwaps);
+    m_pendingDefaultRouteSwaps.clear();
+
+    for (const auto &swap : pending)
+    {
+        auto nhg = m_syncdNextHopGroups.find(swap.first);
+        if (nhg == m_syncdNextHopGroups.end())
+        {
+            continue;
+        }
+
+        /* Swap only groups still empty after the whole batch */
+        NextHopGroupEntry &entry = nhg->second;
+        if (entry.nh_member_install_count != 0 || !entry.eligible_for_default_route_nh_swap ||
+            entry.is_default_route_nh_swap)
+        {
+            continue;
+        }
+
+        addDefaultRouteNexthopsInNextHopGroup(entry, swap.second ? v4_active_default_route_nhops
+                                                                 : v6_active_default_route_nhops);
+    }
 }
 
 void RouteOrch::doTask(ConsumerBase& consumer)
