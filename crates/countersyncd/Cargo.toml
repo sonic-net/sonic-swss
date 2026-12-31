@@ -10,7 +10,7 @@ edition.workspace = true
 
 [features]
 # Local storage (--enable-local-storage) is built by default. Bazel does not
-# enable it yet: the shared sonic-rust-deps module has no Arrow crates.
+# enable it yet.
 default = ["local-storage"]
 benchmark = []
 local-storage = ["dep:arrow-array", "dep:arrow-buffer", "dep:arrow-ipc", "dep:arrow-schema", "dep:serde_json"]

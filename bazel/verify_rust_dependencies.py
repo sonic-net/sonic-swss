@@ -22,7 +22,7 @@ def verify(options, artifact_directory, run):
     ], capture=True)
     (artifact_directory / "rust-dependencies.txt").write_text(graph)
     reference = run(prefix + [
-        'kind("rust_library rule", deps(set(@sonic_rust_deps//:serde @sonic_rust_deps//:serde_core)))',
+        'kind("rust_library rule", deps(@sonic_rust_deps//:serde))',
     ], capture=True)
     (artifact_directory / "shared-serde-dependencies.txt").write_text(reference)
     actual = serde_labels(graph)
@@ -31,10 +31,10 @@ def verify(options, artifact_directory, run):
         raise ValueError("SWSS and Common must use one shared serde and serde_core library")
     common = sorted({
         line.split()[0] for line in graph.splitlines()
-        if line.split() and line.split()[0].endswith("//crates/swss-common:swss_common")
+        if line.split() and line.split()[0].endswith(":swss-common")
     })
     if len(common) != 1:
-        raise ValueError("SWSS must compile Common through its public Rust library target")
+        raise ValueError("SWSS must compile Common's Rust crate once, from Cargo.lock")
     # Retain configuration IDs as evidence; host tools and target libraries may
     # legitimately have different configurations of the same shared target.
     configurations = {
