@@ -63,7 +63,8 @@ def build_definitions_sha256() -> str:
     definitions = {}
     for name in sorted(set(tracked) - {""}):
         path = Path(name)
-        if path.suffix == ".bzl" or path.name in {"BUILD", "BUILD.bazel", "MODULE.bazel", ".bazelrc", ".bazelversion"}:
+        if (path.suffix == ".bzl" or path.name.endswith(".BUILD.bazel") or
+                path.name in {"BUILD", "BUILD.bazel", "MODULE.bazel", ".bazelrc", ".bazelversion"}):
             relative_path(name)
             definitions[name] = sha256(ROOT / name)
     if not definitions:

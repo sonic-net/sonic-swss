@@ -158,6 +158,7 @@ class BuildDefinitionsTest(unittest.TestCase):
             contents = {
                 "app/BUILD.bazel": 'filegroup(name = "files")\n',
                 "tools/cc.bzl": "CXXOPTS = []\n",
+                "tools/source.BUILD.bazel": 'cc_library(name = "shared")\n',
                 "app/main.cpp": "int main() { return 0; }\n",
             }
             for name, content in contents.items():
@@ -167,7 +168,7 @@ class BuildDefinitionsTest(unittest.TestCase):
             tracked = ("\0".join(contents) + "\0").encode()
             with unittest.mock.patch.object(ci, "ROOT", root), unittest.mock.patch.object(ci.subprocess, "check_output", return_value=tracked):
                 original = ci.build_definitions_sha256()
-                for name in ("app/BUILD.bazel", "tools/cc.bzl"):
+                for name in ("app/BUILD.bazel", "tools/cc.bzl", "tools/source.BUILD.bazel"):
                     with self.subTest(definition=name):
                         path = root / name
                         path.write_text(contents[name] + "# Changed build selection.\n")

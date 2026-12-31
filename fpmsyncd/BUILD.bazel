@@ -1,5 +1,5 @@
 load("//tools/bazel:cc.bzl", "swss_cc_binary", "swss_headers")
-load("//tools/bazel:deps.bzl", "SWSS_DEPS")
+load("//tools/bazel:deps.bzl", "FPMSYNCD_EXTRA_DEPS", "SWSS_DEPS")
 
 package(default_visibility = ["//visibility:public"])
 
@@ -33,6 +33,7 @@ swss_cc_binary(
         "routesync.cpp",
         "routesendcoalescer.cpp",
         "macsync.cpp",
+        "nhgmgr.cpp",
         "//warmrestart:warmRestartHelper.cpp",
         "//lib:orch_zmq_config.cpp",
     ],
@@ -41,7 +42,5 @@ swss_cc_binary(
         ":production_headers",
         "//lib:production_headers",
         "//warmrestart:production_headers",
-        "@swss_debian//libjemalloc-dev:libjemalloc",
-        "@swss_debian//libyaml-cpp-dev:libyaml-cpp",
-    ],
+    ] + FPMSYNCD_EXTRA_DEPS,
 )

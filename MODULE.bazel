@@ -52,6 +52,11 @@ bazel_dep(
     version = "0.0.9-3caa533cb5c66366cf63949204dcdb0b1edfcf96",
     repo_name = "sonic_swss_common",
 )
+bazel_dep(
+    name = "sonic-fib",
+    version = "1.0.0-a5805b16bacea5f73c304cbf287c242186d544b2",
+    repo_name = "nexthopgroup",
+)
 
 # Imported module overrides do not propagate to this root. Keep the patched
 # tar implementation required by Common and shared deployment rules.

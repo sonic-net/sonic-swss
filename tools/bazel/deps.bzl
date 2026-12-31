@@ -35,6 +35,12 @@ ORCHAGENT_DEPS = _CFGMGR_BASE_DEPS + [
     "@swss_debian//libyaml-cpp-dev:libyaml-cpp",
 ] + _LIBNL_DEPS
 
+FPMSYNCD_EXTRA_DEPS = [
+    "@nexthopgroup//:nexthopgroup",
+    "@swss_debian//libjemalloc-dev:libjemalloc",
+    "@swss_debian//libyaml-cpp-dev:libyaml-cpp",
+]
+
 # SONiC-patched libteam owns the headers, shared libraries and runtime TARs.
 TEAM_DEPS = _SWSS_BASE_DEPS + [
     "@libteam//:libteam",

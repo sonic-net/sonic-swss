@@ -113,6 +113,7 @@ MODULE_BUILD_MAPPINGS = {
         "jansson": "@swss_debian//libjansson-dev:libjansson",
         "jemalloc": "@swss_debian//libjemalloc-dev:libjemalloc",
         "m": "toolchain:libm",
+        "nexthopgroup": "@nexthopgroup//:nexthopgroup",
         "nl-3": "@libnl3//:libnl_3",
         "nl-genl-3": "@libnl3//:libnl_genl_3",
         "nl-nf-3": "@libnl3//:libnl_nf_3",

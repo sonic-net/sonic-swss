@@ -14,6 +14,7 @@ from ci_production import ARCHITECTURES, ROOT, run, sha256
 from verify_runtime_package import read_contract, verify
 from verify_protobuf_runtime import build_and_validate
 from verify_libteam_runtime import build_and_validate as validate_libteam
+from verify_nexthopgroup_runtime import build_and_validate as validate_nexthopgroup
 from verify_rust_dependencies import verify as verify_rust_dependencies
 
 
@@ -100,6 +101,9 @@ def main():
     report["libteam_runtime"] = validate_libteam(
         ROOT, ["bazel"], options, run, args.architecture, packages["runtime"],
         artifact_directory / "libteam")
+    report["nexthopgroup_runtime"] = validate_nexthopgroup(
+        ROOT, ["bazel"], options, run, args.architecture, packages["runtime"],
+        artifact_directory / "nexthopgroup")
     (artifact_directory / "validation.json").write_text(json.dumps(report, indent=2) + "\n")
     graph = run(["bazel", "mod", "graph", "--lockfile_mode=update", "--output=json", "--verbose"],
                 capture=True)
