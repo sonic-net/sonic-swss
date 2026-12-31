@@ -1584,7 +1584,10 @@ void IntfMgr::updateSagMac(const std::string &macAddr)
 
                 FieldValueTuple fvTuple("mac_addr", entryMac);
                 vlanIntFv.push_back(fvTuple);
-                m_appIntfTableProducer.set(key, vlanIntFv);
+                if (!m_delPending.count(key))
+                {
+                    m_appIntfTableProducer.set(key, vlanIntFv);
+                }
             }
         } else {
             SWSS_LOG_INFO("can't get %s in VLAN_INTERFACE table", key.c_str());
