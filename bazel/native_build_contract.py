@@ -81,6 +81,7 @@ MODULE_BUILD_MAPPINGS = {
         "programs": {"orchagent": ["@swss_debian//libyaml-cpp-dev:libyaml-cpp"]},
     },
     "local_header_providers": [
+        "//bfdsyncd:production_headers",
         "//cfgmgr:production_headers",
         "//fdbsyncd:production_headers",
         "//fpmsyncd:production_headers",

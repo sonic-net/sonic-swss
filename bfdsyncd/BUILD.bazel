@@ -1,0 +1,44 @@
+load("//tools/bazel:cc.bzl", "swss_cc_binary", "swss_headers")
+load("//tools/bazel:deps.bzl", "SWSS_DEPS")
+
+package(default_visibility = ["//visibility:public"])
+
+exports_files(glob([
+    "*.cpp",
+    "*.h",
+    "bfdd/*.h",
+]))
+
+swss_headers(
+    name = "headers",
+    hdrs = glob([
+        "*.h",
+        "bfdd/*.h",
+    ]),
+    includes = ["."],
+)
+
+# Preserve the native local header search order, including repeated roots.
+BFDSYNCD_INCLUDE_DIRECTORIES = [
+    "bfdsyncd",
+    ".",
+    ".",
+    "warmrestart",
+]
+
+swss_cc_binary(
+    name = "bfdsyncd",
+    srcs = [
+        # do not sort
+        "bfdsyncd.cpp",
+        "bfdlink.cpp",
+        "//warmrestart:warmRestartHelper.cpp",
+    ],
+    gcov_preload = "shared",
+    local_include_directories = BFDSYNCD_INCLUDE_DIRECTORIES,
+    deps = SWSS_DEPS + [
+        ":production_headers",
+        "//lib:production_headers",
+        "//warmrestart:production_headers",
+    ],
+)
