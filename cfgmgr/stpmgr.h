@@ -25,13 +25,17 @@
 #define ALIGNED(x)
 #endif
 
+#ifndef STPMGRD_SOCK_NAME
 #define STPMGRD_SOCK_NAME "/var/run/stpmgrd.sock"
+#endif
 
 #define TAGGED_MODE    1
 #define UNTAGGED_MODE  0
 #define INVALID_MODE  -1
 
 #define MAX_VLANS 4096
+#define MIN_VLAN_ID 1
+#define MAX_VLAN_ID 4095
 
 // Maximum number of instances supported
 #define L2_INSTANCE_MAX             MAX_VLANS
@@ -46,7 +50,9 @@
 #define FREE_ALL_INST_ID() l2InstPool.reset()
 #define IS_INST_ID_AVAILABLE() (l2InstPool.count() < max_stp_instances)
 
+#ifndef STPD_SOCK_NAME
 #define STPD_SOCK_NAME "/var/run/stpipc.sock"
+#endif
 
 // Enumerations must match stp_ipc.h
 typedef enum L2_PROTO_MODE {
@@ -73,6 +79,7 @@ typedef enum STP_MSG_TYPE {
     STP_STPCTL_MSG,
     STP_MST_GLOBAL_CONFIG,
     STP_MST_INST_CONFIG,
+    STP_MST_VLAN_PORT_LIST_CONFIG,
     STP_MST_INST_PORT_CONFIG,
     STP_MAX_MSG
 } STP_MSG_TYPE;
@@ -113,7 +120,7 @@ typedef struct STP_INIT_READY_MSG {
     uint16_t max_stp_instances;
     // Example: potential extra padding if alignment warnings arise
     // uint8_t  padding[1];
-} ALIGNED(4) STP_INIT_READY_MSG;
+} __attribute__((packed)) STP_INIT_READY_MSG;
 
 // Add padding for alignment if needed
 typedef struct STP_BRIDGE_CONFIG_MSG {
@@ -123,16 +130,14 @@ typedef struct STP_BRIDGE_CONFIG_MSG {
     uint8_t base_mac_addr[6];
     // Potential padding for alignment:
     // uint8_t padding[2];
-} ALIGNED(4) STP_BRIDGE_CONFIG_MSG;
+} __attribute__((packed)) STP_BRIDGE_CONFIG_MSG;
 
 // Must match the version in stp_ipc.h exactly
 typedef struct PORT_ATTR {
     char   intf_name[IFNAMSIZ]; // 16 bytes typically
     int8_t mode;
     uint8_t enabled;
-    // Add padding to align to 4 bytes
-    uint16_t padding;
-} ALIGNED(4) PORT_ATTR;
+} PORT_ATTR;
 
 // Must match the version in stp_ipc.h exactly
 typedef struct STP_VLAN_CONFIG_MSG {
@@ -146,7 +151,7 @@ typedef struct STP_VLAN_CONFIG_MSG {
     int       priority;
     int       count;
     PORT_ATTR port_list[0];
-} ALIGNED(4) STP_VLAN_CONFIG_MSG;
+} __attribute__((packed))  STP_VLAN_CONFIG_MSG;
 
 typedef struct STP_VLAN_PORT_CONFIG_MSG {
     uint8_t opcode;  // enable/disable
@@ -155,26 +160,25 @@ typedef struct STP_VLAN_PORT_CONFIG_MSG {
     int     inst_id;
     int     path_cost;
     int     priority;
-} ALIGNED(4) STP_VLAN_PORT_CONFIG_MSG;
+} __attribute__((packed))  STP_VLAN_PORT_CONFIG_MSG;
 
 typedef struct VLAN_ATTR {
+    int8_t mode;
+    uint8_t padding[3];  // Explicit padding for alignment
     int   inst_id;
     int   vlan_id;
-    int8_t mode;
-    // Add padding to align to 4 bytes
-    uint8_t padding[3];
-} ALIGNED(4) VLAN_ATTR;
+} VLAN_ATTR;
 
 typedef struct VLAN_LIST{
     uint16_t    vlan_id;
 }VLAN_LIST;
+
 
 typedef struct STP_PORT_CONFIG_MSG {
     uint8_t     opcode;             // enable/disable
     char        intf_name[IFNAMSIZ];
     uint8_t     enabled;
     uint8_t     root_guard;
-    uint8_t     loop_guard;
     uint8_t     bpdu_guard;
     uint8_t     bpdu_guard_do_disable;
     uint8_t     portfast;           // PVST only
@@ -189,16 +193,15 @@ typedef struct STP_PORT_CONFIG_MSG {
 
 typedef struct STP_VLAN_MEM_CONFIG_MSG {
     uint8_t opcode;   // enable/disable
+    uint8_t enabled;
+    int8_t  mode;
+    uint8_t padding;  // Explicit padding for alignment
     int     vlan_id;
     int     inst_id;
     char    intf_name[IFNAMSIZ];
-    uint8_t enabled;
-    int8_t  mode;
-    // Add 1 byte padding
-    uint8_t padding;
     int     path_cost;
     int     priority;
-} ALIGNED(4) STP_VLAN_MEM_CONFIG_MSG;
+} STP_VLAN_MEM_CONFIG_MSG;
 
 typedef struct STP_MST_GLOBAL_CONFIG_MSG {
     uint8_t     opcode; // enable/disable
@@ -210,13 +213,18 @@ typedef struct STP_MST_GLOBAL_CONFIG_MSG {
     uint8_t     max_hops;
 }__attribute__ ((packed))STP_MST_GLOBAL_CONFIG_MSG;
 
-typedef struct STP_MST_INST_CONFIG_MSG {
+typedef struct MST_INST_CONFIG_MSG {
     uint8_t         opcode;     // enable/disable
     uint16_t        mst_id;     // MST instance ID
     int             priority;   // Bridge priority
     uint16_t        vlan_count; // Number of VLANs in this instance
     VLAN_LIST       vlan_list[0]; // Flexible array for VLAN IDs
-}__attribute__((packed)) STP_MST_INST_CONFIG_MSG;
+} __attribute__((packed)) MST_INST_CONFIG_MSG;
+
+typedef struct STP_MST_INSTANCE_CONFIG_MSG {
+    uint8_t             mst_count;
+    MST_INST_CONFIG_MSG mst_list[0];
+} STP_MST_INSTANCE_CONFIG_MSG;
 
 typedef struct STP_MST_INST_PORT_CONFIG_MSG {
     uint8_t     opcode;         // enable/disable
@@ -225,6 +233,19 @@ typedef struct STP_MST_INST_PORT_CONFIG_MSG {
     int         path_cost;      // Path cost
     int         priority;       // Port priority
 } __attribute__((packed)) STP_MST_INST_PORT_CONFIG_MSG;
+
+typedef struct PORT_LIST {
+    char        intf_name[IFNAMSIZ];
+    int8_t      tagging_mode;
+} PORT_LIST;
+
+typedef struct STP_MST_VLAN_PORT_MAP {
+    uint16_t    vlan_id;
+    uint16_t    port_count;
+    int8_t      stp_mode;
+    uint8_t     add;
+    PORT_LIST   port_list[0];
+} STP_MST_VLAN_PORT_MAP;
 
 namespace swss {
 
@@ -236,7 +257,7 @@ public:
 
     using Orch::doTask;
     void ipcInitStpd();
-    int  sendMsgStpd(STP_MSG_TYPE msgType, uint32_t msgLen, void *data);
+    int  sendMsgStpd(STP_MSG_TYPE msgType, uint32_t msgLen, void *data, L2_PROTO_MODE protocol);
     MacAddress macAddress;
     bool isPortInitDone(DBConnector *app_db);
     uint16_t getStpMaxInstances(void);    
@@ -247,6 +268,7 @@ private:
     Table m_cfgStpVlanPortTable;
     Table m_cfgStpPortTable;
     Table m_cfgLagMemberTable;
+    Table m_cfgVlanTable;
     Table m_cfgVlanMemberTable;
     Table m_stateVlanTable;
     Table m_stateVlanMemberTable;
@@ -276,6 +298,7 @@ private:
     void doStpVlanPortTask(Consumer &consumer);
     void doStpPortTask(Consumer &consumer);
     void doVlanMemUpdateTask(Consumer &consumer);
+    void doCfgVlanMemUpdateTask(Consumer &consumer);
     void doLagMemUpdateTask(Consumer &consumer);
     void doStpMstGlobalTask(Consumer &consumer);
     void doStpMstInstTask(Consumer &consumer);
@@ -286,16 +309,25 @@ private:
     bool isStpPortEmpty();
     bool isStpEnabled(const std::string &intf_name);
     int getAllVlanMem(const std::string &vlanKey, std::vector<PORT_ATTR>& port_list);
+    int collectVlanMembersFromTable(Table &tbl, const std::string &vlanKey,
+                                    std::vector<PORT_ATTR>& port_list);
+    void collectMstReplayVlanIds(std::vector<uint16_t> &vlan_ids);
     int getAllPortVlan(const std::string &intfKey, std::vector<VLAN_ATTR>& vlan_list);
     int8_t getVlanMemMode(const std::string &key);
     int allocL2Instance(uint32_t vlan_id);
     void deallocL2Instance(uint32_t vlan_id);
     bool isLagEmpty(const std::string &key);
+    bool populateStpPortConfigFromFvs(STP_PORT_CONFIG_MSG *msg,
+                                      const std::vector<FieldValueTuple> &fvs);
     void processStpPortAttr(const std::string op, std::vector<FieldValueTuple>&tupEntry, const std::string intfName);
     void processStpVlanPortAttr(const std::string op, uint32_t vlan_id, const std::string intfName,
                     std::vector<FieldValueTuple>&tupEntry);
     void processStpMstInstPortAttr(const std::string op, uint16_t mst_id, const std::string intfName,
                                        std::vector<FieldValueTuple>&tupEntry);
+    void processStpMstInstVlanPortList(const std::vector<uint16_t>& vlan_ids, bool add);
+    void sendMstVlanPortList(uint16_t vlan_id, const std::string &intfName,
+                             int8_t tagging_mode, bool add);
+    void sendMstVlanMembershipForPort(const std::string &intfName);
     bool parseVlanList(const std::string &vlanStr, std::vector<uint16_t> &vlanList);
     void updateVlanInstanceMap(int instance, const std::vector<uint16_t>&newVlanList, bool operation);
     bool isInstanceMapped(uint16_t instance);
