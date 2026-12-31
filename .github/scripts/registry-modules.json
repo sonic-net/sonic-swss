@@ -1,0 +1,18 @@
+{
+  "sonic-swss": {
+    "repository": "sonic-net/sonic-swss",
+    "branch": "master",
+    "workflow": ".github/workflows/bazel.yml",
+    "adapter": "reviewed",
+    "architectures": [
+      "amd64",
+      "arm64"
+    ],
+    "legacy_repository": "securely1g/sonic-swss",
+    "mode": "native",
+    "patches": [
+      "0001-module-version.patch"
+    ],
+    "overlay": []
+  }
+}
