@@ -352,6 +352,8 @@ private:
     RouteTables m_syncdRoutes;
     /* Host routes over a tunnel removed and created again in the current batch */
     std::set<std::pair<sai_object_id_t, IpPrefix>> m_tunnelHostRouteRecreates;
+    /* Default-VRF full-mask routes removed and recreated in the current batch */
+    std::set<IpPrefix> m_muxTunnelRouteRecreates;
     LabelRouteTables m_syncdLabelRoutes;
     NextHopGroupTable m_syncdNextHopGroups;
     NextHopRouteTable m_nextHops;
