@@ -11,6 +11,7 @@
 #undef private
 #include "json.h"
 #include "sai_serialize.h"
+#include "../notifications_orch_test_helper.h"
 
 #define ETH0 "Ethernet0"
 #define VLAN40 "Vlan40"
@@ -1022,5 +1023,127 @@ namespace fdb_syncd_flush_test
         });
         EXPECT_NE(errors.find("Failed to get port by bridge port ID"), string::npos);
         expectNoFdbState(m_portsOrch.get(), m_fdborch.get());
+    }
+}
+
+namespace fdb_syncd_flush_test
+{
+    /*
+     * FdbOrch in ZMQ mode: fdb_event notifications reach FdbOrch through its
+     * in-process consumer, fed by on_fdb_event(), instead of the ASIC_DB
+     * NOTIFICATIONS channel.  The mode has to be set before FdbOrch is
+     * constructed, because that is when the consumer type is chosen.
+     */
+    struct FdbOrchZmqTest : public FdbOrchTest
+    {
+        std::unique_ptr<notifications_orch_test::ScopedZmqMode> m_zmq;
+
+        void SetUp() override
+        {
+            m_zmq.reset(new notifications_orch_test::ScopedZmqMode());
+            FdbOrchTest::SetUp();
+        }
+
+        void TearDown() override
+        {
+            FdbOrchTest::TearDown();
+            m_zmq.reset();
+        }
+    };
+
+    /* A learned and then an aged fdb_event, each delivered through on_fdb_event(). */
+    TEST_F(FdbOrchZmqTest, LearnedAndAgedEventsDeliveredInProcess)
+    {
+        setUpVlan(m_portsOrch.get());
+        setUpPort(m_portsOrch.get());
+        setUpVlanMember(m_portsOrch.get());
+        m_portsOrch->m_initDone = true;
+
+        auto *consumer = m_fdborch->m_fdbNotificationConsumer;
+        ASSERT_NE(consumer, nullptr);
+        ASSERT_TRUE(consumer->isInProcessDelivery());
+
+        sai_object_id_t bv_id      = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        sai_object_id_t bp_id_eth0 = m_portsOrch->m_portList[ETH0].m_bridge_port_id;
+
+        sai_attribute_t attr;
+        attr.id = SAI_FDB_ENTRY_ATTR_BRIDGE_PORT_ID;
+        attr.value.oid = bp_id_eth0;
+
+        sai_fdb_event_notification_data_t event;
+        memset(&event, 0, sizeof(event));
+        event.event_type = SAI_FDB_EVENT_LEARNED;
+        event.fdb_entry.switch_id = gSwitchId;
+        event.fdb_entry.bv_id = bv_id;
+        const uint8_t mac[6] = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x02};
+        memcpy(event.fdb_entry.mac_address, mac, sizeof(mac));
+        event.attr_count = 1;
+        event.attr = &attr;
+
+        FdbEntry fdb_entry;
+        fdb_entry.mac = MacAddress("aa:bb:cc:dd:ee:02");
+        fdb_entry.bv_id = bv_id;
+
+        on_fdb_event(1, &event);
+        ASSERT_TRUE(consumer->hasData());
+        ASSERT_TRUE(notifications_orch_test::runNotifier(m_fdborch.get(), "FDB_NOTIFICATIONS"));
+        EXPECT_FALSE(consumer->hasData());
+        ASSERT_NE(m_fdborch->m_entries.find(fdb_entry), m_fdborch->m_entries.end())
+            << "learned entry was not created";
+        EXPECT_EQ(m_portsOrch->m_portList[VLAN40].m_fdb_count, 1);
+
+        event.event_type = SAI_FDB_EVENT_AGED;
+        on_fdb_event(1, &event);
+        ASSERT_TRUE(notifications_orch_test::runNotifier(m_fdborch.get(), "FDB_NOTIFICATIONS"));
+        EXPECT_EQ(m_fdborch->m_entries.find(fdb_entry), m_fdborch->m_entries.end())
+            << "aged entry was not removed";
+        EXPECT_EQ(m_portsOrch->m_portList[VLAN40].m_fdb_count, 0);
+    }
+
+    /*
+     * The same two-event FLUSHED batch as FdbTypeDoesNotBleedAcrossBatchEvents,
+     * delivered through on_fdb_event(): the second event has no type
+     * attribute, so it must default to DYNAMIC and flush the entry.
+     */
+    TEST_F(FdbOrchZmqTest, FlushedBatchDeliveredInProcess)
+    {
+        setUpVlan(m_portsOrch.get());
+        setUpPort(m_portsOrch.get());
+        setUpVlanMember(m_portsOrch.get());
+        m_portsOrch->m_initDone = true;
+
+        sai_object_id_t bv_id      = m_portsOrch->m_portList[VLAN40].m_vlan_info.vlan_oid;
+        sai_object_id_t bp_id_eth0 = m_portsOrch->m_portList[ETH0].m_bridge_port_id;
+        vector<uint8_t> mac_addr = {0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0x01};
+
+        triggerUpdate(m_fdborch.get(), SAI_FDB_EVENT_LEARNED, mac_addr, bp_id_eth0, bv_id);
+
+        FdbEntry fdb_entry;
+        fdb_entry.mac = MacAddress("aa:bb:cc:dd:ee:01");
+        fdb_entry.bv_id = bv_id;
+        ASSERT_NE(m_fdborch->m_entries.find(fdb_entry), m_fdborch->m_entries.end());
+        m_fdborch->m_entries[fdb_entry].is_flush_pending = true;
+
+        sai_fdb_event_notification_data_t events[2];
+        memset(events, 0, sizeof(events));
+
+        sai_attribute_t attrs0[1];
+        attrs0[0].id = SAI_FDB_ENTRY_ATTR_TYPE;
+        attrs0[0].value.s32 = SAI_FDB_ENTRY_TYPE_STATIC;
+        events[0].event_type = SAI_FDB_EVENT_FLUSHED;
+        events[0].attr_count = 1;
+        events[0].attr = attrs0;
+
+        events[1].event_type = SAI_FDB_EVENT_FLUSHED;
+
+        on_fdb_event(2, events);
+
+        auto *consumer = m_fdborch->m_fdbNotificationConsumer;
+        ASSERT_TRUE(consumer->hasData());
+        ASSERT_TRUE(notifications_orch_test::runNotifier(m_fdborch.get(), "FDB_NOTIFICATIONS"));
+        EXPECT_FALSE(consumer->hasData());
+
+        EXPECT_EQ(m_fdborch->m_entries.find(fdb_entry), m_fdborch->m_entries.end())
+            << "DYNAMIC entry survived the flush batch";
     }
 }

@@ -7,6 +7,7 @@
 #undef protected
 #include "mock_orchagent_main.h"
 #include "schema.h"
+#include "notifications_orch_test_helper.h"
 #include <gtest/gtest.h>
 #include <memory>
 
@@ -416,5 +417,74 @@ namespace hftelorch_test
         EXPECT_FALSE(orch->m_tel_type_supported_categories.empty());
 
         orch.reset();
+    }
+
+    /*
+     * ZMQ mode: tam_tel_type_config_change reaches HFTelOrch through its
+     * in-process consumer, fed by on_tam_tel_type_config_change().  HFTelOrch is
+     * constructed while the mode is set, because that is when its consumer type
+     * is chosen.  No profile is configured, so the handler has no state to
+     * change; this checks the notification is routed to the orch's doTask().
+     * Once the orch is destroyed the op has no consumer and is counted as dropped.
+     */
+    TEST_F(HFTelOrchShutdownTest, TamTelTypeConfigChangeDeliveredInProcess)
+    {
+        notifications_orch_test::ScopedZmqMode zmqMode;
+
+        const vector<string> stel_tables = {
+            CFG_HIGH_FREQUENCY_TELEMETRY_PROFILE_TABLE_NAME,
+            CFG_HIGH_FREQUENCY_TELEMETRY_GROUP_TABLE_NAME,
+        };
+
+        auto orch = make_unique<HFTelOrch>(m_config_db.get(), m_state_db.get(), stel_tables);
+
+        auto *consumer = notifications_orch_test::getNotifierConsumer(orch.get(), "TAM_TEL_TYPE_STATE");
+        ASSERT_NE(consumer, nullptr);
+        ASSERT_TRUE(consumer->isInProcessDelivery());
+
+        const string op = SAI_SWITCH_NOTIFICATION_NAME_TAM_TEL_TYPE_CONFIG_CHANGE;
+        const uint64_t droppedBefore = getUnregisteredSaiNotificationDropCount(op);
+
+        on_tam_tel_type_config_change(0x4600000000000001);
+
+        EXPECT_EQ(getUnregisteredSaiNotificationDropCount(op), droppedBefore);
+        ASSERT_TRUE(consumer->hasData());
+        ASSERT_TRUE(notifications_orch_test::runNotifier(orch.get(), "TAM_TEL_TYPE_STATE"));
+        ASSERT_FALSE(consumer->hasData());
+
+        // The orch owns the consumer; destroying it removes the op's registration.
+        orch.reset();
+        on_tam_tel_type_config_change(0x4600000000000001);
+        EXPECT_EQ(getUnregisteredSaiNotificationDropCount(op), droppedBefore + 1);
+    }
+
+    /*
+     * ZMQ mode: HFTelOrch's constructor registers the consumer and then fails
+     * when the notify attribute cannot be set, deleting the consumer.  The
+     * registration must go with it, so a later callback is counted as dropped
+     * instead of reaching the deleted consumer.
+     */
+    TEST_F(HFTelOrchConstructorTest, ConstructorFailureUnregistersConsumerInZmqMode)
+    {
+        notifications_orch_test::ScopedZmqMode zmqMode;
+
+        const vector<string> stel_tables = {
+            CFG_HIGH_FREQUENCY_TELEMETRY_PROFILE_TABLE_NAME,
+            CFG_HIGH_FREQUENCY_TELEMETRY_GROUP_TABLE_NAME,
+        };
+
+        EXPECT_THROW(
+            {
+                HFTelOrch orch(m_config_db.get(), m_state_db.get(), stel_tables);
+                (void)orch;
+            },
+            runtime_error);
+
+        const string op = SAI_SWITCH_NOTIFICATION_NAME_TAM_TEL_TYPE_CONFIG_CHANGE;
+        const uint64_t droppedBefore = getUnregisteredSaiNotificationDropCount(op);
+
+        on_tam_tel_type_config_change(0x4600000000000001);
+
+        EXPECT_EQ(getUnregisteredSaiNotificationDropCount(op), droppedBefore + 1);
     }
 }
