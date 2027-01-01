@@ -1,5 +1,6 @@
 #include "gtest/gtest.h"
 #include <iostream>
+#include <arpa/inet.h>
 #include <netlink/netlink.h>
 #include <netlink/msg.h>
 #include <linux/neighbour.h>
@@ -17,6 +18,8 @@ struct CapturedNeighborRequest
     unsigned int neighborFlags;
     int family;
     int messageFlags;
+    int messageType;
+    std::string dst;
 };
 
 static std::vector<CapturedNeighborRequest> capturedNeighborRequests;
@@ -48,8 +51,16 @@ int __wrap_nl_send_auto(struct nl_sock *sk, struct nl_msg *msg)
 {
     struct nlmsghdr *hdr = nlmsg_hdr(msg);
     struct ndmsg *nd = static_cast<struct ndmsg *>(NLMSG_DATA(hdr));
+    std::string dst;
+    struct nlattr *dstAttr = nlmsg_find_attr(hdr, sizeof(struct ndmsg), NDA_DST);
+    if (dstAttr)
+    {
+        char buf[INET6_ADDRSTRLEN] = {0};
+        inet_ntop(nd->ndm_family, nla_data(dstAttr), buf, sizeof(buf));
+        dst = buf;
+    }
     capturedNeighborRequests.push_back(
-        {nd->ndm_state, nd->ndm_flags, nd->ndm_family, hdr->nlmsg_flags});
+        {nd->ndm_state, nd->ndm_flags, nd->ndm_family, hdr->nlmsg_flags, hdr->nlmsg_type, dst});
     operationOrder.push_back("netlink");
     return mockNlSendResult;
 }
@@ -249,6 +260,88 @@ namespace nbrmgr_ut
 
         /* Should not crash; failures are logged as warnings */
         swss::NbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+    }
+
+    /*
+     * A resolve request for a CONFIG_DB static neighbor (for example after its
+     * MAC aged out of the FDB) is dropped: NUD_DELAY with NTF_USE would clear
+     * NUD_PERMANENT in the kernel. Other neighbors are still resolved, and so is
+     * a static neighbor once its NEIGH key is deleted.
+     */
+    TEST_F(NbrMgrTest, ResolveSkipsStaticNeighbor)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+        TestableNbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        swss::Table stateIntfTable(m_state_db.get(), STATE_INTERFACE_TABLE_NAME);
+        stateIntfTable.set("Vlan1000", {{"vrf", ""}});
+
+        auto cfgConsumer = dynamic_cast<Consumer *>(nbrmgr.getExecutor(CFG_NEIGH_TABLE_NAME));
+        auto resolveConsumer = dynamic_cast<Consumer *>(nbrmgr.getExecutor(APP_NEIGH_RESOLVE_TABLE_NAME));
+        ASSERT_NE(cfgConsumer, nullptr);
+        ASSERT_NE(resolveConsumer, nullptr);
+
+        cfgConsumer->addToSync(std::deque<swss::KeyOpFieldsValuesTuple>{
+            {"Vlan1000|10.10.1.5", SET_COMMAND, {{"neigh", "02:11:22:33:44:05"}, {"family", "IPv4"}}},
+            {"Vlan1000|FC00:0::5", SET_COMMAND, {{"neigh", "02:11:22:33:44:06"}, {"family", "IPv6"}}},
+            {"Vlan1000|10.10.1.7", SET_COMMAND, {{"family", "IPv4"}}}});
+        nbrmgr.doTask();
+        ASSERT_EQ(capturedNeighborRequests.size(), 3u);
+        capturedNeighborRequests.clear();
+
+        /* NeighOrch writes the canonical IP in the NEIGH_RESOLVE_TABLE key */
+        resolveConsumer->addToSync(std::deque<swss::KeyOpFieldsValuesTuple>{
+            {"Vlan1000:10.10.1.5", SET_COMMAND, {{"mac", "02:11:22:33:44:05"}}},
+            {"Vlan1000:fc00::5", SET_COMMAND, {{"mac", "02:11:22:33:44:06"}}},
+            {"Vlan1000:10.10.1.6", SET_COMMAND, {{"mac", "02:11:22:33:44:07"}}},
+            {"Vlan1000:10.10.1.7", SET_COMMAND, {{"mac", "02:11:22:33:44:08"}}}});
+        nbrmgr.doTask();
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 2u);
+        EXPECT_EQ(capturedNeighborRequests[0].dst, "10.10.1.6");
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_DELAY);
+        EXPECT_EQ(capturedNeighborRequests[1].dst, "10.10.1.7");
+        EXPECT_EQ(capturedNeighborRequests[1].state, NUD_DELAY);
+        EXPECT_TRUE(resolveConsumer->m_toSync.empty());
+        capturedNeighborRequests.clear();
+
+        cfgConsumer->addToSync(std::deque<swss::KeyOpFieldsValuesTuple>{
+            {"Vlan1000|10.10.1.5", DEL_COMMAND, {}}});
+        nbrmgr.doTask();
+        capturedNeighborRequests.clear();
+
+        resolveConsumer->addToSync(std::deque<swss::KeyOpFieldsValuesTuple>{
+            {"Vlan1000:10.10.1.5", SET_COMMAND, {{"mac", "02:11:22:33:44:05"}}}});
+        nbrmgr.doTask();
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].dst, "10.10.1.5");
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_DELAY);
+    }
+
+    /*
+     * The NEIGH_RESOLVE_TABLE key of a static neighbor stays in APPL_DB (the
+     * kernel never reports the PERMANENT entry again), so it is replayed when
+     * nbrmgrd restarts. The static neighbors are read from CONFIG_DB first.
+     */
+    TEST_F(NbrMgrTest, ReconcileSkipsStaticNeighbor)
+    {
+        std::vector<std::string> cfg_nbr_tables = {CFG_NEIGH_TABLE_NAME};
+
+        swss::Table cfgNeighTable(m_config_db.get(), CFG_NEIGH_TABLE_NAME);
+        cfgNeighTable.set("Vlan1000|10.10.1.5", {{"neigh", "02:11:22:33:44:05"}, {"family", "IPv4"}});
+        cfgNeighTable.set("Vlan1000|FC00:0::5", {{"neigh", "02:11:22:33:44:06"}, {"family", "IPv6"}});
+
+        swss::Table neighResolveTable(m_app_db.get(), APP_NEIGH_RESOLVE_TABLE_NAME);
+        neighResolveTable.set("Vlan1000:10.10.1.5", {{"mac", "02:11:22:33:44:05"}});
+        neighResolveTable.set("Vlan1000:fc00::5", {{"mac", "02:11:22:33:44:06"}});
+        neighResolveTable.set("Vlan1000:10.10.1.6", {{"mac", "02:11:22:33:44:07"}});
+
+        swss::NbrMgr nbrmgr(m_config_db.get(), m_app_db.get(), m_state_db.get(), cfg_nbr_tables);
+
+        ASSERT_EQ(capturedNeighborRequests.size(), 1u);
+        EXPECT_EQ(capturedNeighborRequests[0].dst, "10.10.1.6");
+        EXPECT_EQ(capturedNeighborRequests[0].state, NUD_DELAY);
     }
 
     TEST_F(NbrMgrTest, ProcessFailedIpv6Neighbor)
