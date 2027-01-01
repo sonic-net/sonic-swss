@@ -162,7 +162,7 @@ bool StpOrch::addVlanToStpInstance(string vlan_alias, sai_uint16_t stp_instance)
     return true;
 }
 
-bool StpOrch::removeVlanFromStpInstance(string vlan_alias, sai_uint16_t stp_instance)
+bool StpOrch::removeVlanFromStpInstance(string vlan_alias)
 {
     SWSS_LOG_ENTER();
 
@@ -186,18 +186,29 @@ bool StpOrch::removeVlanFromStpInstance(string vlan_alias, sai_uint16_t stp_inst
 
     SWSS_LOG_INFO("Remove %s from instance:%d add instance:%" PRIx64 "", vlan_alias.c_str(), vlan.m_stp_id, m_defaultStpId);
 
-    // Update the new map structure
-    auto it = m_vlanAliasToStpInstanceMap.find(stp_instance);
-    if (it != m_vlanAliasToStpInstanceMap.end())
+    if (vlan.m_stp_id >= 0)
     {
-        it->second.stp_inst_vlan_list.erase(vlan_alias);
-        if (it->second.stp_inst_vlan_list.empty())
+        /* Use the instance the VLAN is actually bound to, not a caller guess. */
+        sai_uint16_t stp_instance = (sai_uint16_t)vlan.m_stp_id;
+        bool last_vlan = true;
+
+        auto it = m_vlanAliasToStpInstanceMap.find(stp_instance);
+        if (it != m_vlanAliasToStpInstanceMap.end())
         {
-            //removeStpInstance(stp_instance);
-            m_vlanAliasToStpInstanceMap.erase(it);
+            it->second.stp_inst_vlan_list.erase(vlan_alias);
+            last_vlan = it->second.stp_inst_vlan_list.empty();
+            if (last_vlan)
+            {
+                m_vlanAliasToStpInstanceMap.erase(it);
+            }
+        }
+
+        /* The SAI instance is shared by every VLAN on it; free it only when the last VLAN leaves. */
+        if (last_vlan)
+        {
+            removeStpInstance(stp_instance);
         }
     }
-    removeStpInstance(vlan.m_stp_id);
     vlan.m_stp_id = -1;
     gPortsOrch->setPort(vlan_alias, vlan);
     return true;
@@ -342,8 +353,10 @@ bool StpOrch::updateStpPortState(Port &port, sai_uint16_t stp_instance, sai_uint
     stp_port_oid = addStpPort(port, stp_instance);
     if (stp_port_oid == SAI_NULL_OBJECT_ID)
     {
-        SWSS_LOG_ERROR("Failed to get STP port oid port %s instance %d state %d ", port.m_alias.c_str(), stp_instance, stp_state);
-        return true;
+        /* Leave the update queued. A later pass retries the port create. */
+        SWSS_LOG_INFO("Defer STP port state %s instance %d state %d",
+                      port.m_alias.c_str(), stp_instance, stp_state);
+        return false;
     }
     attr[0].id = SAI_STP_PORT_ATTR_STATE;
     attr[0].value.u32 = getStpSaiState(stp_state);
@@ -407,6 +420,17 @@ void StpOrch::doStpTask(Consumer &consumer)
             }
             else
             {
+                Port vlan;
+                /* VLAN already bound to another instance: unbind from the old one first. */
+                if (gPortsOrch->getPort(vlan_alias, vlan) &&
+                    vlan.m_stp_id >= 0 && vlan.m_stp_id != (sai_int16_t)instance)
+                {
+                    if (!removeVlanFromStpInstance(vlan_alias))
+                    {
+                        it++;
+                        continue;
+                    }
+                }
                 if(!addVlanToStpInstance(vlan_alias, instance))
                 {
                     it++;
@@ -416,7 +440,7 @@ void StpOrch::doStpTask(Consumer &consumer)
         }
         else if (op == DEL_COMMAND)
         {
-            if(!removeVlanFromStpInstance(vlan_alias, 0))
+            if(!removeVlanFromStpInstance(vlan_alias))
             {
                 it++;
                 continue;
@@ -424,6 +448,30 @@ void StpOrch::doStpTask(Consumer &consumer)
         }
         it = consumer.m_toSync.erase(it);
     }
+}
+
+/* Parse a decimal STP instance id; false for anything that is not a valid instance. */
+static bool parseStpInstance(const string &str, uint16_t &instance)
+{
+    if (str.empty() || str.find_first_not_of("0123456789") != string::npos)
+    {
+        return false;
+    }
+
+    try
+    {
+        unsigned long val = std::stoul(str);
+        if (val >= STP_INVALID_INSTANCE)
+        {
+            return false;
+        }
+        instance = static_cast<uint16_t>(val);
+    }
+    catch (const std::exception &)
+    {
+        return false;
+    }
+    return true;
 }
 
 void StpOrch::doStpPortStateTask(Consumer &consumer)
@@ -435,23 +483,35 @@ void StpOrch::doStpPortStateTask(Consumer &consumer)
     {
         auto &t = it->second;
         string key = kfvKey(t);
+        string op = kfvOp(t);
         size_t found = key.find(':');
-        /* Return if the format of key is wrong */
-        if (found == string::npos)
+        uint16_t instance = 0;
+
+        /* Drop a malformed key. Returning here would leave it at the front of
+         * m_toSync and block every later STP_PORT_STATE_TABLE entry. */
+        if (found == string::npos || !parseStpInstance(key.substr(found+1), instance))
         {
-            return;
+            SWSS_LOG_ERROR("Invalid STP port state key %s", key.c_str());
+            it = consumer.m_toSync.erase(it);
+            continue;
         }
         string port_alias = key.substr(0, found);
-        string stp_instance = key.substr(found+1);
-        uint16_t instance = (uint16_t)std::stoi(stp_instance);
         Port port;
 
         if (!gPortsOrch->getPort(port_alias, port))
         {
-            return;
+            /* A DEL for an unknown port has nothing left to remove.
+             * A SET waits in the queue until the port appears. */
+            if (op == DEL_COMMAND)
+            {
+                it = consumer.m_toSync.erase(it);
+            }
+            else
+            {
+                it++;
+            }
+            continue;
         }
-
-        string op = kfvOp(t);
 
         if (op == SET_COMMAND)
         {
@@ -528,19 +588,21 @@ void StpOrch::doMstInstPortFlushTask(Consumer &consumer)
         string op = kfvOp(t);
         string key = kfvKey(t);
         size_t found = key.find(':');
-        /* Return if the format of key is wrong */
-        if (found == string::npos)
+        uint16_t instance = 0;
+
+        /* Drop a malformed key. Returning here would leave it at the front of
+         * m_toSync and block every later flush entry. */
+        if (found == string::npos || !parseStpInstance(key.substr(0, found), instance))
         {
-            return;
+            SWSS_LOG_ERROR("Invalid STP instance port flush key %s", key.c_str());
+            it = consumer.m_toSync.erase(it);
+            continue;
         }
 
         if (op == SET_COMMAND)
         {
             string state;
-
-            string instance_alias = key.substr(0, found);
             string port_alias = key.substr(found+1);
-            uint16_t instance = static_cast<uint16_t>(stoi(instance_alias));
 
             for (auto i : kfvFieldsValues(t))
             {
@@ -550,13 +612,37 @@ void StpOrch::doMstInstPortFlushTask(Consumer &consumer)
 
             if (state.compare("true") == 0)
             {
-                // Get all VLAN aliases for the given STP instance
-                auto it_map = m_vlanAliasToStpInstanceMap.find(instance);
-                if (it_map != m_vlanAliasToStpInstanceMap.end())
+                Port port;
+                if (!gPortsOrch->getPort(port_alias, port) ||
+                    port.m_bridge_port_id == SAI_NULL_OBJECT_ID)
                 {
-                    for (const auto& vlan_alias : it_map->second.stp_inst_vlan_list)
+                    /* No bridge port means no FDB entries to flush on it. */
+                    SWSS_LOG_INFO("Skip STP FDB flush, port %s not found or has no bridge port",
+                                  port_alias.c_str());
+                }
+                else
+                {
+                    /* The TCN names one instance and one port; flush that port in
+                     * each VLAN of the instance that the port belongs to. */
+                    auto it_map = m_vlanAliasToStpInstanceMap.find(instance);
+                    if (it_map != m_vlanAliasToStpInstanceMap.end())
                     {
-                        stpVlanFdbFlush(vlan_alias);
+                        for (const auto& vlan_alias : it_map->second.stp_inst_vlan_list)
+                        {
+                            Port vlan;
+                            if (!gPortsOrch->getPort(vlan_alias, vlan) ||
+                                vlan.m_vlan_info.vlan_oid == SAI_NULL_OBJECT_ID)
+                            {
+                                continue;
+                            }
+                            if (vlan.m_members.find(port.m_alias) == vlan.m_members.end())
+                            {
+                                continue;
+                            }
+                            gFdbOrch->flushFDBEntries(port.m_bridge_port_id, vlan.m_vlan_info.vlan_oid);
+                            SWSS_LOG_INFO("Set STP FDB flush port %s vlan %s",
+                                          port.m_alias.c_str(), vlan_alias.c_str());
+                        }
                     }
                 }
             }

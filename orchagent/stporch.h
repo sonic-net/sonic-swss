@@ -32,7 +32,7 @@ public:
     bool stpVlanFdbFlush(string vlan_alias);
     bool updateMaxStpInstance(uint32_t max_stp_instance);
     bool removeStpPorts(Port &port);
-    bool removeVlanFromStpInstance(string vlan, sai_uint16_t stp_instance);
+    bool removeVlanFromStpInstance(string vlan);
 
 private:
     unique_ptr<Table> m_stpTable;
