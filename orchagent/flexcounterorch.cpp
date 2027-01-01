@@ -68,6 +68,7 @@ extern string gMySwitchType;
 #define SWITCH_KEY                  "SWITCH"
 #define HA_SET_KEY                  "HA_SET"
 #define COPP_STATS_KEY               "COPP_STATS"
+#define PFC_WD_KEY                  "PFCWD"
 
 unordered_map<string, string> flexCounterGroupMap =
 {
@@ -78,7 +79,7 @@ unordered_map<string, string> flexCounterGroupMap =
     {"DEBUG_MONITOR_COUNTER", DEBUG_DROP_MONITOR_FLEX_COUNTER_GROUP},
     {"PORT_BUFFER_DROP", PORT_BUFFER_DROP_STAT_FLEX_COUNTER_GROUP},
     {"QUEUE", QUEUE_STAT_COUNTER_FLEX_COUNTER_GROUP},
-    {"PFCWD", PFC_WD_FLEX_COUNTER_GROUP},
+    {PFC_WD_KEY, PFC_WD_FLEX_COUNTER_GROUP},
     {"QUEUE_WATERMARK", QUEUE_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP},
     {"PG_WATERMARK", PG_WATERMARK_STAT_COUNTER_FLEX_COUNTER_GROUP},
     {"PG_DROP", PG_DROP_STAT_COUNTER_FLEX_COUNTER_GROUP},
@@ -402,7 +403,22 @@ void FlexCounterOrch::doTask(Consumer &consumer)
                         gPortsOrch->flushCounters();
                     }
 
-                    setFlexCounterGroupOperation(flexCounterGroupMap[key], value);
+                    // False when the watchdog holds the change and sends it itself.
+                    bool sendGroupOperation = true;
+                    if (key == PFC_WD_KEY && (value == "enable" || value == "disable"))
+                    {
+                        // Before syncd sees the change.
+                        auto *pfcWdOrch = gDirectory.get<PfcWdBaseOrch*>();
+                        if (pfcWdOrch)
+                        {
+                            sendGroupOperation = pfcWdOrch->setPollingEnabled(value == "enable");
+                        }
+                    }
+
+                    if (sendGroupOperation)
+                    {
+                        setFlexCounterGroupOperation(flexCounterGroupMap[key], value);
+                    }
 
                     if (gPortsOrch && gPortsOrch->isGearboxEnabled())
                     {

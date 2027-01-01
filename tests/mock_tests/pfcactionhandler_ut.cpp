@@ -19,6 +19,7 @@
 extern sai_object_id_t gSwitchId;
 extern sai_acl_api_t *sai_acl_api;
 extern sai_switch_api_t *sai_switch_api;
+extern bool gTraditionalFlexCounter;
 
 extern SwitchOrch *gSwitchOrch;
 extern CrmOrch *gCrmOrch;
@@ -620,6 +621,503 @@ namespace pfcactionhandler_test
 
         // An unknown event is rejected without throwing.
         EXPECT_FALSE(orch->startWdActionOnQueue("bogus_event", queueOid));
+    }
+
+    using WdOrch = PfcWdSwOrch<PfcWdAclHandler, PfcWdLossyHandler>;
+
+    // Records the PFC_WD flex counter group operations sent towards syncd.
+    struct PfcWdGroupOpSpy
+    {
+        static vector<string> s_ops;
+        sai_switch_api_t m_api;
+        sai_switch_api_t *m_orig;
+        // Group operations reach the SAI only in this mode; FlexCounterTest may leave it on.
+        bool m_origTraditional;
+
+        static sai_status_t setSwitchAttribute(sai_object_id_t, const sai_attribute_t *attr)
+        {
+            if (attr->id == SAI_REDIS_SWITCH_ATTR_FLEX_COUNTER_GROUP)
+            {
+                auto *param = reinterpret_cast<sai_redis_flex_counter_group_parameter_t *>(attr->value.ptr);
+                string group((const char *)param->counter_group_name.list);
+                if (group == PFC_WD_FLEX_COUNTER_GROUP && param->operation.list != nullptr)
+                {
+                    s_ops.push_back((const char *)param->operation.list);
+                }
+            }
+            return SAI_STATUS_SUCCESS;
+        }
+
+        PfcWdGroupOpSpy() : m_api(*sai_switch_api), m_orig(sai_switch_api), m_origTraditional(gTraditionalFlexCounter)
+        {
+            gTraditionalFlexCounter = false;
+            s_ops.clear();
+            m_api.set_switch_attribute = setSwitchAttribute;
+            sai_switch_api = &m_api;
+        }
+
+        ~PfcWdGroupOpSpy()
+        {
+            sai_switch_api = m_orig;
+            gTraditionalFlexCounter = m_origTraditional;
+        }
+    };
+    vector<string> PfcWdGroupOpSpy::s_ops;
+
+    struct PfcWdPollingTest : public PfcActionHandlerTest
+    {
+        // A software watchdog orch with queue 3 of each port registered directly
+        // (drop, restorable), without registerInWdDb()'s flex counter setup.
+        unique_ptr<WdOrch> makeOrch(const vector<string> &aliases)
+        {
+            vector<string> pfc_wd_tables = { CFG_PFC_WD_TABLE_NAME };
+            static const vector<sai_port_stat_t> portStatIds = { SAI_PORT_STAT_PFC_3_RX_PKTS };
+            static const vector<sai_queue_stat_t> queueStatIds = { SAI_QUEUE_STAT_PACKETS };
+            static const vector<sai_queue_attr_t> queueAttrIds = { SAI_QUEUE_ATTR_PAUSE_STATUS };
+            auto orch = make_unique<WdOrch>(m_config_db.get(), pfc_wd_tables, portStatIds, queueStatIds, queueAttrIds, 100);
+            for (const auto &alias : aliases)
+            {
+                Port port;
+                EXPECT_TRUE(gPortsOrch->getPort(alias, port));
+                EXPECT_GT(port.m_queue_ids.size(), 3U);
+                orch->m_entryMap.emplace(port.m_queue_ids[3],
+                    WdOrch::PfcWdQueueEntry(PfcWdAction::PFC_WD_ACTION_DROP, port.m_port_id, 3, port.m_alias));
+            }
+            return orch;
+        }
+
+        // A plugin event, as doTask(NotificationConsumer&) passes it on.
+        void event(WdOrch &orch, const string &ev, sai_object_id_t queueOid)
+        {
+            EXPECT_TRUE(orch.startWdActionOnQueue(ev, queueOid));
+        }
+
+        bool hasHandler(WdOrch &orch, sai_object_id_t queueOid)
+        {
+            auto it = orch.m_entryMap.find(queueOid);
+            return it != orch.m_entryMap.end() && it->second.handler != nullptr;
+        }
+
+        string pollingState()
+        {
+            Table stateTable(m_state_db.get(), PFC_WD_STATE_TABLE);
+            string value;
+            return stateTable.hget(PFC_WD_STATE_KEY, PFC_WD_POLLING_STATE, value) ? value : "";
+        }
+
+        // Ports in the shared ingress drop rule of a queue index.
+        set<sai_object_id_t> ingressRuleInPorts(uint8_t queueId)
+        {
+            AclRule *rule = gAclOrch->getAclRule(INGRESS_TABLE_DROP, ingressRuleName(queueId));
+            if (rule == nullptr)
+            {
+                return {};
+            }
+            auto v = rule->getInPorts();
+            return set<sai_object_id_t>(v.begin(), v.end());
+        }
+
+        // A warm-reboot replay of one APPL_DB storm record, through the orch's consumer.
+        void replayStorm(WdOrch &orch, const string &alias, const string &queue)
+        {
+            auto *consumer = dynamic_cast<Consumer *>(orch.getExecutor(APP_PFC_WD_TABLE_NAME));
+            ASSERT_NE(consumer, nullptr);
+            std::deque<KeyOpFieldsValuesTuple> entries;
+            entries.push_back({ alias, SET_COMMAND, { { queue, "storm" } } });
+            consumer->addToSync(entries);
+            orch.doTask(*consumer);
+        }
+
+        // Ethernet0 with lossless queues 3 and 4, for registerInWdDb().
+        Port losslessPort()
+        {
+            Port port;
+            EXPECT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+            port.m_pfc_bitmask = 0x18;
+            port.m_pfcwd_sw_bitmask = 0x18;
+            gPortsOrch->setPort("Ethernet0", port);
+            return port;
+        }
+    };
+
+    // The restore plugin runs in the PFC_WD poll, so a disable while queues are
+    // stormed is held until each has restored, then sent once.
+    TEST_F(PfcWdPollingTest, DisableHeldUntilStormsRestore)
+    {
+        auto orch = makeOrch({ "Ethernet0", "Ethernet4" });
+        sai_object_id_t queueA = getQueueOid("Ethernet0", 3), queueB = getQueueOid("Ethernet4", 3);
+        const string instormA = APP_PFC_WD_TABLE_NAME "_INSTORM:Ethernet0";
+
+        event(*orch, "storm", queueA);
+        event(*orch, "storm", queueB);
+        ASSERT_TRUE(hasHandler(*orch, queueA));
+        ASSERT_TRUE(hasHandler(*orch, queueB));
+
+        EXPECT_EQ(pollingState(), "enabled");
+        PfcWdGroupOpSpy spy;
+        EXPECT_FALSE(orch->setPollingEnabled(false));
+        EXPECT_EQ(pollingState(), "disable_pending");
+
+        // FlexCounterOrch re-applies the whole row on any SET, so a repeat
+        // disable while held stays held.
+        EXPECT_FALSE(orch->setPollingEnabled(false));
+
+        // The mitigation stays.
+        EXPECT_TRUE(hasHandler(*orch, queueA));
+        EXPECT_TRUE(hasHandler(*orch, queueB));
+        EXPECT_EQ(ingressRuleInPorts(3), set<sai_object_id_t>({ getPortOid("Ethernet0"), getPortOid("Ethernet4") }));
+        EXPECT_NE(m_app_db->hget(instormA, "3"), nullptr);
+        EXPECT_TRUE(PfcWdGroupOpSpy::s_ops.empty());
+
+        event(*orch, "restore", queueA);
+        EXPECT_FALSE(hasHandler(*orch, queueA));
+        EXPECT_EQ(m_app_db->hget(instormA, "3"), nullptr);
+        EXPECT_TRUE(PfcWdGroupOpSpy::s_ops.empty()) << "disabled with a queue still stormed";
+
+        event(*orch, "restore", queueB);
+        EXPECT_FALSE(hasHandler(*orch, queueB));
+        EXPECT_TRUE(ingressRuleInPorts(3).empty());
+        EXPECT_EQ(PfcWdGroupOpSpy::s_ops, vector<string>({ "disable" }));
+        EXPECT_EQ(pollingState(), "disabled");
+
+        // A repeat disable is passed through, not held again.
+        EXPECT_TRUE(orch->setPollingEnabled(false));
+        EXPECT_EQ(PfcWdGroupOpSpy::s_ops.size(), 1U);
+    }
+
+    // With nothing stormed the disable goes through at once, from the caller.
+    TEST_F(PfcWdPollingTest, DisableWithoutStormIsNotHeld)
+    {
+        auto orch = makeOrch({ "Ethernet0" });
+        PfcWdGroupOpSpy spy;
+        EXPECT_TRUE(orch->setPollingEnabled(false));
+        EXPECT_EQ(pollingState(), "disabled");
+        EXPECT_TRUE(PfcWdGroupOpSpy::s_ops.empty());
+    }
+
+    // A storm whose drop failed to install still holds the disable; its
+    // restore puts the queue back to configured.
+    TEST_F(PfcWdPollingTest, DisableHeldForFailedMitigation)
+    {
+        auto orch = makeOrch({ "Ethernet0" });
+        sai_object_id_t queueA = getQueueOid("Ethernet0", 3);
+        Table stateTable(m_state_db.get(), "PFC_WD_SW_STATE_TABLE");
+        string value;
+
+        {
+            AclCreateFailureInjector inject;
+            inject.m_failTableAt = 1;
+            event(*orch, "storm", queueA);
+        }
+        ASSERT_TRUE(stateTable.hget("Ethernet0:3", "status", value));
+        ASSERT_EQ(value, "failed");
+
+        PfcWdGroupOpSpy spy;
+        EXPECT_FALSE(orch->setPollingEnabled(false));
+        event(*orch, "restore", queueA);
+
+        EXPECT_FALSE(hasHandler(*orch, queueA));
+        EXPECT_TRUE(stateTable.hget("Ethernet0:3", "status", value));
+        EXPECT_EQ(value, "configured");
+        EXPECT_EQ(PfcWdGroupOpSpy::s_ops, vector<string>({ "disable" }));
+    }
+
+    // While the disable is held or done, a new storm (plugin event or APPL_DB
+    // replay) is not mitigated, so it cannot extend the hold or miss a restore.
+    TEST_F(PfcWdPollingTest, DisabledIgnoresStorms)
+    {
+        auto orch = makeOrch({ "Ethernet0", "Ethernet4" });
+        sai_object_id_t queueA = getQueueOid("Ethernet0", 3), queueB = getQueueOid("Ethernet4", 3);
+        const string instormA = APP_PFC_WD_TABLE_NAME "_INSTORM:Ethernet0";
+        const string instormB = APP_PFC_WD_TABLE_NAME "_INSTORM:Ethernet4";
+
+        event(*orch, "storm", queueA);
+        PfcWdGroupOpSpy spy;
+        ASSERT_FALSE(orch->setPollingEnabled(false));
+
+        // Held: queue B storms, repeatedly, as the detect plugin re-publishes.
+        // A repeat for the mitigated queue A is not a new storm.
+        event(*orch, "storm", queueB);
+        event(*orch, "storm", queueB);
+        event(*orch, "storm", queueA);
+        EXPECT_FALSE(hasHandler(*orch, queueB));
+        EXPECT_TRUE(hasHandler(*orch, queueA));
+        EXPECT_EQ(orch->m_ignoredStorms, set<sai_object_id_t>({ queueB }));
+        EXPECT_EQ(ingressRuleInPorts(3), set<sai_object_id_t>({ getPortOid("Ethernet0") }));
+
+        // A replayed record for it is ignored and removed; queue A's record stays.
+        m_app_db->hset(instormB, "3", "storm");
+        replayStorm(*orch, "Ethernet4", "3");
+        EXPECT_FALSE(hasHandler(*orch, queueB));
+        EXPECT_EQ(m_app_db->hget(instormB, "3"), nullptr);
+        replayStorm(*orch, "Ethernet0", "3");
+        EXPECT_NE(m_app_db->hget(instormA, "3"), nullptr);
+
+        event(*orch, "restore", queueA);
+        EXPECT_EQ(PfcWdGroupOpSpy::s_ops, vector<string>({ "disable" }));
+
+        // Disabled: still ignored.
+        event(*orch, "storm", queueB);
+        EXPECT_FALSE(hasHandler(*orch, queueB));
+
+        // With polling back, storms are mitigated again.
+        EXPECT_TRUE(orch->setPollingEnabled(true));
+        EXPECT_TRUE(orch->m_ignoredStorms.empty());
+        event(*orch, "storm", queueB);
+        EXPECT_TRUE(hasHandler(*orch, queueB));
+        event(*orch, "restore", queueB);
+        EXPECT_FALSE(hasHandler(*orch, queueB));
+    }
+
+    // An enable while the disable is held cancels it: nothing is sent later.
+    TEST_F(PfcWdPollingTest, EnableCancelsHeldDisable)
+    {
+        auto orch = makeOrch({ "Ethernet0", "Ethernet4" });
+        sai_object_id_t queueA = getQueueOid("Ethernet0", 3), queueB = getQueueOid("Ethernet4", 3);
+
+        event(*orch, "storm", queueA);
+        PfcWdGroupOpSpy spy;
+        ASSERT_FALSE(orch->setPollingEnabled(false));
+        EXPECT_TRUE(orch->setPollingEnabled(true));
+        EXPECT_EQ(pollingState(), "enabled");
+
+        event(*orch, "restore", queueA);
+        EXPECT_TRUE(PfcWdGroupOpSpy::s_ops.empty());
+
+        event(*orch, "storm", queueB);
+        EXPECT_TRUE(hasHandler(*orch, queueB));
+        event(*orch, "restore", queueB);
+        EXPECT_TRUE(PfcWdGroupOpSpy::s_ops.empty());
+    }
+
+    // A queue no plugin restores (drop or forward without a restoration time)
+    // would hold the disable for ever, so it does not hold it.
+    TEST_F(PfcWdPollingTest, DisableNotHeldByUnrestorableQueue)
+    {
+        Port port = losslessPort();
+        auto orch = makeOrch({});
+        sai_object_id_t queueA = port.m_queue_ids[3];
+
+        ASSERT_TRUE(orch->registerInWdDb(port, 400, 0, PfcWdAction::PFC_WD_ACTION_DROP, "disable"));
+        EXPECT_FALSE(orch->m_entryMap.at(queueA).restorable);
+        orch->unregisterFromWdDb(port);
+        ASSERT_TRUE(orch->registerInWdDb(port, 400, 0, PfcWdAction::PFC_WD_ACTION_ALERT, "disable"));
+        EXPECT_TRUE(orch->m_entryMap.at(queueA).restorable);
+        orch->unregisterFromWdDb(port);
+        ASSERT_TRUE(orch->registerInWdDb(port, 400, 400, PfcWdAction::PFC_WD_ACTION_DROP, "disable"));
+        EXPECT_TRUE(orch->m_entryMap.at(queueA).restorable);
+        orch->unregisterFromWdDb(port);
+
+        // Unrestorable storm only: the disable goes through at once.
+        ASSERT_TRUE(orch->registerInWdDb(port, 400, 0, PfcWdAction::PFC_WD_ACTION_DROP, "disable"));
+        event(*orch, "storm", queueA);
+        ASSERT_TRUE(hasHandler(*orch, queueA));
+        PfcWdGroupOpSpy spy;
+        EXPECT_TRUE(orch->setPollingEnabled(false));
+        EXPECT_TRUE(hasHandler(*orch, queueA));
+        EXPECT_EQ(pollingState(), "disabled");
+
+        orch->unregisterFromWdDb(port);
+    }
+
+    // With a restorable and an unrestorable storm, only the first holds the
+    // disable; the second keeps its mitigation after the release.
+    TEST_F(PfcWdPollingTest, DisableHeldOnlyByRestorableQueue)
+    {
+        Port port = losslessPort();
+        auto orch = makeOrch({ "Ethernet4" });
+        ASSERT_TRUE(orch->registerInWdDb(port, 400, 0, PfcWdAction::PFC_WD_ACTION_DROP, "disable"));
+        sai_object_id_t queueA = port.m_queue_ids[3], queueB = getQueueOid("Ethernet4", 3);
+
+        event(*orch, "storm", queueA);
+        event(*orch, "storm", queueB);
+        ASSERT_TRUE(hasHandler(*orch, queueA));
+        ASSERT_TRUE(hasHandler(*orch, queueB));
+
+        PfcWdGroupOpSpy spy;
+        EXPECT_FALSE(orch->setPollingEnabled(false));
+        event(*orch, "restore", queueB);
+
+        EXPECT_EQ(PfcWdGroupOpSpy::s_ops, vector<string>({ "disable" }));
+        EXPECT_TRUE(hasHandler(*orch, queueA));
+        EXPECT_FALSE(hasHandler(*orch, queueB));
+
+        orch->unregisterFromWdDb(port);
+    }
+
+    // A PFC_WD SET that drops the restoration time leaves the held storm
+    // unrestorable, so it no longer holds the disable.
+    TEST_F(PfcWdPollingTest, HeldDisableSentWhenResetMakesQueueUnrestorable)
+    {
+        Port port = losslessPort();
+        auto orch = makeOrch({});
+        sai_object_id_t queueA = port.m_queue_ids[3];
+        ASSERT_TRUE(orch->startWdOnPort(port, 400, 400, PfcWdAction::PFC_WD_ACTION_DROP, "disable"));
+        event(*orch, "storm", queueA);
+
+        PfcWdGroupOpSpy spy;
+        ASSERT_FALSE(orch->setPollingEnabled(false));
+        ASSERT_TRUE(orch->startWdOnPort(port, 400, 0, PfcWdAction::PFC_WD_ACTION_DROP, "disable"));
+
+        EXPECT_FALSE(orch->m_entryMap.at(queueA).restorable);
+        EXPECT_TRUE(hasHandler(*orch, queueA));
+        EXPECT_EQ(PfcWdGroupOpSpy::s_ops, vector<string>({ "disable" }));
+        EXPECT_EQ(pollingState(), "disabled");
+
+        orch->unregisterFromWdDb(port);
+    }
+
+    // Stopping the watchdog on a port ends its held storm, and forgets its
+    // ignored storms; the disable goes out once no stormed queue is left.
+    TEST_F(PfcWdPollingTest, HeldDisableSentWhenWatchdogStops)
+    {
+        auto orch = makeOrch({ "Ethernet0", "Ethernet4" });
+        sai_object_id_t queueA = getQueueOid("Ethernet0", 3), queueB = getQueueOid("Ethernet4", 3);
+        event(*orch, "storm", queueA);
+
+        PfcWdGroupOpSpy spy;
+        ASSERT_FALSE(orch->setPollingEnabled(false));
+        event(*orch, "storm", queueB);
+        ASSERT_EQ(orch->m_ignoredStorms, set<sai_object_id_t>({ queueB }));
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet4", port));
+        orch->stopWdOnPort(port);
+        EXPECT_TRUE(orch->m_ignoredStorms.empty());
+        EXPECT_TRUE(PfcWdGroupOpSpy::s_ops.empty());
+
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        orch->stopWdOnPort(port);
+
+        EXPECT_TRUE(ingressRuleInPorts(3).empty());
+        EXPECT_EQ(PfcWdGroupOpSpy::s_ops, vector<string>({ "disable" }));
+        EXPECT_EQ(pollingState(), "disabled");
+    }
+
+    // BIG_RED_SWITCH takes over the stormed queues; the poll no longer ends
+    // them, so the held disable goes out.
+    TEST_F(PfcWdPollingTest, HeldDisableSentWhenBigRedSwitchStarts)
+    {
+        auto orch = makeOrch({ "Ethernet0" });
+        sai_object_id_t queueA = getQueueOid("Ethernet0", 3);
+        event(*orch, "storm", queueA);
+
+        PfcWdGroupOpSpy spy;
+        ASSERT_FALSE(orch->setPollingEnabled(false));
+        orch->setBigRedSwitchMode("enable");
+
+        EXPECT_FALSE(hasHandler(*orch, queueA));
+        EXPECT_EQ(PfcWdGroupOpSpy::s_ops, vector<string>({ "disable" }));
+
+        orch->setBigRedSwitchMode("disable");
+    }
+
+    // BIG_RED_SWITCH handlers are not driven by the poll: they neither hold
+    // the disable nor are touched by it.
+    TEST_F(PfcWdPollingTest, DisableKeepsBigRedSwitch)
+    {
+        auto orch = makeOrch({ "Ethernet0" });
+        sai_object_id_t queueA = getQueueOid("Ethernet0", 3);
+
+        orch->m_bigRedSwitchFlag = true;
+        auto ret = orch->m_brsEntryMap.emplace(queueA,
+            WdOrch::PfcWdQueueEntry(PfcWdAction::PFC_WD_ACTION_DROP, getPortOid("Ethernet0"), 3, "Ethernet0"));
+        ret.first->second.handler = make_shared<PfcWdAclHandler>(getPortOid("Ethernet0"), queueA, 3, m_countersTable);
+        ASSERT_EQ(ingressRuleInPorts(3), set<sai_object_id_t>({ getPortOid("Ethernet0") }));
+
+        EXPECT_TRUE(orch->setPollingEnabled(false));
+
+        EXPECT_NE(orch->m_brsEntryMap.at(queueA).handler, nullptr);
+        EXPECT_EQ(ingressRuleInPorts(3), set<sai_object_id_t>({ getPortOid("Ethernet0") }));
+
+        orch->disableBigRedSwitchMode();
+        EXPECT_TRUE(ingressRuleInPorts(3).empty());
+    }
+
+    // Polling back on restarts every countdown, as a new registration does. The
+    // startup enable, or one cancelling a held disable, leaves plugin state alone.
+    TEST_F(PfcWdPollingTest, ReenabledClearsPluginState)
+    {
+        auto orch = makeOrch({ "Ethernet0" });
+        sai_object_id_t queueA = getQueueOid("Ethernet0", 3);
+        // The plugins write this state with raw redis calls and the orch clears
+        // it through DBConnector, so it is read the same way.
+        const string queueKey = string(COUNTERS_TABLE) + ":" + sai_serialize_object_id(queueA);
+        const string portKey = string(COUNTERS_TABLE) + ":" + sai_serialize_object_id(getPortOid("Ethernet0"));
+
+        auto seed = [&]() {
+            m_counters_db->hset(queueKey, "PFC_WD_DETECTION_TIME_LEFT", "100000");
+            m_counters_db->hset(queueKey, "SAI_QUEUE_STAT_PACKETS_last", "42");
+            m_counters_db->hset(queueKey, "SAI_QUEUE_ATTR_PAUSE_STATUS_last", "true");
+            m_counters_db->hset(portKey, "SAI_PORT_STAT_PFC_3_RX_PKTS_last", "7");
+            m_counters_db->hset(portKey, "SAI_PORT_STAT_PFC_3_ON2OFF_RX_PKTS_last", "1");
+        };
+
+        seed();
+        orch->setPollingEnabled(true);
+        EXPECT_NE(m_counters_db->hget(queueKey, "PFC_WD_DETECTION_TIME_LEFT"), nullptr)
+            << "an enable with polling already on cleared plugin state";
+
+        // Held disable cancelled: the poll never stopped.
+        event(*orch, "storm", queueA);
+        ASSERT_FALSE(orch->setPollingEnabled(false));
+        orch->setPollingEnabled(true);
+        EXPECT_NE(m_counters_db->hget(queueKey, "PFC_WD_DETECTION_TIME_LEFT"), nullptr)
+            << "cancelling a held disable cleared plugin state";
+        event(*orch, "restore", queueA);
+
+        ASSERT_TRUE(orch->setPollingEnabled(false));
+        seed();
+        orch->setPollingEnabled(true);
+        EXPECT_EQ(m_counters_db->hget(queueKey, "PFC_WD_DETECTION_TIME_LEFT"), nullptr);
+        EXPECT_EQ(m_counters_db->hget(queueKey, "SAI_QUEUE_STAT_PACKETS_last"), nullptr);
+        EXPECT_EQ(m_counters_db->hget(queueKey, "SAI_QUEUE_ATTR_PAUSE_STATUS_last"), nullptr);
+        EXPECT_EQ(m_counters_db->hget(portKey, "SAI_PORT_STAT_PFC_3_RX_PKTS_last"), nullptr);
+        EXPECT_EQ(m_counters_db->hget(portKey, "SAI_PORT_STAT_PFC_3_ON2OFF_RX_PKTS_last"), nullptr);
+    }
+
+    // 'config pfcwd counter_poll disable' via FLEX_COUNTER_TABLE|PFCWD: a held
+    // disable is sent by the watchdog after the restore; an enable goes through.
+    TEST_F(PfcWdPollingTest, FlexCounterPfcwdDisableHeldUntilRestore)
+    {
+        auto orch = makeOrch({ "Ethernet0" });
+        gDirectory.set(static_cast<PfcWdBaseOrch *>(orch.get()));
+        sai_object_id_t queueA = getQueueOid("Ethernet0", 3);
+
+        event(*orch, "storm", queueA);
+        ASSERT_TRUE(hasHandler(*orch, queueA));
+
+        auto *flexCounterOrch = gDirectory.get<FlexCounterOrch *>();
+        ASSERT_NE(flexCounterOrch, nullptr);
+        auto *consumer = dynamic_cast<Consumer *>(flexCounterOrch->getExecutor(CFG_FLEX_COUNTER_TABLE_NAME));
+        ASSERT_NE(consumer, nullptr);
+
+        auto setRow = [&](const vector<FieldValueTuple> &fvs) {
+            std::deque<KeyOpFieldsValuesTuple> entries;
+            entries.push_back({ "PFCWD", SET_COMMAND, fvs });
+            consumer->addToSync(entries);
+            static_cast<Orch *>(flexCounterOrch)->doTask(*consumer);
+        };
+
+        PfcWdGroupOpSpy spy;
+        setRow({ { FLEX_COUNTER_STATUS_FIELD, "disable" } });
+        EXPECT_TRUE(hasHandler(*orch, queueA));
+        EXPECT_TRUE(PfcWdGroupOpSpy::s_ops.empty());
+
+        // A later SET of the row (here a poll interval change) carries the
+        // status again and must not release the hold.
+        setRow({ { POLL_INTERVAL_FIELD, "200" }, { FLEX_COUNTER_STATUS_FIELD, "disable" } });
+        EXPECT_TRUE(PfcWdGroupOpSpy::s_ops.empty());
+
+        event(*orch, "restore", queueA);
+        EXPECT_EQ(PfcWdGroupOpSpy::s_ops, vector<string>({ "disable" }));
+
+        setRow({ { FLEX_COUNTER_STATUS_FIELD, "enable" } });
+        EXPECT_EQ(PfcWdGroupOpSpy::s_ops, vector<string>({ "disable", "enable" }));
+
+        // Nothing stormed: FlexCounterOrch sends the disable itself.
+        setRow({ { FLEX_COUNTER_STATUS_FIELD, "disable" } });
+        EXPECT_EQ(PfcWdGroupOpSpy::s_ops, vector<string>({ "disable", "enable", "disable" }));
     }
 
     // Watchdog STATE_DB rows outlive orchagent. A new software orch, as the
