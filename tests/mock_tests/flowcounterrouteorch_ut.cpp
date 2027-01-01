@@ -42,6 +42,11 @@ namespace flowcounterrouteorch_test
 
     struct FlowcounterRouteOrchTest : public ::testing::Test
     {
+        VxlanTunnelOrch *m_vxlan_tunnel_orch = nullptr;
+        VNetOrch *m_vnet_orch = nullptr;
+        VNetCfgRouteOrch *m_cfg_vnet_rt_orch = nullptr;
+        VNetRouteOrch *m_vnet_rt_orch = nullptr;
+
         FlowcounterRouteOrchTest()
         {
             return;
@@ -49,6 +54,7 @@ namespace flowcounterrouteorch_test
 
         void SetUp() override
         {
+            testing_db::reset();
             ASSERT_EQ(sai_route_api, nullptr);
             map<string, string> profile = {
                 { "SAI_VS_SWITCH_TYPE", "SAI_VS_SWITCH_TYPE_BCM56850" },
@@ -97,6 +103,22 @@ namespace flowcounterrouteorch_test
             ASSERT_EQ(status, SAI_STATUS_SUCCESS);
 
             gVirtualRouterId = attr.value.oid;
+
+            vector<sai_attribute_t> underlay_intf_attrs;
+            sai_attribute_t underlay_intf_attr;
+            underlay_intf_attr.id = SAI_ROUTER_INTERFACE_ATTR_VIRTUAL_ROUTER_ID;
+            underlay_intf_attr.value.oid = gVirtualRouterId;
+            underlay_intf_attrs.push_back(underlay_intf_attr);
+            underlay_intf_attr.id = SAI_ROUTER_INTERFACE_ATTR_TYPE;
+            underlay_intf_attr.value.s32 = SAI_ROUTER_INTERFACE_TYPE_LOOPBACK;
+            underlay_intf_attrs.push_back(underlay_intf_attr);
+            underlay_intf_attr.id = SAI_ROUTER_INTERFACE_ATTR_MTU;
+            underlay_intf_attr.value.u32 = 9100;
+            underlay_intf_attrs.push_back(underlay_intf_attr);
+            status = sai_router_intfs_api->create_router_interface(&gUnderlayIfId, gSwitchId,
+                                                                   static_cast<uint32_t>(underlay_intf_attrs.size()),
+                                                                   underlay_intf_attrs.data());
+            ASSERT_EQ(status, SAI_STATUS_SUCCESS);
 
 
             ASSERT_EQ(gCrmOrch, nullptr);
@@ -147,12 +169,15 @@ namespace flowcounterrouteorch_test
                 CFG_VNET_RT_TUNNEL_TABLE_NAME
             };
 
-            auto* vnet_orch = new VNetOrch(m_app_db.get(), APP_VNET_TABLE_NAME);
-            gDirectory.set(vnet_orch);
-            auto* cfg_vnet_rt_orch = new VNetCfgRouteOrch(m_config_db.get(), m_app_db.get(), cfg_vnet_tables);
-            gDirectory.set(cfg_vnet_rt_orch);
-            auto* vnet_rt_orch = new VNetRouteOrch(m_app_db.get(), vnet_tables, vnet_orch);
-            gDirectory.set(vnet_rt_orch);
+            m_vxlan_tunnel_orch = new VxlanTunnelOrch(m_state_db.get(), m_app_db.get(), APP_VXLAN_TUNNEL_TABLE_NAME);
+            gDirectory.set(m_vxlan_tunnel_orch);
+
+            m_vnet_orch = new VNetOrch(m_app_db.get(), APP_VNET_TABLE_NAME);
+            gDirectory.set(m_vnet_orch);
+            m_cfg_vnet_rt_orch = new VNetCfgRouteOrch(m_config_db.get(), m_app_db.get(), cfg_vnet_tables);
+            gDirectory.set(m_cfg_vnet_rt_orch);
+            m_vnet_rt_orch = new VNetRouteOrch(m_app_db.get(), vnet_tables, m_vnet_orch);
+            gDirectory.set(m_vnet_rt_orch);
             ASSERT_EQ(gVrfOrch, nullptr);
             gVrfOrch = new VRFOrch(m_app_db.get(), APP_VRF_TABLE_NAME, m_state_db.get(), STATE_VRF_OBJECT_TABLE_NAME);
             gDirectory.set(gVrfOrch);
@@ -307,6 +332,18 @@ namespace flowcounterrouteorch_test
 
         void TearDown() override
         {
+            delete m_vnet_rt_orch;
+            m_vnet_rt_orch = nullptr;
+
+            delete m_cfg_vnet_rt_orch;
+            m_cfg_vnet_rt_orch = nullptr;
+
+            delete m_vnet_orch;
+            m_vnet_orch = nullptr;
+
+            delete m_vxlan_tunnel_orch;
+            m_vxlan_tunnel_orch = nullptr;
+
             gDirectory.m_values.clear();
 
             delete gCrmOrch;
@@ -356,6 +393,7 @@ namespace flowcounterrouteorch_test
 
             sai_counter_api = pold_sai_counter_api;
             ut_helper::uninitSaiApi();
+            testing_db::reset();
             return;
         }
     };
@@ -464,5 +502,135 @@ namespace flowcounterrouteorch_test
         entries.push_back({"Vrf1", "DEL", { {"v4", "true"} }});
         vrf_consumer->addToSync(entries);
         static_cast<Orch *>(gVrfOrch)->doTask();
+    }
+
+    TEST_F(FlowcounterRouteOrchTest, DelayAddVnet)
+    {
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        auto pattern_consumer = dynamic_cast<Consumer *>(gFlowCounterRouteOrch->getExecutor(CFG_FLOW_COUNTER_ROUTE_PATTERN_TABLE_NAME));
+
+        // Add default-VRF pattern (matches pre-existing 1.1.1.1/32) and VNET pattern before Vnet1 exists
+        auto current_counter_num = num_created_counter;
+        entries.push_back({"1.1.1.0/24", "SET", { {"max_match_count", "10"} }});
+        entries.push_back({"Vnet1|2.2.2.0/24", "SET", { {"max_match_count", "10"} }});
+        pattern_consumer->addToSync(entries);
+        static_cast<Orch *>(gFlowCounterRouteOrch)->doTask();
+        ASSERT_EQ(num_created_counter - current_counter_num, 1);
+
+        // Create VXLAN tunnel and non-default-scope VNET
+        Table tunnelTable(m_app_db.get(), APP_VXLAN_TUNNEL_TABLE_NAME);
+        tunnelTable.set("tunnel1", { {"src_ip", "10.0.0.1"} });
+        m_vxlan_tunnel_orch->addExistingData(&tunnelTable);
+        static_cast<Orch *>(m_vxlan_tunnel_orch)->doTask();
+
+        Table vnetTable(m_app_db.get(), APP_VNET_TABLE_NAME);
+        vnetTable.set("Vnet1", { {"vxlan_tunnel", "tunnel1"}, {"vni", "10001"} });
+        m_vnet_orch->addExistingData(&vnetTable);
+        static_cast<Orch *>(m_vnet_orch)->doTask();
+        ASSERT_TRUE(m_vnet_orch->isVnetExists("Vnet1"));
+        sai_object_id_t vnet_vr_id = SAI_NULL_OBJECT_ID;
+        ASSERT_TRUE(m_vnet_orch->getVrfIdByVnetName("Vnet1", vnet_vr_id));
+        ASSERT_NE(vnet_vr_id, gVirtualRouterId);
+
+        // Default-VRF pattern still counts new default-VRF routes
+        current_counter_num = num_created_counter;
+        Table routeTable(m_app_db.get(), APP_ROUTE_TABLE_NAME);
+        routeTable.set("1.1.1.2/32", { {"ifname", "Ethernet0"}, {"nexthop", "10.0.0.2"} });
+        gRouteOrch->addExistingData(&routeTable);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        ASSERT_EQ(num_created_counter - current_counter_num, 1);
+
+        // Vnet1 pattern was bound on VNET creation and counts routes added to Vnet1
+        current_counter_num = num_created_counter;
+        Table vnetCfgRouteTable(m_config_db.get(), CFG_VNET_RT_TUNNEL_TABLE_NAME);
+        vnetCfgRouteTable.set("Vnet1|2.2.2.1/32", { {"endpoint", "10.0.0.2"} });
+        m_cfg_vnet_rt_orch->addExistingData(&vnetCfgRouteTable);
+        static_cast<Orch *>(m_cfg_vnet_rt_orch)->doTask();
+        Table vnetAppRouteTable(m_app_db.get(), APP_VNET_RT_TUNNEL_TABLE_NAME);
+        m_vnet_rt_orch->addExistingData(&vnetAppRouteTable);
+        static_cast<Orch *>(m_vnet_rt_orch)->doTask();
+        ASSERT_EQ(num_created_counter - current_counter_num, 1);
+
+        // Remove VNET route and delete Vnet1; default-VRF pattern remains active
+        current_counter_num = num_created_counter;
+        auto vnet_rt_consumer = dynamic_cast<Consumer *>(m_vnet_rt_orch->getExecutor(APP_VNET_RT_TUNNEL_TABLE_NAME));
+        vnet_rt_consumer->addToSync({{"Vnet1:2.2.2.1/32", DEL_COMMAND, {}}});
+        static_cast<Orch *>(m_vnet_rt_orch)->doTask(*vnet_rt_consumer);
+        ASSERT_EQ(current_counter_num - num_created_counter, 1);
+
+        auto vnet_consumer = dynamic_cast<Consumer *>(m_vnet_orch->getExecutor(APP_VNET_TABLE_NAME));
+        vnet_consumer->addToSync({{"Vnet1", DEL_COMMAND, {}}});
+        static_cast<Orch *>(m_vnet_orch)->doTask(*vnet_consumer);
+        ASSERT_FALSE(m_vnet_orch->isVnetExists("Vnet1"));
+
+        current_counter_num = num_created_counter;
+        routeTable.set("1.1.1.3/32", { {"ifname", "Ethernet0"}, {"nexthop", "10.0.0.2"} });
+        gRouteOrch->addExistingData(&routeTable);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        ASSERT_EQ(num_created_counter - current_counter_num, 1);
+
+        // Cleanup patterns and tunnel
+        current_counter_num = num_created_counter;
+        entries.clear();
+        entries.push_back({"1.1.1.0/24", "DEL", { {"max_match_count", "10"} }});
+        entries.push_back({"Vnet1|2.2.2.0/24", "DEL", { {"max_match_count", "10"} }});
+        pattern_consumer->addToSync(entries);
+        static_cast<Orch *>(gFlowCounterRouteOrch)->doTask();
+        ASSERT_EQ(current_counter_num - num_created_counter, 3);
+
+        auto tunnel_consumer = dynamic_cast<Consumer *>(m_vxlan_tunnel_orch->getExecutor(APP_VXLAN_TUNNEL_TABLE_NAME));
+        tunnel_consumer->addToSync({{"tunnel1", DEL_COMMAND, {}}});
+        static_cast<Orch *>(m_vxlan_tunnel_orch)->doTask(*tunnel_consumer);
+    }
+
+    TEST_F(FlowcounterRouteOrchTest, DeleteDefaultScopeVnetKeepsDefaultVrfCounters)
+    {
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        auto pattern_consumer = dynamic_cast<Consumer *>(gFlowCounterRouteOrch->getExecutor(CFG_FLOW_COUNTER_ROUTE_PATTERN_TABLE_NAME));
+
+        // Add default-VRF pattern (matches pre-existing 1.1.1.1/32)
+        auto current_counter_num = num_created_counter;
+        entries.push_back({"1.1.1.0/24", "SET", { {"max_match_count", "10"} }});
+        pattern_consumer->addToSync(entries);
+        static_cast<Orch *>(gFlowCounterRouteOrch)->doTask();
+        ASSERT_EQ(num_created_counter - current_counter_num, 1);
+
+        // Create VXLAN tunnel and scope=default VNET, then delete the VNET
+        Table tunnelTable(m_app_db.get(), APP_VXLAN_TUNNEL_TABLE_NAME);
+        tunnelTable.set("tunnel1", { {"src_ip", "10.0.0.1"} });
+        m_vxlan_tunnel_orch->addExistingData(&tunnelTable);
+        static_cast<Orch *>(m_vxlan_tunnel_orch)->doTask();
+
+        Table vnetTable(m_app_db.get(), APP_VNET_TABLE_NAME);
+        vnetTable.set("VnetDefault", { {"vxlan_tunnel", "tunnel1"}, {"vni", "10002"}, {"scope", "default"} });
+        m_vnet_orch->addExistingData(&vnetTable);
+        static_cast<Orch *>(m_vnet_orch)->doTask();
+        ASSERT_TRUE(m_vnet_orch->isVnetExists("VnetDefault"));
+
+        current_counter_num = num_created_counter;
+        auto vnet_consumer = dynamic_cast<Consumer *>(m_vnet_orch->getExecutor(APP_VNET_TABLE_NAME));
+        vnet_consumer->addToSync({{"VnetDefault", DEL_COMMAND, {}}});
+        static_cast<Orch *>(m_vnet_orch)->doTask(*vnet_consumer);
+        ASSERT_FALSE(m_vnet_orch->isVnetExists("VnetDefault"));
+        ASSERT_EQ(num_created_counter, current_counter_num);
+
+        // Default-VRF pattern still binds counters to newly added matching routes
+        Table routeTable(m_app_db.get(), APP_ROUTE_TABLE_NAME);
+        routeTable.set("1.1.1.2/32", { {"ifname", "Ethernet0"}, {"nexthop", "10.0.0.2"} });
+        gRouteOrch->addExistingData(&routeTable);
+        static_cast<Orch *>(gRouteOrch)->doTask();
+        ASSERT_EQ(num_created_counter - current_counter_num, 1);
+
+        // Cleanup pattern and tunnel (both 1.1.1.1/32 and 1.1.1.2/32 counters are released)
+        current_counter_num = num_created_counter;
+        entries.clear();
+        entries.push_back({"1.1.1.0/24", "DEL", { {"max_match_count", "10"} }});
+        pattern_consumer->addToSync(entries);
+        static_cast<Orch *>(gFlowCounterRouteOrch)->doTask();
+        ASSERT_EQ(current_counter_num - num_created_counter, 2);
+
+        auto tunnel_consumer = dynamic_cast<Consumer *>(m_vxlan_tunnel_orch->getExecutor(APP_VXLAN_TUNNEL_TABLE_NAME));
+        tunnel_consumer->addToSync({{"tunnel1", DEL_COMMAND, {}}});
+        static_cast<Orch *>(m_vxlan_tunnel_orch)->doTask(*tunnel_consumer);
     }
 }
