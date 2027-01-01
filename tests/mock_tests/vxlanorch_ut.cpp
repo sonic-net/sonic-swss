@@ -291,10 +291,21 @@ namespace vxlanorch_test
             .WillRepeatedly(DoAll(
                         Return(SAI_STATUS_SUCCESS)
                         ));
+
+        swss::Logger::swssOutputNotify("orchagent", "STDERR");
+        testing::internal::CaptureStderr();
         EXPECT_NO_THROW({
                 bool result = vxlan_orch->createVxlanTunnelMap("vxlan_tunnel_1", TUNNEL_MAP_T_VIRTUAL_ROUTER, 1000, 0x1001, 0x1002, 64);
                 EXPECT_FALSE(result);
                 });
+        const auto log = testing::internal::GetCapturedStderr();
+        const char *syslogStdout = std::getenv("SWSS_SYSLOG_STDOUT");
+        swss::Logger::swssOutputNotify("orchagent",
+            (syslogStdout != nullptr && string(syslogStdout) == "1") ? "STDOUT" : "SYSLOG");
+        EXPECT_THAT(log, testing::HasSubstr("Can't create tunnel 'vxlan_tunnel_1'"));
+        EXPECT_THAT(log, testing::HasSubstr("encap_ttl 64, SAI status: SAI_STATUS_FAILURE (" +
+                                           to_string(SAI_STATUS_FAILURE) + ")"));
+
         vxlan_orch->delTunnel("vxlan_tunnel_1");
     }
 
