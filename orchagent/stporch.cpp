@@ -112,6 +112,28 @@ bool StpOrch::removeStpInstance(sai_uint16_t stp_instance)
     return true;
 }
 
+void StpOrch::detachVlanFromInstance(const string &vlan_alias, sai_int16_t stp_instance)
+{
+    if (stp_instance < 0)
+    {
+        return;
+    }
+
+    sai_uint16_t inst = (sai_uint16_t)stp_instance;
+    auto it = m_vlanAliasToStpInstanceMap.find(inst);
+    if (it == m_vlanAliasToStpInstanceMap.end())
+    {
+        return;
+    }
+
+    it->second.stp_inst_vlan_list.erase(vlan_alias);
+    if (it->second.stp_inst_vlan_list.empty())
+    {
+        removeStpInstance(inst);
+        m_vlanAliasToStpInstanceMap.erase(it);
+    }
+}
+
 bool StpOrch::addVlanToStpInstance(string vlan_alias, sai_uint16_t stp_instance)
 {
     SWSS_LOG_ENTER();
@@ -162,7 +184,7 @@ bool StpOrch::addVlanToStpInstance(string vlan_alias, sai_uint16_t stp_instance)
     return true;
 }
 
-bool StpOrch::removeVlanFromStpInstance(string vlan_alias, sai_uint16_t stp_instance)
+bool StpOrch::removeVlanFromStpInstance(string vlan_alias)
 {
     SWSS_LOG_ENTER();
 
@@ -186,18 +208,7 @@ bool StpOrch::removeVlanFromStpInstance(string vlan_alias, sai_uint16_t stp_inst
 
     SWSS_LOG_INFO("Remove %s from instance:%d add instance:%" PRIx64 "", vlan_alias.c_str(), vlan.m_stp_id, m_defaultStpId);
 
-    // Update the new map structure
-    auto it = m_vlanAliasToStpInstanceMap.find(stp_instance);
-    if (it != m_vlanAliasToStpInstanceMap.end())
-    {
-        it->second.stp_inst_vlan_list.erase(vlan_alias);
-        if (it->second.stp_inst_vlan_list.empty())
-        {
-            //removeStpInstance(stp_instance);
-            m_vlanAliasToStpInstanceMap.erase(it);
-        }
-    }
-    removeStpInstance(vlan.m_stp_id);
+    detachVlanFromInstance(vlan_alias, vlan.m_stp_id);
     vlan.m_stp_id = -1;
     gPortsOrch->setPort(vlan_alias, vlan);
     return true;
@@ -416,7 +427,7 @@ void StpOrch::doStpTask(Consumer &consumer)
         }
         else if (op == DEL_COMMAND)
         {
-            if(!removeVlanFromStpInstance(vlan_alias, 0))
+            if(!removeVlanFromStpInstance(vlan_alias))
             {
                 it++;
                 continue;

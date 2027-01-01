@@ -52,7 +52,8 @@
 typedef enum L2_PROTO_MODE {
     L2_NONE,
     L2_PVSTP,
-    L2_MSTP
+    L2_MSTP,
+    L2_RSTP
 }L2_PROTO_MODE;
 
 
@@ -115,15 +116,17 @@ typedef struct STP_INIT_READY_MSG {
     // uint8_t  padding[1];
 } ALIGNED(4) STP_INIT_READY_MSG;
 
-// Add padding for alignment if needed
+// Packed to match stpd's wire layout in stp_ipc.h.
 typedef struct STP_BRIDGE_CONFIG_MSG {
     uint8_t opcode;       // enable/disable
     uint8_t stp_mode;
     int     rootguard_timeout;
     uint8_t base_mac_addr[6];
-    // Potential padding for alignment:
-    // uint8_t padding[2];
-} ALIGNED(4) STP_BRIDGE_CONFIG_MSG;
+    int     priority;
+    uint8_t forward_delay;
+    uint8_t hello_time;
+    uint8_t max_age;
+} __attribute__((packed)) STP_BRIDGE_CONFIG_MSG;
 
 // Must match the version in stp_ipc.h exactly
 typedef struct PORT_ATTR {

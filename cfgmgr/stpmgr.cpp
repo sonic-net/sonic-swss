@@ -119,6 +119,7 @@ void StpMgr::doStpGlobalTask(Consumer &consumer)
     {
         STP_BRIDGE_CONFIG_MSG msg;
         memset(&msg, 0, sizeof(STP_BRIDGE_CONFIG_MSG));
+        msg.priority = -1;
 
         KeyOpFieldsValuesTuple t = it->second;
 
@@ -130,12 +131,40 @@ void StpMgr::doStpGlobalTask(Consumer &consumer)
         {
             bool configValid = true;
             int rootguardTimeout = 0;
+            int bridgePriority = -1;
+            int forwardDelay = 0;
+            int helloTime = 0;
+            int maxAge = 0;
             for (const auto &i : kfvFieldsValues(t))
             {
                 if (fvField(i) == "rootguard_timeout" &&
                     !parseInteger(fvValue(i), rootguardTimeout, "rootguard_timeout"))
                 {
                     configValid = false;
+                }
+                else if (fvField(i) == "priority" &&
+                    !parseInteger(fvValue(i), bridgePriority, "priority"))
+                {
+                    configValid = false;
+                }
+                else if (fvField(i) == "forward_delay" &&
+                    !parseInteger(fvValue(i), forwardDelay, "forward_delay"))
+                {
+                    configValid = false;
+                }
+                else if (fvField(i) == "hello_time" &&
+                    !parseInteger(fvValue(i), helloTime, "hello_time"))
+                {
+                    configValid = false;
+                }
+                else if (fvField(i) == "max_age" &&
+                    !parseInteger(fvValue(i), maxAge, "max_age"))
+                {
+                    configValid = false;
+                }
+
+                if (!configValid)
+                {
                     SWSS_LOG_ERROR("Invalid STP global configuration for %s, ignoring", key.c_str());
                     break;
                 }
@@ -179,6 +208,17 @@ void StpMgr::doStpGlobalTask(Consumer &consumer)
                         // Assign all VLANs to zero instance for MSTP
                         fill_n(m_vlanInstMap, MAX_VLANS, 0);
                     }
+                    else if (fvValue(i) == "rstp")
+                    {
+                        if (l2ProtoEnabled == L2_NONE)
+                        {
+                            l2ProtoEnabled = L2_RSTP;
+                        }
+                        msg.stp_mode = L2_RSTP;
+
+                        // Single-tree RSTP uses instance 0 for all VLANs
+                        fill_n(m_vlanInstMap, MAX_VLANS, 0);
+                    }
                     else
                     {
                         SWSS_LOG_ERROR("Error: Invalid mode %s", fvValue(i).c_str());
@@ -187,6 +227,22 @@ void StpMgr::doStpGlobalTask(Consumer &consumer)
                 else if (fvField(i) == "rootguard_timeout")
                 {
                     msg.rootguard_timeout = rootguardTimeout;
+                }
+                else if (fvField(i) == "priority")
+                {
+                    msg.priority = bridgePriority;
+                }
+                else if (fvField(i) == "forward_delay")
+                {
+                    msg.forward_delay = static_cast<uint8_t>(forwardDelay);
+                }
+                else if (fvField(i) == "hello_time")
+                {
+                    msg.hello_time = static_cast<uint8_t>(helloTime);
+                }
+                else if (fvField(i) == "max_age")
+                {
+                    msg.max_age = static_cast<uint8_t>(maxAge);
                 }
             }
 
@@ -212,11 +268,14 @@ void StpMgr::doStpGlobalTask(Consumer &consumer)
                 if (ret_pvst != 0)
                     SWSS_LOG_ERROR("ebtables del failed for PVST %d", ret_pvst);
             }
-            l2ProtoEnabled = L2_NONE;
         }
 
         // Send the message to the daemon
         sendMsgStpd(STP_BRIDGE_CONFIG, sizeof(msg), (void *)&msg);
+
+        // After send: envelope proto_mode is l2ProtoEnabled; L2_NONE is dropped by stpd.
+        if (op == DEL_COMMAND)
+            l2ProtoEnabled = L2_NONE;
 
         // Move to the next item
         it = consumer.m_toSync.erase(it);
@@ -407,7 +466,7 @@ void StpMgr::doStpMstGlobalTask(Consumer &consumer)
 {
     SWSS_LOG_ENTER();
 
-    if (stpGlobalTask == false)
+    if (stpGlobalTask == false || l2ProtoEnabled == L2_RSTP)
         return;
 
     auto it = consumer.m_toSync.begin();
@@ -726,11 +785,13 @@ void StpMgr::processStpPortAttr(const string op,
             {
                 msg->uplink_fast = (value == "true") ? 1 : 0;
             }
-            else if (field == "edge_port" && l2ProtoEnabled ==L2_MSTP)
+            else if (field == "edge_port" &&
+                     (l2ProtoEnabled == L2_MSTP || l2ProtoEnabled == L2_RSTP))
             {
                 msg->edge_port = (value == "true") ? 1 : 0;
             }
-            else if (field== "link_type" && l2ProtoEnabled == L2_MSTP)
+            else if (field== "link_type" &&
+                     (l2ProtoEnabled == L2_MSTP || l2ProtoEnabled == L2_RSTP))
             {
                 int linkType;
                 if (!parseInteger(value, linkType, "link_type"))
@@ -1185,6 +1246,12 @@ void StpMgr::doStpMstInstTask(Consumer &consumer)
 {
     SWSS_LOG_ENTER();
 
+    if (l2ProtoEnabled == L2_RSTP)
+    {
+        consumer.m_toSync.clear();
+        return;
+    }
+
     if (stpGlobalTask == false || (stpPortTask == false && !isStpPortEmpty()))
         return;
 
@@ -1358,6 +1425,12 @@ void StpMgr::doStpMstInstPortTask(Consumer &consumer)
 {
     SWSS_LOG_ENTER();
 
+    if (l2ProtoEnabled == L2_RSTP)
+    {
+        consumer.m_toSync.clear();
+        return;
+    }
+
     if (stpGlobalTask == false || stpMstInstTask == false || stpPortTask == false)
         return;
 
@@ -1448,6 +1521,7 @@ int StpMgr::sendMsgStpd(STP_MSG_TYPE msgType, uint32_t msgLen, void *data)
 
     tx_msg->msg_type = msgType;
     tx_msg->msg_len  = msgLen;
+    tx_msg->proto_mode = l2ProtoEnabled;
     memcpy(tx_msg->data, data, msgLen);
 
     bzero(&addr, sizeof(addr));
