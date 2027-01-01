@@ -212,11 +212,13 @@ void StpMgr::doStpGlobalTask(Consumer &consumer)
                 if (ret_pvst != 0)
                     SWSS_LOG_ERROR("ebtables del failed for PVST %d", ret_pvst);
             }
-            l2ProtoEnabled = L2_NONE;
         }
 
-        // Send the message to the daemon
+        // Send while l2ProtoEnabled is still the running mode. stpd drops L2_NONE.
         sendMsgStpd(STP_BRIDGE_CONFIG, sizeof(msg), (void *)&msg);
+
+        if (op == DEL_COMMAND)
+            l2ProtoEnabled = L2_NONE;
 
         // Move to the next item
         it = consumer.m_toSync.erase(it);
@@ -688,10 +690,6 @@ void StpMgr::processStpPortAttr(const string op,
             {
                 msg->root_guard = (value == "true") ? 1 : 0;
             }
-            else if (field == "loop_guard")
-            {
-                msg->loop_guard = (value == "true") ? 1 : 0;
-            }
             else if (field == "bpdu_guard")
             {
                 msg->bpdu_guard = (value == "true") ? 1 : 0;
@@ -906,7 +904,32 @@ void StpMgr::doVlanMemUpdateTask(Consumer &consumer)
 
             strncpy(msg.intf_name, intfName.c_str(), IFNAMSIZ-1);
 
-            sendMsgStpd(STP_VLAN_MEM_CONFIG, sizeof(msg), (void *)&msg);
+            if (l2ProtoEnabled == L2_MSTP)
+            {
+                // stpd admits ports to the CIST only from STP_MST_VLAN_PORT_LIST_CONFIG.
+                uint32_t mapLen = (uint32_t)(sizeof(STP_MST_VLAN_PORT_MAP) + sizeof(PORT_LIST));
+                STP_MST_VLAN_PORT_MAP *mapMsg = (STP_MST_VLAN_PORT_MAP *)calloc(1, mapLen);
+                if (!mapMsg)
+                {
+                    SWSS_LOG_ERROR("mem failed for vlan %d port %s", vlan_id, intfName.c_str());
+                    it = consumer.m_toSync.erase(it);
+                    continue;
+                }
+
+                mapMsg->vlan_id = (uint16_t)vlan_id;
+                mapMsg->port_count = 1;
+                mapMsg->stp_mode = L2_MSTP;
+                mapMsg->add = (op == SET_COMMAND) ? 1 : 0;
+                strncpy(mapMsg->port_list[0].intf_name, intfName.c_str(), IFNAMSIZ - 1);
+                mapMsg->port_list[0].tagging_mode = tagging_mode;
+
+                sendMsgStpd(STP_MST_VLAN_PORT_LIST_CONFIG, mapLen, (void *)mapMsg);
+                free(mapMsg);
+            }
+            else
+            {
+                sendMsgStpd(STP_VLAN_MEM_CONFIG, sizeof(msg), (void *)&msg);
+            }
         }
 
         it = consumer.m_toSync.erase(it);
@@ -1194,7 +1217,7 @@ void StpMgr::doStpMstInstTask(Consumer &consumer)
     auto it = consumer.m_toSync.begin();
     while (it != consumer.m_toSync.end())
     {
-        STP_MST_INST_CONFIG_MSG *msg = NULL;
+        STP_MST_INSTANCE_CONFIG_MSG *msg = NULL;
         uint32_t len = 0;
 
         KeyOpFieldsValuesTuple t = it->second;
@@ -1255,23 +1278,23 @@ void StpMgr::doStpMstInstTask(Consumer &consumer)
             updateVlanInstanceMap(instance_id, vlan_ids, true);
 
             uint32_t vlan_count = static_cast<uint32_t>(vlan_ids.size());
-            len = sizeof(STP_MST_INST_CONFIG_MSG) + static_cast<uint32_t>(vlan_count * sizeof(VLAN_LIST));
+            uint32_t inst_len = sizeof(STP_MST_INST_CONFIG_MSG) + static_cast<uint32_t>(vlan_count * sizeof(VLAN_LIST));
+            len = sizeof(STP_MST_INSTANCE_CONFIG_MSG) + inst_len;
 
-            msg = (STP_MST_INST_CONFIG_MSG *)calloc(1, len);
+            msg = (STP_MST_INSTANCE_CONFIG_MSG *)calloc(1, len);
             if (!msg)
             {
-                SWSS_LOG_ERROR("Memory allocation failed for STP_MST_INST_CONFIG_MSG");
+                SWSS_LOG_ERROR("Memory allocation failed for STP_MST_INSTANCE_CONFIG_MSG");
                 return;
             }
 
-            msg->opcode = STP_SET_COMMAND;
-            msg->mst_id = instance_id;
-            msg->priority = priority;
-            msg->vlan_count = static_cast<uint16_t>(vlan_ids.size());
-            #pragma GCC diagnostic push
-            #pragma GCC diagnostic ignored "-Waddress-of-packed-member"
-            VLAN_LIST *vlan_attr = (VLAN_LIST *)&msg->vlan_list;
-            #pragma GCC diagnostic pop
+            msg->mst_count = 1;
+            STP_MST_INST_CONFIG_MSG *inst = (STP_MST_INST_CONFIG_MSG *)((uint8_t *)msg + sizeof(STP_MST_INSTANCE_CONFIG_MSG));
+            inst->opcode = STP_SET_COMMAND;
+            inst->mst_id = instance_id;
+            inst->priority = priority;
+            inst->vlan_count = static_cast<uint16_t>(vlan_ids.size());
+            VLAN_LIST *vlan_attr = (VLAN_LIST *)((uint8_t *)inst + offsetof(STP_MST_INST_CONFIG_MSG, vlan_list));
             for (size_t i = 0; i < vlan_ids.size(); i++)
             {
                 vlan_attr[i].vlan_id = vlan_ids[i];
@@ -1279,16 +1302,18 @@ void StpMgr::doStpMstInstTask(Consumer &consumer)
         }
         else if (op == DEL_COMMAND)
         {
-            len = sizeof(STP_MST_INST_CONFIG_MSG);
-            msg = (STP_MST_INST_CONFIG_MSG *)calloc(1, len);
+            len = sizeof(STP_MST_INSTANCE_CONFIG_MSG) + sizeof(STP_MST_INST_CONFIG_MSG);
+            msg = (STP_MST_INSTANCE_CONFIG_MSG *)calloc(1, len);
             if (!msg)
             {
-                SWSS_LOG_ERROR("Memory allocation failed for MST_INST_CONFIG_MSG");
+                SWSS_LOG_ERROR("Memory allocation failed for STP_MST_INSTANCE_CONFIG_MSG");
                 return;
             }
 
-            msg->opcode = STP_DEL_COMMAND;
-            msg->mst_id = instance_id;
+            msg->mst_count = 1;
+            STP_MST_INST_CONFIG_MSG *inst = (STP_MST_INST_CONFIG_MSG *)((uint8_t *)msg + sizeof(STP_MST_INSTANCE_CONFIG_MSG));
+            inst->opcode = STP_DEL_COMMAND;
+            inst->mst_id = instance_id;
             updateVlanInstanceMap(instance_id, vlan_ids, false);
         }
 
@@ -1448,6 +1473,7 @@ int StpMgr::sendMsgStpd(STP_MSG_TYPE msgType, uint32_t msgLen, void *data)
 
     tx_msg->msg_type = msgType;
     tx_msg->msg_len  = msgLen;
+    tx_msg->proto_mode = l2ProtoEnabled;
     memcpy(tx_msg->data, data, msgLen);
 
     bzero(&addr, sizeof(addr));
