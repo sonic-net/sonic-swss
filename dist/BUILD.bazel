@@ -69,6 +69,7 @@ LUA_FILES = [
     "//orchagent:pfc_detect_vs.lua",
     "//orchagent:pfc_restore.lua",
     "//orchagent:pfc_restore_cisco-8000.lua",
+    "//orchagent:pfc_stat_history.lua",
     "//orchagent:pfc_detect_clounix.lua",
     "//orchagent:port_rates.lua",
     "//orchagent:port_flr.lua",
