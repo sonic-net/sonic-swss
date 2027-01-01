@@ -61,7 +61,7 @@ public:
     void onFpmDisconnected();
 
     /* A VxLAN netdev was deleted: withdraw the remote MACs that came from it. */
-    void onVxlanLinkDel(const std::string& ifname);
+    void onVxlanLinkDel(const std::string& ifname, unsigned int ifindex);
 
     /* Reads the link messages already queued. A netdev's delete is queued
      * before zebra can see a new netdev under its name, so reading them before
@@ -170,14 +170,17 @@ private:
 
     void readCfgFdbSyncMode();
     bool isEthernetSegmentInterface(const std::string& ifname);
-    void processStateFdbEntry(const KeyOpFieldsValuesTuple& entry);
-    /* False when nothing was sent. */
+    void replayLocalMacs();
+    void processStateFdbEntry(const KeyOpFieldsValuesTuple& entry, bool replay = false);
+    /* False when nothing is sent. A socket failure throws. */
     bool sendLocalMac(const std::string& vlanName, const std::string& mac,
                       LocalMac& local, bool add);
-    void writeRemoteMac(const std::string& key, const std::vector<FieldValueTuple>& row, uint64_t seq);
+    void writeRemoteMac(const std::string& key, const std::vector<FieldValueTuple>& row, uint64_t seq,
+                        unsigned int ifindex);
     void removeRemoteMac(const std::string& key);
     /* m_remoteRows and m_rowsByGroup together. */
-    void setRemoteRow(const std::string& key, const std::vector<FieldValueTuple>& row, uint64_t seq);
+    void setRemoteRow(const std::string& key, const std::vector<FieldValueTuple>& row, uint64_t seq,
+                        unsigned int ifindex);
     void eraseRemoteRow(const std::string& key);
     void withdrawStaleRemoteMacs();
     bool isRemoteRow(const std::string& key, const std::vector<FieldValueTuple>& staleRow);
@@ -191,11 +194,13 @@ private:
     ProducerStateTable m_vxlanFdbTable;
     Table m_vxlanFdbTableRead;
     SubscriberStateTable m_stateFdbTable;
+    Table m_stateFdbTableRead;
     Table m_stateFdbSyncTable;
     Table m_cfgFdbSyncTableRead;
     Table m_cfgEvpnEsTable;
 
     FpmInterface *m_fpmInterface {nullptr};
+    bool m_hasConnectedBefore {false};
     bool m_fpmMode {false};
 
     /* An L3EvpnMH device always syncs MACs over FPM, whatever FDB_SYNC says. */
@@ -223,6 +228,7 @@ private:
         uint64_t seq {0};
         /* The nexthop group it names, 0 for none. */
         uint32_t group {0};
+        unsigned int ifindex {0};
     };
     std::map<std::string, RemoteRow> m_remoteRows;
     /* The keys of m_remoteRows by the nexthop group each names. */
