@@ -287,4 +287,240 @@ namespace stporch_test
         _unhook_sai_vlan_api();
         _unhook_sai_fdb_api();
     }
+
+    /* What remove_bridge_port answers instead of being called, if not SUCCESS. */
+    static sai_status_t remove_bridge_port_failure = SAI_STATUS_SUCCESS;
+    static sai_bridge_api_t *real_sai_bridge_api = nullptr;
+
+    sai_status_t _ut_stub_sai_remove_bridge_port(_In_ sai_object_id_t bridge_port_id)
+    {
+        if (remove_bridge_port_failure != SAI_STATUS_SUCCESS)
+        {
+            return remove_bridge_port_failure;
+        }
+        return real_sai_bridge_api->remove_bridge_port(bridge_port_id);
+    }
+
+    /*
+     * The bridge port StpOrch makes for a port that is in no VLAN. The STP and
+     * bridge calls go to the virtual SAI, which refuses to remove an object
+     * that another one still refers to.
+     */
+    class StpOrchBridgePortTest : public StpOrchTest {
+    protected:
+        void PostSetUp() override
+        {
+            StpOrchTest::PostSetUp();
+            _hook_sai_fdb_api();
+
+            real_sai_bridge_api = sai_bridge_api;
+            ut_sai_bridge_api = *sai_bridge_api;
+            ut_sai_bridge_api.remove_bridge_port = _ut_stub_sai_remove_bridge_port;
+            sai_bridge_api = &ut_sai_bridge_api;
+            remove_bridge_port_failure = SAI_STATUS_SUCCESS;
+        }
+
+        void PreTearDown() override
+        {
+            sai_bridge_api = real_sai_bridge_api;
+            _unhook_sai_fdb_api();
+            StpOrchTest::PreTearDown();
+        }
+
+        void send(Orch *orch, const string &table, const string &key, const string &op,
+                  const vector<FieldValueTuple> &fvs = {})
+        {
+            std::deque<KeyOpFieldsValuesTuple> entries = { { key, op, fvs } };
+            auto consumer = dynamic_cast<Consumer *>(orch->getExecutor(table));
+            consumer->addToSync(entries);
+            orch->doTask();
+        }
+
+        void sendState(const string &alias, int instance, const string &state)
+        {
+            send(gStpOrch, APP_STP_PORT_STATE_TABLE_NAME, alias + ":" + to_string(instance), SET_COMMAND,
+                 { { "state", state } });
+        }
+
+        void delState(const string &alias, int instance)
+        {
+            send(gStpOrch, APP_STP_PORT_STATE_TABLE_NAME, alias + ":" + to_string(instance), DEL_COMMAND);
+        }
+
+        void sendVlanMember(const string &alias, const string &op)
+        {
+            send(gPortsOrch, APP_VLAN_MEMBER_TABLE_NAME, VLAN_1000 + ":" + alias, op,
+                 { { "tagging_mode", "untagged" } });
+        }
+
+        void delPort(const string &alias)
+        {
+            send(gPortsOrch, APP_PORT_TABLE_NAME, alias, DEL_COMMAND);
+        }
+
+        size_t pending(Orch *orch, const string &table)
+        {
+            vector<string> ts;
+            dynamic_cast<Consumer *>(orch->getExecutor(table))->dumpPendingTasks(ts);
+            return ts.size();
+        }
+
+        Port portOf(const string &alias)
+        {
+            Port port;
+            EXPECT_TRUE(gPortsOrch->getPort(alias, port));
+            return port;
+        }
+
+        bool inSai(sai_object_id_t bridge_port_id)
+        {
+            sai_attribute_t attr;
+            attr.id = SAI_BRIDGE_PORT_ATTR_TYPE;
+            return sai_bridge_api->get_bridge_port_attribute(bridge_port_id, 1, &attr) == SAI_STATUS_SUCCESS;
+        }
+
+        bool adminUp(sai_object_id_t bridge_port_id)
+        {
+            sai_attribute_t attr;
+            attr.id = SAI_BRIDGE_PORT_ATTR_ADMIN_STATE;
+            attr.value.booldata = false;
+            EXPECT_EQ(sai_bridge_api->get_bridge_port_attribute(bridge_port_id, 1, &attr), SAI_STATUS_SUCCESS);
+            return attr.value.booldata;
+        }
+
+        sai_bridge_api_t ut_sai_bridge_api;
+    };
+
+    /*
+     * A port leaves its last VLAN and is removed, as for a breakout. The state
+     * the spanning tree wrote as the port went down arrives in between.
+     */
+    TEST_F(StpOrchBridgePortTest, StateAfterLastVlanDoesNotBlockPortRemoval)
+    {
+        ASSERT_NE(portOf(ETHERNET0).m_bridge_port_id, SAI_NULL_OBJECT_ID);
+
+        sendVlanMember(ETHERNET0, DEL_COMMAND);
+        ASSERT_EQ(portOf(ETHERNET0).m_bridge_port_id, SAI_NULL_OBJECT_ID);
+
+        sendState(ETHERNET0, 1, "0");
+        sendState(ETHERNET0, 2, "0");
+        auto bridge_port_id = portOf(ETHERNET0).m_bridge_port_id;
+        ASSERT_NE(bridge_port_id, SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(portOf(ETHERNET0).m_stp_port_ids.size(), 2u);
+
+        delPort(ETHERNET0);
+
+        Port port;
+        ASSERT_FALSE(gPortsOrch->getPort(ETHERNET0, port));
+        ASSERT_EQ(pending(gPortsOrch, APP_PORT_TABLE_NAME), 0u);
+        ASSERT_FALSE(inSai(bridge_port_id));
+    }
+
+    /* The port is kept, and its removal retried, for as long as the SAI keeps the bridge port. */
+    TEST_F(StpOrchBridgePortTest, PortRemovalWaitsForBridgePortRemoval)
+    {
+        sendState(ETHERNET4, 1, "0");
+        auto bridge_port_id = portOf(ETHERNET4).m_bridge_port_id;
+        ASSERT_NE(bridge_port_id, SAI_NULL_OBJECT_ID);
+
+        /* removeBridgePort() returns false for the first status and true for the second */
+        for (sai_status_t status : vector<sai_status_t>{ SAI_STATUS_OBJECT_IN_USE, SAI_STATUS_FAILURE })
+        {
+            remove_bridge_port_failure = status;
+            delPort(ETHERNET4);
+
+            ASSERT_EQ(portOf(ETHERNET4).m_bridge_port_id, bridge_port_id);
+            ASSERT_TRUE(portOf(ETHERNET4).m_init);
+            ASSERT_EQ(pending(gPortsOrch, APP_PORT_TABLE_NAME), 1u);
+        }
+
+        remove_bridge_port_failure = SAI_STATUS_SUCCESS;
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port port;
+        ASSERT_FALSE(gPortsOrch->getPort(ETHERNET4, port));
+        ASSERT_EQ(pending(gPortsOrch, APP_PORT_TABLE_NAME), 0u);
+        ASSERT_FALSE(inSai(bridge_port_id));
+    }
+
+    /* The same for a LAG that is in no VLAN. */
+    TEST_F(StpOrchBridgePortTest, LagRemovalWaitsForBridgePortRemoval)
+    {
+        const string lag = "PortChannel1";
+        send(gPortsOrch, APP_LAG_TABLE_NAME, lag, SET_COMMAND, { { "admin_status", "up" }, { "mtu", "9100" } });
+        sendState(lag, 1, "0");
+        sendState(lag, 2, "0");
+        auto bridge_port_id = portOf(lag).m_bridge_port_id;
+        ASSERT_NE(bridge_port_id, SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(portOf(lag).m_stp_port_ids.size(), 2u);
+
+        for (sai_status_t status : vector<sai_status_t>{ SAI_STATUS_OBJECT_IN_USE, SAI_STATUS_FAILURE })
+        {
+            remove_bridge_port_failure = status;
+            send(gPortsOrch, APP_LAG_TABLE_NAME, lag, DEL_COMMAND);
+
+            ASSERT_EQ(portOf(lag).m_bridge_port_id, bridge_port_id);
+            ASSERT_EQ(pending(gPortsOrch, APP_LAG_TABLE_NAME), 1u);
+        }
+
+        remove_bridge_port_failure = SAI_STATUS_SUCCESS;
+        static_cast<Orch *>(gPortsOrch)->doTask();
+
+        Port port;
+        ASSERT_FALSE(gPortsOrch->getPort(lag, port));
+        ASSERT_EQ(pending(gPortsOrch, APP_LAG_TABLE_NAME), 0u);
+        ASSERT_FALSE(inSai(bridge_port_id));
+    }
+
+    /* The bridge port of a port in no VLAN goes with the port's last STP port. */
+    TEST_F(StpOrchBridgePortTest, LastStateRemovalRemovesUnusedBridgePort)
+    {
+        sendState(ETHERNET4, 1, "0");
+        sendState(ETHERNET4, 2, "0");
+        auto bridge_port_id = portOf(ETHERNET4).m_bridge_port_id;
+        ASSERT_NE(bridge_port_id, SAI_NULL_OBJECT_ID);
+
+        delState(ETHERNET4, 1);
+        ASSERT_EQ(portOf(ETHERNET4).m_bridge_port_id, bridge_port_id);
+        ASSERT_EQ(portOf(ETHERNET4).m_stp_port_ids.size(), 1u);
+
+        delState(ETHERNET4, 2);
+        ASSERT_EQ(portOf(ETHERNET4).m_bridge_port_id, SAI_NULL_OBJECT_ID);
+        ASSERT_TRUE(portOf(ETHERNET4).m_stp_port_ids.empty());
+        ASSERT_FALSE(inSai(bridge_port_id));
+
+        /* The port can still join a VLAN */
+        sendVlanMember(ETHERNET4, SET_COMMAND);
+        ASSERT_NE(portOf(ETHERNET4).m_bridge_port_id, SAI_NULL_OBJECT_ID);
+        ASSERT_EQ(pending(gPortsOrch, APP_VLAN_MEMBER_TABLE_NAME), 0u);
+    }
+
+    /*
+     * A state may come before the VLAN membership, so that the port is blocked
+     * when it joins. The membership then holds the bridge port: neither the
+     * state's removal nor the port's touches it. removeBridgePort() sets it
+     * admin down before the SAI can refuse to remove it.
+     */
+    TEST_F(StpOrchBridgePortTest, VlanMemberKeepsItsBridgePort)
+    {
+        sendState(ETHERNET4, 1, "1");
+        auto bridge_port_id = portOf(ETHERNET4).m_bridge_port_id;
+        ASSERT_NE(bridge_port_id, SAI_NULL_OBJECT_ID);
+
+        sendVlanMember(ETHERNET4, SET_COMMAND);
+        ASSERT_EQ(portOf(ETHERNET4).m_bridge_port_id, bridge_port_id);
+        ASSERT_EQ(portOf(ETHERNET4).m_stp_port_ids.size(), 1u);
+
+        delState(ETHERNET4, 1);
+        ASSERT_TRUE(portOf(ETHERNET4).m_stp_port_ids.empty());
+        ASSERT_EQ(portOf(ETHERNET4).m_bridge_port_id, bridge_port_id);
+        ASSERT_TRUE(inSai(bridge_port_id));
+        ASSERT_TRUE(adminUp(bridge_port_id));
+
+        delPort(ETHERNET4);
+        ASSERT_EQ(portOf(ETHERNET4).m_bridge_port_id, bridge_port_id);
+        ASSERT_EQ(pending(gPortsOrch, APP_PORT_TABLE_NAME), 1u);
+        ASSERT_TRUE(inSai(bridge_port_id));
+        ASSERT_TRUE(adminUp(bridge_port_id));
+    }
 }
