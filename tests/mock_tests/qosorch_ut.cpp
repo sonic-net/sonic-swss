@@ -1632,4 +1632,212 @@ namespace qosorch_test
         static_cast<Orch *>(tunnel_decap_orch)->doTask();
         entries.clear();
     }
+
+    TEST_F(QosOrchTest, SchedulerRemovedWhileWredPendingIsUnbound)
+    {
+        std::deque<KeyOpFieldsValuesTuple> entries;
+        Table queueTable = Table(m_config_db.get(), CFG_QUEUE_TABLE_NAME);
+        auto queueConsumer = dynamic_cast<Consumer *>(gQosOrch->getExecutor(CFG_QUEUE_TABLE_NAME));
+        auto wredProfileConsumer = dynamic_cast<Consumer *>(gQosOrch->getExecutor(CFG_WRED_PROFILE_TABLE_NAME));
+        auto schedulerConsumer = dynamic_cast<Consumer *>(gQosOrch->getExecutor(CFG_SCHEDULER_TABLE_NAME));
+
+        // QUEUE|Ethernet0|3 {scheduler: scheduler.1, wred_profile: AZURE_LOSSLESS}
+        queueTable.set("Ethernet0|3",
+                       {
+                           {"scheduler", "scheduler.1"},
+                           {"wred_profile", "AZURE_LOSSLESS"}
+                       });
+        gQosOrch->addExistingData(&queueTable);
+        static_cast<Orch *>(gQosOrch)->doTask();
+        CheckDependency(CFG_QUEUE_TABLE_NAME, "Ethernet0|3", "scheduler", CFG_SCHEDULER_TABLE_NAME, "scheduler.1");
+        sai_object_id_t scheduler1Oid = (*QosOrch::getTypeMap()[CFG_SCHEDULER_TABLE_NAME])["scheduler.1"].m_saiObjectId;
+        ASSERT_NE(scheduler1Oid, SAI_NULL_OBJECT_ID);
+
+        // Identify the bound group so the final check cannot pass on a different group.
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        sai_attribute_t attr{};
+        attr.id = SAI_PORT_ATTR_QOS_NUMBER_OF_SCHEDULER_GROUPS;
+        ASSERT_EQ(sai_port_api->get_port_attribute(port.m_port_id, 1, &attr), SAI_STATUS_SUCCESS);
+        vector<sai_object_id_t> groups(attr.value.u32);
+        attr.id = SAI_PORT_ATTR_QOS_SCHEDULER_GROUP_LIST;
+        attr.value.objlist.count = static_cast<uint32_t>(groups.size());
+        attr.value.objlist.list = groups.data();
+        ASSERT_EQ(sai_port_api->get_port_attribute(port.m_port_id, 1, &attr), SAI_STATUS_SUCCESS);
+
+        sai_object_id_t boundGroup = SAI_NULL_OBJECT_ID;
+        attr.id = SAI_SCHEDULER_GROUP_ATTR_SCHEDULER_PROFILE_ID;
+        for (auto group : groups)
+        {
+            const auto status = sai_scheduler_group_api->get_scheduler_group_attribute(group, 1, &attr);
+            // The virtual switch can omit this attribute on groups with no configured profile.
+            if (status == SAI_STATUS_NOT_IMPLEMENTED)
+            {
+                continue;
+            }
+            ASSERT_EQ(status, SAI_STATUS_SUCCESS);
+            if (attr.value.oid == scheduler1Oid)
+            {
+                ASSERT_EQ(boundGroup, SAI_NULL_OBJECT_ID);
+                boundGroup = group;
+            }
+        }
+        ASSERT_NE(boundGroup, SAI_NULL_OBJECT_ID);
+
+        // New QUEUE config: scheduler removed, wred_profile changed to a profile that arrives later
+        entries.push_back({"Ethernet0|3", "SET", { {"wred_profile", "AZURE_PENDING"} }});
+        queueConsumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gQosOrch)->doTask();
+
+        // WRED_PROFILE|AZURE_PENDING arrives
+        entries.push_back({"AZURE_PENDING", "SET",
+                           {
+                               {"ecn", "ecn_all"},
+                               {"green_drop_probability", "5"},
+                               {"green_max_threshold", "2097152"},
+                               {"green_min_threshold", "1048576"},
+                               {"wred_green_enable", "true"},
+                               {"yellow_drop_probability", "5"},
+                               {"yellow_max_threshold", "2097152"},
+                               {"yellow_min_threshold", "1048576"},
+                               {"wred_yellow_enable", "true"},
+                               {"red_drop_probability", "5"},
+                               {"red_max_threshold", "2097152"},
+                               {"red_min_threshold", "1048576"},
+                               {"wred_red_enable", "true"}
+                           }});
+        wredProfileConsumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gQosOrch)->doTask();
+        static_cast<Orch *>(gQosOrch)->doTask();
+        CheckDependency(CFG_QUEUE_TABLE_NAME, "Ethernet0|3", "wred_profile", CFG_WRED_PROFILE_TABLE_NAME, "AZURE_PENDING");
+        vector<string> ts;
+        static_cast<Orch *>(gQosOrch)->dumpPendingTasks(ts);
+        ASSERT_TRUE(ts.empty());
+
+        ASSERT_EQ(sai_scheduler_group_api->get_scheduler_group_attribute(boundGroup, 1, &attr), SAI_STATUS_SUCCESS);
+        EXPECT_EQ(attr.value.oid, SAI_NULL_OBJECT_ID);
+
+        // SCHEDULER|scheduler.1 is deleted from config
+        entries.push_back({"scheduler.1", "DEL", {}});
+        schedulerConsumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gQosOrch)->doTask();
+        EXPECT_EQ((*QosOrch::getTypeMap()[CFG_SCHEDULER_TABLE_NAME]).count("scheduler.1"), 0);
+
+        // Cleanup
+        entries.push_back({"Ethernet0|3", "DEL", {}});
+        queueConsumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gQosOrch)->doTask();
+        static_cast<Orch *>(gQosOrch)->doTask();
+        entries.push_back({"AZURE_PENDING", "DEL", {}});
+        wredProfileConsumer->addToSync(entries);
+        entries.clear();
+        static_cast<Orch *>(gQosOrch)->doTask();
+    }
+
+    TEST_F(QosOrchTest, PendingRangeWredUpdatePreservesIndividualSchedulers)
+    {
+        auto orch = static_cast<Orch *>(gQosOrch);
+        auto queueConsumer = dynamic_cast<Consumer *>(gQosOrch->getExecutor(CFG_QUEUE_TABLE_NAME));
+        auto wredConsumer = dynamic_cast<Consumer *>(gQosOrch->getExecutor(CFG_WRED_PROFILE_TABLE_NAME));
+        constexpr auto rangeKey = "Ethernet0|0-1";
+        constexpr auto oldProfile = "scheduler.1";
+        constexpr auto newProfile = "scheduler.0";
+        constexpr auto lateWred = "AZURE_RANGE_PENDING";
+        const auto &schedulers = *QosOrch::getTypeMap().at(CFG_SCHEDULER_TABLE_NAME);
+        const auto oldScheduler = schedulers.at(oldProfile).m_saiObjectId;
+        const auto newScheduler = schedulers.at(newProfile).m_saiObjectId;
+        ASSERT_NE(oldScheduler, SAI_NULL_OBJECT_ID);
+        ASSERT_NE(newScheduler, SAI_NULL_OBJECT_ID);
+        ASSERT_NE(oldScheduler, newScheduler);
+
+        std::deque<KeyOpFieldsValuesTuple> entries = {
+            {rangeKey, SET_COMMAND, {{"scheduler", oldProfile}, {"wred_profile", "AZURE_LOSSLESS"}}}
+        };
+        queueConsumer->addToSync(entries);
+        orch->doTask();
+
+        Port port;
+        ASSERT_TRUE(gPortsOrch->getPort("Ethernet0", port));
+        ASSERT_GE(port.m_queue_ids.size(), 2u);
+        sai_attribute_t attr{};
+        attr.id = SAI_PORT_ATTR_QOS_NUMBER_OF_SCHEDULER_GROUPS;
+        ASSERT_EQ(sai_port_api->get_port_attribute(port.m_port_id, 1, &attr), SAI_STATUS_SUCCESS);
+        vector<sai_object_id_t> groups(attr.value.u32);
+        attr.id = SAI_PORT_ATTR_QOS_SCHEDULER_GROUP_LIST;
+        attr.value.objlist.count = static_cast<uint32_t>(groups.size());
+        attr.value.objlist.list = groups.data();
+        ASSERT_EQ(sai_port_api->get_port_attribute(port.m_port_id, 1, &attr), SAI_STATUS_SUCCESS);
+
+        vector<sai_object_id_t> rangeGroups;
+        attr.id = SAI_SCHEDULER_GROUP_ATTR_SCHEDULER_PROFILE_ID;
+        for (auto group : groups)
+        {
+            const auto status = sai_scheduler_group_api->get_scheduler_group_attribute(group, 1, &attr);
+            if (status == SAI_STATUS_NOT_IMPLEMENTED)
+            {
+                continue;
+            }
+            ASSERT_EQ(status, SAI_STATUS_SUCCESS);
+            if (attr.value.oid == oldScheduler)
+            {
+                rangeGroups.push_back(group);
+            }
+        }
+        ASSERT_EQ(rangeGroups.size(), 2u);
+
+        // Let the range update retry before the single-queue entries take over.
+        entries = {{rangeKey, SET_COMMAND, {{"wred_profile", lateWred}}}};
+        queueConsumer->addToSync(entries);
+        orch->doTask();
+        vector<string> pending;
+        orch->dumpPendingTasks(pending);
+        ASSERT_EQ(pending.size(), 1u);
+
+        entries = {
+            {"Ethernet0|0", SET_COMMAND, {{"scheduler", newProfile}}},
+            {"Ethernet0|1", SET_COMMAND, {{"scheduler", newProfile}}}
+        };
+        queueConsumer->addToSync(entries);
+        orch->doTask();
+        for (auto group : rangeGroups)
+        {
+            ASSERT_EQ(sai_scheduler_group_api->get_scheduler_group_attribute(group, 1, &attr), SAI_STATUS_SUCCESS);
+            ASSERT_EQ(attr.value.oid, newScheduler);
+        }
+        pending.clear();
+        orch->dumpPendingTasks(pending);
+        ASSERT_EQ(pending.size(), 1u);
+
+        Table wredTable(m_config_db.get(), CFG_WRED_PROFILE_TABLE_NAME);
+        vector<FieldValueTuple> wredFields;
+        ASSERT_TRUE(wredTable.get("AZURE_LOSSLESS", wredFields));
+        entries = {{lateWred, SET_COMMAND, wredFields}};
+        wredConsumer->addToSync(entries);
+        orch->doTask();
+        pending.clear();
+        orch->dumpPendingTasks(pending);
+        EXPECT_TRUE(pending.empty());
+
+        for (auto group : rangeGroups)
+        {
+            ASSERT_EQ(sai_scheduler_group_api->get_scheduler_group_attribute(group, 1, &attr), SAI_STATUS_SUCCESS);
+            EXPECT_EQ(attr.value.oid, newScheduler);
+        }
+        const auto wredOid = QosOrch::getTypeMap().at(CFG_WRED_PROFILE_TABLE_NAME)->at(lateWred).m_saiObjectId;
+        ASSERT_NE(wredOid, SAI_NULL_OBJECT_ID);
+        attr.id = SAI_QUEUE_ATTR_WRED_PROFILE_ID;
+        for (auto queue : {port.m_queue_ids[0], port.m_queue_ids[1]})
+        {
+            ASSERT_EQ(sai_queue_api->get_queue_attribute(queue, 1, &attr), SAI_STATUS_SUCCESS);
+            EXPECT_EQ(attr.value.oid, wredOid);
+        }
+        CheckDependency(CFG_QUEUE_TABLE_NAME, rangeKey, "wred_profile", CFG_WRED_PROFILE_TABLE_NAME, lateWred);
+        CheckDependency(CFG_QUEUE_TABLE_NAME, "Ethernet0|0", "scheduler", CFG_SCHEDULER_TABLE_NAME, newProfile);
+        CheckDependency(CFG_QUEUE_TABLE_NAME, "Ethernet0|1", "scheduler", CFG_SCHEDULER_TABLE_NAME, newProfile);
+    }
+
 }
